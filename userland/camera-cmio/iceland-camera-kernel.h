@@ -93,6 +93,10 @@ enum {
 // 1 when the service is in the IORegistry.
 int iceland_camera_kernel_present(void);
 
+// kit2-cam: a number the service publishes in the IORegistry ("IcelandCameraAWB", "IcelandCameraFormats": the kernel
+// words icecam_awb / icecam_fmt), or `fallback` when the service or the property is not there (an older kernel).
+int iceland_camera_kernel_property(const char *key, int fallback);
+
 // 0 on success; the connection is then open and must be closed. Returns 1 when the service is absent, 2 when it refuses
 // the user client (a sandbox without the exception, the wrong class, or a client limit).
 int iceland_camera_kernel_open(iceland_camera_kernel *kernel);

@@ -37,4 +37,35 @@ void iceland_raw10_to_bgra(const uint8_t *raw, size_t raw_stride, uint8_t *bgra,
 // uniform frame at the far end of the last line. Prints the first difference to stderr and returns 1 otherwise.
 int iceland_raw10_selftest(void);
 
+// kit2-cam: grey-world white balance. The fixed gains above are the start; after each frame the red and blue gains move
+// a quarter of the way toward the frame's own grey world (green sum / red sum, green sum / blue sum, over the samples
+// that are not clipped, black level off), inside 1x .. 4x. The owner's Fedora runs this camera through libcamera's
+// software ISP, whose white balance is grey world as well, without tuning input; this code is written fresh.
+// `enabled` 0 keeps the fixed gains (the kernel word icecam_awb=0, published as the service's IcelandCameraAWB).
+typedef struct {
+    int enabled;
+    int gain_red;                       // 8.8 fixed point, the next frame's
+    int gain_blue;
+    uint64_t sum[3];                    // the last frame's B, G, R sums (see above)
+    uint64_t count;
+} iceland_raw10_wb;
+
+void iceland_raw10_wb_init(iceland_raw10_wb *wb, int enabled);
+void iceland_raw10_wb_update(iceland_raw10_wb *wb);
+
+// iceland_raw10_to_bgra with the gains of `wb` (and its sums collected for the next update; NULL = the fixed gains).
+void iceland_raw10_to_bgra_wb(const uint8_t *raw, size_t raw_stride, uint8_t *bgra, size_t bgra_stride, iceland_raw10_wb *wb);
+
+// kit2-cam: one frame as 420v (kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: a Y plane and an interleaved CbCr plane at
+// half size), ITU-R BT.709, video range, `out_w` x `out_h` (both even, at most 1920 x 1080): the quads of the picture
+// above (816 x 612, 4:3), the centre crop of the output's aspect, interpolated bilinearly. `scratch` holds
+// ICELAND_RAW10_SCRATCH_BYTES (the quads' RGB). `wb` as above (NULL = the fixed gains).
+#define ICELAND_RAW10_SCRATCH_BYTES ((size_t)ICELAND_RAW10_OUTPUT_WIDTH * ICELAND_RAW10_OUTPUT_HEIGHT * 3)
+int iceland_raw10_to_420v(const uint8_t *raw, size_t raw_stride, uint8_t *y_plane, size_t y_stride, uint8_t *uv_plane,
+                          size_t uv_stride, int out_w, int out_h, uint8_t *scratch, iceland_raw10_wb *wb);
+
+// 0 when the white balance and the 420v path do what this header says (grey frames stay grey, the gains converge and
+// stay inside their limits, BT.709 levels of black / white / the primaries, the crop's geometry).
+int iceland_raw10_selftest_v2(void);
+
 #endif

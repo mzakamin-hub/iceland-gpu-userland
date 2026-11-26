@@ -15,6 +15,30 @@ int iceland_camera_kernel_present(void)
     return 1;
 }
 
+int iceland_camera_kernel_property(const char *key, int fallback)
+{
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching(ICELAND_CAMERA_KERNEL_SERVICE));
+    CFStringRef name;
+    int value = fallback;
+
+    if (service == IO_OBJECT_NULL)
+        return fallback;
+    name = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+    if (name) {
+        CFTypeRef property = IORegistryEntryCreateCFProperty(service, name, kCFAllocatorDefault, 0);
+        if (property) {
+            int number = 0;
+            if (CFGetTypeID(property) == CFNumberGetTypeID() &&
+                CFNumberGetValue((CFNumberRef)property, kCFNumberIntType, &number))
+                value = number;
+            CFRelease(property);
+        }
+        CFRelease(name);
+    }
+    IOObjectRelease(service);
+    return value;
+}
+
 int iceland_camera_kernel_open(iceland_camera_kernel *kernel)
 {
     io_service_t service;
