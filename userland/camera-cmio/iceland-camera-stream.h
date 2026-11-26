@@ -1,4 +1,5 @@
-// Ours (MIT). The stream source of IcelandCamera: one format (816 x 612, 32BGRA, 1/30 s frames, host-time clock), a
+// Ours (MIT). The stream source of IcelandCamera: 816 x 612 32BGRA, and (kit2-cam, IcelandCameraFormats != 0) 816 x 612
+// and 1280 x 720 420v; 1/30 s frames, host-time clock; a
 // frame pump on a serial queue, and the rules the CMIOExtension stream asks of its source (start, stop, properties,
 // authorization).
 #import <CoreMediaIO/CMIOExtension.h>
