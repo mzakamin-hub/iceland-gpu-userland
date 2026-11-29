@@ -1,0 +1,205 @@
+diff --git a/GpuScanoutPresenter.h b/GpuScanoutPresenter.h
+index 8c64a98..903ffa5 100644
+--- a/GpuScanoutPresenter.h
++++ b/GpuScanoutPresenter.h
+@@ -9,6 +9,11 @@
+ // the kernel blits it. No CPU touches a pixel; there is no staging copy and no software fallback here. Used through the public Metal API, on any device (the native frontend on the tablet, the Mac's device for the host check).
+ #pragma once
+ #import <Metal/Metal.h>
++#include <dispatch/dispatch.h>
++#include <os/log.h>
++#include <stdlib.h>
++#include <sys/sysctl.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <stdint.h>
+ #include <string.h>
+@@ -25,6 +30,31 @@ namespace gpupresent {
+ // Measurement only: when set, the copy covers the upper half of the rows (the GPU cost of the copy is what is being measured).
+ inline std::atomic<bool> gHalfRows{false};
+ 
++// iceland GPUADD (29 Nov 2026), after andyli386/AdrenoMetal 38ca095b (MIT, "a scanout worker reports a failed handoff instead of waiting
++// without a deadline"): boot-arg agx-scan-deadline=<ms> (or NATIVE_METAL_SCAN_DEADLINE=<ms>; 0 or absent = as before, a wait without a
++// deadline; at most 10000). With a deadline, a GPU copy that has not retired in time is reported as kGpuFailed: the display driver shows
++// that frame its own way and counts it, and the worker is free again instead of stranded by a GPU that stopped retiring. The late command
++// buffer keeps itself and what it imported alive (its completion handler); until it retires no copy is queued behind it (every frame
++// goes to the display driver's path), and its source import is not reused.
++inline uint32_t scanDeadlineMs() {
++    static const uint32_t ms = [] {
++        static const char kWord[] = "agx-scan-deadline=";
++        long value = 0;
++        const char *env = getenv("NATIVE_METAL_SCAN_DEADLINE");
++        char args[4096] = {};
++        size_t size = sizeof args - 1;
++        if (env && *env) {
++            value = strtol(env, nullptr, 10);
++        } else if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0) {
++            const char *at = strstr(args, kWord);
++            while (at && at != args && at[-1] != ' ') at = strstr(at + 1, kWord);
++            if (at) value = strtol(at + sizeof kWord - 1, nullptr, 10);
++        }
++        return (uint32_t)(value < 0 ? 0 : value > 10000 ? 10000 : value);
++    }();
++    return ms;
++}
++
+ struct Scanout {
+     void *base;       // writable mapping of the firmware framebuffer (page aligned)
+     size_t bytes;     // whole extent, a multiple of the page size
+@@ -54,6 +84,7 @@ public:
+     // One frame: encodes the GPU copy, commits, waits for the GPU. Rows are copied as whole rows of width*4 bytes.
+     Result present(const Frame &frame) {
+         if (!ready()) return kBadScanout;
++        if (stalled()) return kGpuFailed;
+         if (frame.format == NGP_RGBA16F_LINEAR || frame.format == NGP_RGBA16F_ENCODED) return convert(frame);
+         if (frame.format != NGP_BGRX8888) return kBadFrame;
+         const size_t page = (size_t)getpagesize(), row = (size_t)frame.width * 4;
+@@ -74,9 +105,7 @@ public:
+             [encoder setBytes:params length:sizeof params atIndex:3];
+             [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (rows + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+             [encoder endEncoding];
+-            [commands commit];
+-            [commands waitUntilCompleted];
+-            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++            return finish(commands, frame);
+         }
+         id<MTLCommandBuffer> commands = [queue_ commandBuffer];
+         id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+@@ -102,9 +131,7 @@ public:
+             }
+         }
+         [blit endEncoding];
+-        [commands commit];
+-        [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        return finish(commands, frame);
+     }
+     // A half-float frame: one thread per pixel, 16 x 8 threads a group (the kernel skips threads past the edges).
+     Result convert(const Frame &frame) {
+@@ -113,6 +140,7 @@ public:
+             frame.width != scanout_.width || frame.height != scanout_.height || frame.stride < row || (frame.stride & 3) ||
+             (scanout_.stride & 3) || frame.stride * (frame.height - 1) + row > frame.bytes) return kBadFrame;
+         const bool encoded = frame.format == NGP_RGBA16F_ENCODED;
++        if (stalled()) return kGpuFailed;
+         if (!pipeline(convert_, convertFailed_, @"scanout_convert") || !table(encoded)) return kNoResource;
+         id<MTLBuffer> source = sourceFor(frame);
+         if (!source) return kNoResource;
+@@ -128,9 +156,7 @@ public:
+         [encoder dispatchThreadgroups:MTLSizeMake((frame.width + 15) / 16, (frame.height + 7) / 8, 1)
+                 threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+         [encoder endEncoding];
+-        [commands commit];
+-        [commands waitUntilCompleted];
+-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        return finish(commands, frame);
+     }
+     // A kernel of the scanout library, made once; a failure is not retried (every later half-float frame then goes back to the display
+     // driver's own path, every BGRA frame to the blit).
+@@ -159,6 +185,48 @@ public:
+         return buffer;
+     }
+ private:
++    // The copy's end. Without agx-scan-deadline as before: commit, wait until the GPU retired it. With it: the completion handler signals
++    // a semaphore that is waited for at most the deadline; past it the frame is kGpuFailed and the command buffer is kept as the late one.
++    Result finish(id<MTLCommandBuffer> commands, const Frame &frame) {
++        const uint32_t ms = scanDeadlineMs();
++        if (!ms) {
++            [commands commit];
++            [commands waitUntilCompleted];
++            return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++        }
++        static std::atomic<bool> announced{false};
++        if (!announced.exchange(true))
++            os_log(OS_LOG_DEFAULT, "native-metal: agx-scan-deadline=%u: scanout copies wait at most %u ms", ms, ms);
++        dispatch_semaphore_t done = dispatch_semaphore_create(0);
++        [commands addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(done); }];
++        [commands commit];
++        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * (int64_t)NSEC_PER_MSEC))) {
++            late_ = commands;
++            lateSince_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            ++lateCopies_;
++            dropSource(frame);
++            os_log(OS_LOG_DEFAULT, "native-metal: agx-scan-deadline=%u: a scanout copy missed its deadline (%llu so far); frames go to the "
++                   "display driver's path until it retires", ms, (unsigned long long)lateCopies_);
++            return kGpuFailed;
++        }
++        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
++    }
++    // agx-scan-deadline: true while the copy that missed its deadline has not retired; the first call after it retired logs it once.
++    bool stalled() {
++        if (!late_) return false;
++        const MTLCommandBufferStatus status = late_.status;
++        if (status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) return true;
++        os_log(OS_LOG_DEFAULT, "native-metal: agx-scan-deadline=%u: the late scanout copy retired after %llu ms (status %ld); GPU copies resume",
++               scanDeadlineMs(), (unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lateSince_) / 1000000ull), (long)status);
++        late_ = nil;
++        return false;
++    }
++    // The late frame's cached import is not reused (the late command buffer still holds its own reference to it).
++    void dropSource(const Frame &frame) {
++        if (!frame.mapping) return;
++        for (unsigned i = 0; i < kSources; ++i)
++            if (sources_[i].buffer && sources_[i].mapping == frame.mapping && sources_[i].base == frame.base) sources_[i] = {};
++    }
+     // The compositor cycles through a few surfaces and the kernel keeps each one's mapping under one id, so the GPU import (pinning and
+     // mapping the pages, milliseconds per frame otherwise) is made once per surface. The kernel keeps more mappings (6) than kSources, so
+     // every import cached here still has its mapping.
+@@ -192,6 +260,8 @@ private:
+     id<MTLBuffer> tables_[2] = {nil, nil};
+     Source sources_[kSources] = {};
+     uint64_t uses_ = 0;
++    id<MTLCommandBuffer> late_ = nil;   // agx-scan-deadline: the copy that missed its deadline, until it retires
++    uint64_t lateSince_ = 0, lateCopies_ = 0;
+ };
+ 
+ }  // namespace gpupresent
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 39a8fb0..6d44144 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -719,6 +719,24 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
+  os_log(OS_LOG_DEFAULT,"%{public}s",glogText.UTF8String?:"?");}}while(0)
+ #define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];GLOG(@"%@",nbText);noteProblem(nbText);\
+  if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}while(0)
++// iceland GPU2 M5.0 variant (29 Nov 2026): GPUADD's present-sync switch carried onto AdrenoMetal a4f768f6, off when absent (its
++// scan-deadline switch is in GpuScanoutPresenter.h). E-1 (scheduled handlers on failed command buffers) and E-2 (IOSurface use per
++// in-flight command buffer, m2v-surface-use-cmdbuf=0 to turn it off) are upstream's own code here; agx-bindcache is not carried
++// (a4f768f6's encoder was reworked; its own state dedup is m2v-fe-dedup).
++// - agx-present-sync=1 (NATIVE_METAL_PRESENT_SYNC=1): the render server's command buffers that write a surface are waited for at
++//   commit (at most 100 ms), so a surface handed to the display was drawn. Our own code after the finding of GIT-LINCC
++//   nx789j-hakios-ios26 trial-121 (e438ad32, facts only).
++static bool gpuaddWord(const char *env,const char *on,const char *word) {
++ const char *value=getenv(env);
++ if(value && *value)return !strcmp(value,on);
++ char args[4096]={};size_t size=sizeof args-1;
++ if(sysctlbyname("kern.bootargs",args,&size,nullptr,0)!=0)return false;
++ const size_t length=strlen(word);
++ for(const char *at=strstr(args,word);at;at=strstr(at+1,word))
++  if((at==args || at[-1]==' ') && (!at[length] || at[length]==' '))return true;
++ return false;
++}
++static bool presentSyncOn() {static const bool on=gpuaddWord("NATIVE_METAL_PRESENT_SYNC","1","agx-present-sync=1");return on;}
+ // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
+ // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
+ // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
+@@ -5818,6 +5836,20 @@ static char kUserDictionaryKey;
+  }
+  ENCODE([self submit]);
+  encodeFlush();
++ if(presentSyncOn() && nativeIsRenderServer() && self.nativePresentation)[self waitPresented];
++}
++// agx-present-sync=1 (facts of GIT-LINCC nx789j trial-121, e438ad32): a render-server command buffer that writes a surface is
++// complete when -commit returns, so the display is never handed a surface the GPU is still drawing. The wait is bounded (100 ms;
++// a slower one goes on as before and is counted); a parked (wallpaper freeze) or refused command buffer is not waited for.
++static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
++- (void)waitPresented {
++ encodeDrain();   // -submit ran: submitted and failedLocally are final
++ if(!self.submitted || self.failedLocally || !_handle)return;
++ const uint64_t waits=++gPresentSyncWaits;
++ if(nmb_command_buffer_wait(_handle,100)!=0)gPresentSyncLate++;
++ if(waits==1 || waits%3600==0)
++  GLOG(@"native-metal: agx-present-sync=1: %llu render-server presentation commits waited, %llu not complete in 100 ms",
++       (unsigned long long)waits,(unsigned long long)gPresentSyncLate.load());
+ }
+ // The runtime's half of a commit, on the encoding thread after the command buffer's encoders.
+ - (void)submit {

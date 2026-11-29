@@ -1,23 +1,8 @@
-# AdrenoMetal (macOS): an optional Mac GPU profile, boot-arg agx-mac-profile=1 or NATIVE_METAL_MAC_PROFILE=1, off by default.
-# iceland's own code (MIT, as the file it patches). Facts from macos-uke (gpu/plugin/0001-macos-windowserver.patch, eaa695a) and
-# SnapMetal (8fe64cb, AdrenoMetal/AdrenoMTLDevice.m; MIT); nothing of either is copied. With Apple GPU families Core Image takes
-# Apple-GPU paths this runtime cannot serve. With the profile: supportsFamily: is YES for Common1-3 and Mac2 only and featureProfile
-# answers 10001 (Mac2 + Common1-3); function pointers, dynamic libraries, ray tracing, SIMD-group/quad-group operations, tile shaders,
-# image blocks and memoryless targets answer NO; minimumLinearTextureAlignmentForPixelFormat: answers at least 64;
-# iosurfaceReadOnlyTextureAlignmentBytes, iosurfaceTextureAlignmentBytes and deviceLinearReadOnlyTextureAlignmentBytes answer 16 (64
-# there sent Core Image's blur into MPS with a nil source). Framebuffer fetch stays the runtime's own answer (yes on Turnip, through
-# rasterization-order attachment access), as SnapMetal answers with this profile: with NO (this patch until 4f819e8) the tablet's first
-# full-GPU desktop (run w3-combined-1-datareset, 15 Nov) drew round shapes as diamonds, no login clock and a dark, opaque menu bar,
-# because Core Animation's corner restore, blur, backdrop and blended materials read the destination and without fetch still take
-# that path. Boot-arg agx-mac-fetch=0 (NATIVE_METAL_MAC_FETCH=0) answers NO again and sets Core Animation's
-# CA_DISABLE_GENERIC_SHADERS (its generic pipeline needs fetch), the earlier behaviour, to compare. Without agx-mac-profile=1 every
-# answer is as before. Re-based onto AdrenoMetal main 8c7f950 (R2507, 17 Nov 2026) with no change to its hunks; it applies on the
-# pin alone now (adrenometal-universal-library-entries.patch, after which it used to go, is upstream since R2507).
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index 8edc46b..2cdae93 100644
+index e3e6ef8..48cd31b 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -4347,6 +4347,10 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+@@ -6048,6 +6048,10 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  @protocol NBOriginalStitching
  - (NSString *)newDagStringWithGraphs:(NSArray<MTLFunctionStitchingGraph *> *)graphs;
  @end
@@ -28,29 +13,10 @@ index 8edc46b..2cdae93 100644
  @interface NBDeviceMethods : NSObject
  @end
  static void fillBaseLimits(id device);
-@@ -4362,7 +4366,18 @@ static void fillBaseLimits(id device);
- // SPI: the row alignment a read-only texture over an IOSurface needs. Answered unasked it was 0 (a divisor for its callers); the linear
- // texture alignment of the widest common format is the same rule this GPU applies to any linear image.
- - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
-+#if TARGET_OS_OSX
-+ // iceland (macOS): the runtime's own answer, asked directly. With the Mac GPU profile the device's minimumLinearTextureAlignmentForPixelFormat:
-+ // answers at least 64 (macProfile), and a 64-byte IOSurface alignment sent Core Image's blur into MPS with a nil source (macos-uke
-+ // gpu/plugin/0001-macos-windowserver.patch, which keeps this answer at the runtime's for that reason). Without the profile nothing changes.
-+ // With the profile it is 16, Metal's own and the runtime's IOSurface alignment (its iosurfaceReadOnlyTextureAlignmentBytes): the
-+ // runtime's per-format linear answer can be 64 or more on this GPU, and 64 here sent Core Image's blur into MPSImageGaussianBlur with
-+ // a nil source, an assertion abort (SnapMetal AdrenoMTLDevice.m, which leaves this to the base class for that reason).
-+ if(macProfile())return 16;
-+ return (NSUInteger)askAnswer(sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),MTLPixelFormatRGBA16Float);
-+#else
-  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),MTLPixelFormatRGBA16Float);
-+#endif
- }
- - (uint64_t)registryID {return gRegistryID;}
- - (NSUInteger)maxBufferLength {return nmb_device_max_buffer_length(gDevice);}
-@@ -4922,7 +4937,78 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
+@@ -6718,7 +6722,78 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg) {
  static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
  static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
- static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+ static BOOL (*gFamilyAnswer)(id,SEL,NSUInteger);
 +#if TARGET_OS_OSX
 +// iceland (macOS), boot-arg agx-mac-profile=1 or NATIVE_METAL_MAC_PROFILE=1 (off by default): the device presents itself as a Mac GPU of no
 +// Apple family. supportsFamily: answers YES for Common1-3 and Mac2 only (not the target families Apple1-3 the runtime adds); function
@@ -119,16 +85,16 @@ index 8edc46b..2cdae93 100644
 + });
 +}
 +#endif
- static BOOL familyForCaller(id self,SEL _cmd,NSInteger family) {
+ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
 +#if TARGET_OS_OSX
 + if(macProfile())return family==MTLGPUFamilyCommon1 || family==MTLGPUFamilyCommon2 || family==MTLGPUFamilyCommon3 || family==MTLGPUFamilyMac2;
 +#endif
   if(family>=1003 && family<2000) {   // MTLGPUFamilyApple3 and up
    Dl_info caller;
    if(dladdr(__builtin_return_address(0),&caller) && caller.dli_fname && strstr(caller.dli_fname,"/RenderBox.framework/"))return NO;
-@@ -5009,6 +5095,43 @@ static void installAnswers(Class cls) {
-   gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
-   method_setImplementation(family,(IMP)familyForCaller);
+@@ -6815,6 +6890,43 @@ static void installAnswers(Class cls) {
+   gSampleCountAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(sampleCount);
+   method_setImplementation(sampleCount,(IMP)sampleCountAnswer);
   }
 +#if TARGET_OS_OSX
 + // iceland (macOS): the Mac GPU profile's withheld features and its linear alignment (macProfile).

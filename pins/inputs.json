@@ -5,7 +5,7 @@
     "repository": "https://github.com/UniXNU/UniXNU",
     "commit": "fce0acbef47d4978e27b8a4c6ee9d62da24281e2",
     "submodules": {
-      "drivers/AdrenoMetal": "b25e48e51dfdf4b3889ede6e701ab7dd59929a03",
+      "drivers/AdrenoMetal": "a4f768f65f08cd7c1b1e33588a1d600774641049",
       "drivers/Adreno740": "0e810388bca8e7b30f7f1b5fb9e148043a61a7ee",
       "drivers/GopFramebuffer": "b0d812d578efa2acb005b66f73168891719af09a",
       "kits/AdrenoPM4": "282606b528b2595bc4274ea7490b62b323f35a5f",
@@ -34,10 +34,10 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "76621feacad28b5a8cc5ea454402d4708ffe4076b6bb3ff00f6b66e063c4e10b"
     },
-    "mac_gpu_profile": {
-      "path": "patches/adrenometal-mac-gpu-profile.patch",
+    "mac_gpu_profile_m50": {
+      "path": "patches/adrenometal-mac-gpu-profile-m50.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "6a987142039ef7d6a7a0cb79a044c429d6eb7b230e6da45068ed8415dfc59ae7"
+      "sha256": "5784b651112406d36db94219971d22b93bbc25d95c78996f7048c072c1b58cf3"
     },
     "source_compile_frameworks": {
       "path": "patches/adrenometal-source-compile-frameworks.patch",
@@ -49,15 +49,10 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "e0878f03be92105eb0f2faaf1120cc0b4c969873d225aba7052068b87b11b774"
     },
-    "surface_import_retry": {
-      "path": "patches/adrenometal-surface-import-retry.patch",
+    "surface_import_retry_m50": {
+      "path": "patches/adrenometal-surface-import-retry-m50.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "ca58955bfaa4d3682e168e71763e3eefc67021e455fab9a2372439044e083ec8"
-    },
-    "render_server_thread_policy": {
-      "path": "patches/adrenometal-render-server-thread-policy.patch",
-      "applies_to": "drivers/AdrenoMetal",
-      "sha256": "b49f7bd2097cb5270cf78abaf34da7a6a1be3f189878386bc2256941d920ef07"
+      "sha256": "244e58da4c3eaf046161e876574a369370c932483f863c31e2991cc5c46e2faa"
     },
     "shader_priming_v2": {
       "path": "patches/adrenometal-shader-priming-v2.patch",
@@ -69,10 +64,15 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "9e37114a87dfad820a7598c2fe989b0d231a79b652a40886d0fa7b329ca1cd8b"
     },
-    "gpu2_bundle": {
-      "path": "patches/adrenometal-gpu2-bundle.patch",
+    "gpu2_m50": {
+      "path": "patches/adrenometal-gpu2-m50.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "83494092331e38b12b3183f90be1ea90f6b373fb7df1b2942c8b548e3d81eb62"
+      "sha256": "f35c400987caaa9f1ff4037dda2a82ae9ff9d48b6987e295bf283f9997298650"
+    },
+    "unixnu_bridge_runtime_patches_332": {
+      "path": "patches/unixnu-bridge-runtime-patches-332.patch",
+      "applies_to": ".",
+      "sha256": "dfd84e77d4fc68d217f66e4ba2ea81134f0c1202c23a101487e9fedf680fed1e"
     }
   },
   "mesa_patches": {
