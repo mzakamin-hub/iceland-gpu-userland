@@ -32,6 +32,8 @@ MIT upstream file under that file's licence. Each file's header says why it exis
 | `mesa-iceland-5-dsb-submit.patch` | Mesa, after UniXNU's record | `dsb sy` before every Submit and at the end of `vkEndCommandBuffer` |
 | `mesa-iceland-7-turnip-skip-invisible-tiles-and-clip-render-area.patch` | Mesa, after UniXNU's record | UniXNU #306's patch byte for byte (MIT): a GMEM tile with no visible view is skipped; a single-subpass LOAD+STORE pass's render area is clipped to its draw scissors (GMEM-aligned) |
 | `mesa-iceland-8-tileskip-switch.patch` | Mesa, after mesa-iceland-7 | one switch for both halves of mesa-iceland-7: `ICE_TU_TILESKIP=0` in a client's environment, else boot-arg `icetileskip=0` for every process; default on |
+| `mesa-iceland-9-gen8-descriptors.patch` | Mesa, after mesa-iceland-8 | (A/B variant branch only) Mesa main d286f87b (!43965 gen8 multi-plane descriptor base), cbdef982 (!44145 NV12 UBWC descriptor format and chroma offset) and 7ea5e51c (!44151 gen8 TEX_LINE_OFFSET), byte for byte, the gen8 fixes UniXNU-piano carries |
+| `mesa-iceland-10-a840-fixes.patch` | Mesa, after mesa-iceland-9 | (A/B variant branch only) A840 Turnip fixes from Mesa main after the pin: !43052 subdraw size, !43118 AVOID_CCU with custom resolve, !45930 A8XX buffer NUM_ELEMENTS, !46105 unused SP_xS_BASEs, !45937 WFI before register reads (hand-ported, same lines), !44365 udiv rounding, !46592 empty-shader dynamic descriptor sizes; the patch header lists the commits and what was left out and why |
 
 Six patches are retired at AdrenoMetal main `8c7f950` (R2507, 17 Nov 2026) because upstream now carries them, and their
 files are gone from `patches/`: `function-lookup-errors` (6d4a3f3), `universal-library-entries` (99da261 + 0e018dc),
