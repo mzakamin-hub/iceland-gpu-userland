@@ -99,6 +99,14 @@
     "mesa_iceland_8": {
       "path": "patches/mesa-iceland-8-tileskip-switch.patch",
       "sha256": "f579d27d80fc469db68bb7a88b41214b70a1420ee4c3087fd20eb5e2eabb6624"
+    },
+    "mesa_iceland_9": {
+      "path": "patches/mesa-iceland-9-gen8-descriptors.patch",
+      "sha256": "186dcd19fbe98ff0a6afa901ac864ea2277403e79e38d833f8e2e1ff71336b3b"
+    },
+    "mesa_iceland_10": {
+      "path": "patches/mesa-iceland-10-a840-fixes.patch",
+      "sha256": "e1d1c4e21c531e0c8c6c57151c8a14a3eba211c5f45341d112f092beda192c9c"
     }
   },
   "shader_check": {
