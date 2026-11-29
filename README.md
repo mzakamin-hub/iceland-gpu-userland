@@ -32,6 +32,7 @@ MIT upstream file under that file's licence. Each file's header says why it exis
 | `mesa-iceland-5-dsb-submit.patch` | Mesa, after UniXNU's record | `dsb sy` before every Submit and at the end of `vkEndCommandBuffer` |
 | `mesa-iceland-7-turnip-skip-invisible-tiles-and-clip-render-area.patch` | Mesa, after UniXNU's record | UniXNU #306's patch byte for byte (MIT): a GMEM tile with no visible view is skipped; a single-subpass LOAD+STORE pass's render area is clipped to its draw scissors (GMEM-aligned) |
 | `mesa-iceland-8-tileskip-switch.patch` | Mesa, after mesa-iceland-7 | one switch for both halves of mesa-iceland-7: `ICE_TU_TILESKIP=0` in a client's environment, else boot-arg `icetileskip=0` for every process; default on |
+| `mesa-iceland-12-queue-finish-barrier.patch` | Mesa, after mesa-iceland-8 | Mesa main 99c1fd04 (MR !45829, MIT) re-cut on the pin: util_queue_finish destroys its barrier on the waiting thread after every finish fence, not in the last worker to leave it (on Apple util_barrier is the mutex + condition-variable fallback, whose wait answers true for every waiter, so each worker destroyed it). Found on Darwin by breezeczz/UniXNU-caihong 9977d5de patches/mesa/opd2404-queue-finish-barrier.patch. A pure fix, no switch |
 
 Six patches are retired at AdrenoMetal main `8c7f950` (R2507, 17 Nov 2026) because upstream now carries them, and their
 files are gone from `patches/`: `function-lookup-errors` (6d4a3f3), `universal-library-entries` (99da261 + 0e018dc),
