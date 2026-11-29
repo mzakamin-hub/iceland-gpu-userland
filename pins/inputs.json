@@ -107,6 +107,10 @@
     "mesa_iceland_10": {
       "path": "patches/mesa-iceland-10-a840-fixes.patch",
       "sha256": "e1d1c4e21c531e0c8c6c57151c8a14a3eba211c5f45341d112f092beda192c9c"
+    },
+    "mesa_iceland_11": {
+      "path": "patches/mesa-iceland-11-e4-d2.patch",
+      "sha256": "fa3136faba9eab159dacfbe5bab8c9004087829d2a25982129e9226b2ed88bf9"
     }
   },
   "shader_check": {

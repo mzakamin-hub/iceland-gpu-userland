@@ -1,0 +1,117 @@
+# mesa-iceland-11 (GPU2, MIT like Mesa): after mesa-iceland-10. Upstream Mesa fixes merged to main 25-28 Nov 2026 (survey E-4) and
+# UniXNU's Darwin heap fallback (survey D2), each applied exactly (git apply, full context) on the pin + UniXNU's record + ours 2..10:
+#   df84ca3e69 ir3/array_to_ssa: don't resolve readers to deleted phis (!46182; a heap use-after-free in the compiler)
+#   175382d00f ir3/cf: check each use against the original opcode (!46754; a wrong-signedness fold)
+#   497c9e9ef4 tu: Use the empty FS when linking without a fragment shader library (!46779; a pipeline with no fragment function)
+#   UniXNU/UniXNU edbf64a4 patches/mesa/mesa-darwin-os-misc-sysctl.patch (MIT; UniXNU #332): os_misc.c takes the Apple sysctl
+#     paths instead of sysconf on Apple, and tu_knl_darwin_load falls back to 3/4 of hw.memsize (else 4 GiB) when the system heap
+#     size reads 0 (VK_ERROR_OUT_OF_DEVICE_MEMORY in com.apple.WebKit.GPU's strict sandbox)
+# Not here (each rests on Mesa main after our pin 85fda3b, so a port would be new code, not upstream's lines):
+#   !46398 ir3/sched a0.x/a1.x scheduling (8 commits; 1, 7 and 8 fail on our older ir3_sched.c / instr-a3xx.h; a perf change),
+#   !46637 occlusion query availability order (on the later reset_query_pool<CHIP> rework and the later end-of-query layout),
+#   !46775 tu_program_state by pointer (a perf change; 2 of its 10 hunks are on uses_bindless_base_addrs, added after the pin).
+# One diff per file.
+diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+index dacd516..cb69f0d 100644
+--- a/src/freedreno/ir3/ir3_array_to_ssa.c
++++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept.
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
+diff --git a/src/freedreno/ir3/ir3_cf.c b/src/freedreno/ir3/ir3_cf.c
+index 50936fe..75af1bd 100644
+--- a/src/freedreno/ir3/ir3_cf.c
++++ b/src/freedreno/ir3/ir3_cf.c
+@@ -85,7 +85,7 @@ all_uses_safe_conv(struct ir3_instruction *conv_src, type_t src_type)
+    opc_t opc = conv_src->opc;
+    bool first = true;
+    foreach_ssa_use (use, conv_src) {
+-      opc_t new_opc = opc;
++      opc_t new_opc = conv_src->opc;
+       if (!is_safe_conv(use, src_type, &new_opc, conv_src))
+          return false;
+       /* Check if multiple uses have conflicting requirements on the opcode.
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 97a7211..a6e4afc 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -11,6 +11,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/sysctl.h>
+ #include <unistd.h>
+ 
+ #include <IOKit/IOKitLib.h>
+@@ -2273,6 +2274,16 @@ tu_knl_darwin_load(struct tu_instance *instance)
+    device->sync_types[2] = NULL;
+ 
+    device->heap.size = tu_get_system_heap_size(device);
++   if (device->heap.size == 0) {
++      /* Safety net under -DNDEBUG: never leave heap.size == 0 in strict sandboxes. */
++      uint64_t memsize = 0;
++      size_t len = sizeof(memsize);
++      int mib[2] = { CTL_HW, HW_MEMSIZE };
++      if (sysctl(mib, 2, &memsize, &len, NULL, 0) == 0 && memsize > 0)
++         device->heap.size = (memsize * 3) / 4;
++      else
++         device->heap.size = 4ULL * 1024ULL * 1024ULL * 1024ULL;
++   }
+    device->heap.used = 0u;
+    device->heap.flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+ 
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 087b4a9..c9dfdec 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -2164,6 +2164,15 @@ done:
+       }
+    }
+ 
++   /* A complete pipeline may not have FS at all, which is allowed when rasterizer discard is statically enabled. */
++   if (pipeline->type == TU_PIPELINE_GRAPHICS && !shaders[MESA_SHADER_FRAGMENT]) {
++      assert(builder->graphics_state.rs && builder->graphics_state.rs->rasterizer_discard_enable &&
++             !BITSET_TEST(builder->graphics_state.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE));
++      shaders[MESA_SHADER_FRAGMENT] =
++         builder->fragment_density_map ? builder->device->empty_fs_fdm : builder->device->empty_fs;
++      vk_pipeline_cache_object_ref(&shaders[MESA_SHADER_FRAGMENT]->base);
++   }
++
+    if (shaders[MESA_SHADER_VERTEX]) {
+       const struct ir3_shader_variant *vs =
+          shaders[MESA_SHADER_VERTEX]->variant;
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 7c1bf83..ad68d0b 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -356,7 +356,7 @@ os_set_option(const char *name, const char *value, bool override)
+ bool
+ os_get_total_physical_memory(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if HAVE_SYSCONF && !DETECT_OS_APPLE
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+@@ -484,7 +484,7 @@ os_get_available_system_memory(uint64_t *size)
+ bool
+ os_get_page_size(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if HAVE_SYSCONF && !DETECT_OS_APPLE
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+    if (page_size <= 0)
