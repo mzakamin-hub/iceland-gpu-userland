@@ -1,6 +1,7 @@
 // Ours (MIT). See iceland-camera-kernel.h.
 #include "iceland-camera-kernel.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 
 #include <pthread.h>
