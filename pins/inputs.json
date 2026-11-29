@@ -69,10 +69,10 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "9e37114a87dfad820a7598c2fe989b0d231a79b652a40886d0fa7b329ca1cd8b"
     },
-    "gpuadd_bundle": {
-      "path": "patches/adrenometal-gpuadd-bundle.patch",
+    "gpu2_bundle": {
+      "path": "patches/adrenometal-gpu2-bundle.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "50e54f72af5dad58b9cef3318be090affdb7675a652b8cc01faafc2ba0591cb3"
+      "sha256": "83494092331e38b12b3183f90be1ea90f6b373fb7df1b2942c8b548e3d81eb62"
     }
   },
   "mesa_patches": {

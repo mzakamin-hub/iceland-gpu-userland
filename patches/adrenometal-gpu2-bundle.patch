@@ -154,17 +154,17 @@ index 8c64a98..903ffa5 100644
  
  }  // namespace gpupresent
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index d98a57f..d80e4c8 100644
+index d98a57f..c076107 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -573,6 +573,31 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
+@@ -573,6 +573,48 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
   os_log(OS_LOG_DEFAULT,"%{public}s",glogText.UTF8String?:"?");}}while(0)
  #define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];GLOG(@"%@",nbText);noteProblem(nbText);\
   if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}while(0)
 +// iceland GPUADD (29 Nov 2026): the GPU add-on bundle's switches. Each is one boot-arg word, matched as a whole word, or an environment
 +// variable for a host check; absent, the frontend is as it was.
 +// - agx-usecount=cb (NATIVE_METAL_USECOUNT=cb): the render server counts an IOSurface in use while a command buffer that names it is in
-+//   flight (counted once per surface at -own:, given back at -disown), not for its texture's lifetime. After UniXNU/AdrenoMetal PR #76
++//   flight (at -own:, given back at -disown; GPU2: upstream's code, see m2v-surface-use-cmdbuf below), not for its texture's lifetime. After UniXNU/AdrenoMetal PR #76
 +//   (GIT-LINCC, head 1c922c3f, MIT): CAImageQueue keeps the textures of a camera / video ring, which kept every slot of the ring in use
 +//   and starved the producer's pixel buffer pool.
 +// - agx-present-sync=1 (NATIVE_METAL_PRESENT_SYNC=1): the render server's command buffers that write a surface are waited for at
@@ -183,13 +183,30 @@ index d98a57f..d80e4c8 100644
 +  if((at==args || at[-1]==' ') && (!at[length] || at[length]==' '))return true;
 + return false;
 +}
-+static bool useCountPerCommand() {static const bool on=gpuaddWord("NATIVE_METAL_USECOUNT","cb","agx-usecount=cb");return on;}
++// iceland GPU2 (29 Nov 2026, wave 29-Nov-b): two more switches, off when absent.
++// - m2v-surface-use-cmdbuf=1 (METAL2VULKAN_SURFACE_USE_CMDBUF=1): the render server counts an IOSurface in use for each in-flight
++//   command buffer that owns one of its textures (+1 at -own:, given back at -disown: real completion, a local refusal, a failed
++//   commit or the command buffer's end), not for the texture's lifetime. UniXNU/AdrenoMetal 397283c0 (MIT; upstream's "C2
++//   CAImageQueue deadlock" fix, host tests f4811ff2), whose default is 1 since then (95f8a0df keeps it); here it is off unless named.
++//   agx-usecount=cb (GPUADD, after PR #76) now turns on this same code: one implementation, upstream's (a surface is counted once per
++//   owned texture, as upstream, where PR #76 counted it once per command buffer), and either word logs its own name.
++// - agx-cbsched=1 (NATIVE_METAL_CBSCHED=1): a command buffer that fails (a local refusal, a failed commit, a runtime error) still runs
++//   its scheduled handlers, before its completed handlers, as Metal does; a scheduled or completed handler added after that delivery
++//   runs at once (asynchronously) instead of never. UniXNU/AdrenoMetal e14b5d02 (MIT; ANGLE's Metal backend in Electron / QQ advances
++//   its scheduled serial in a scheduled handler and blocks EGL_ClientWaitSyncKHR on it: a 50 s GpuWatchdog deadlock).
++static int surfaceUseWord() {
++ static const int word=gpuaddWord("METAL2VULKAN_SURFACE_USE_CMDBUF","1","m2v-surface-use-cmdbuf=1")?1:
++                       gpuaddWord("NATIVE_METAL_USECOUNT","cb","agx-usecount=cb")?2:0;
++ return word;
++}
++static bool useCountPerCommand() {return surfaceUseWord()!=0;}
++static bool cbSchedOn() {static const bool on=gpuaddWord("NATIVE_METAL_CBSCHED","1","agx-cbsched=1");return on;}
 +static bool presentSyncOn() {static const bool on=gpuaddWord("NATIVE_METAL_PRESENT_SYNC","1","agx-present-sync=1");return on;}
 +static bool bindCacheOn() {static const bool on=gpuaddWord("NATIVE_METAL_BINDCACHE","1","agx-bindcache=1");return on;}
  // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
  // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
  // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
-@@ -1745,7 +1770,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
+@@ -1745,7 +1787,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
   // What it was made of (a viewed texture, a buffer, a heap) may be discarded now: the age timer runs again if that waits for it.
   if(_parent || _parentHeap || _buffer)armPurgeAge();
  }
@@ -198,7 +215,7 @@ index d98a57f..d80e4c8 100644
  - (MTLTextureType)textureType {return (MTLTextureType)_descriptor.type;}
  - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
  - (NSUInteger)width {return _descriptor.width;}
-@@ -2830,6 +2855,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+@@ -2830,6 +2872,8 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
   uint32_t createCpu,createTid,commitCpu,commitTid;
   BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
   std::vector<WatchedSource> watched;
@@ -207,7 +224,15 @@ index d98a57f..d80e4c8 100644
  }
  @property(nonatomic) NmbCommandBuffer *handle;
  @property(nonatomic,strong) NBQueue *queue;
-@@ -3240,9 +3267,57 @@ static uint64_t encodeCommandOf(id object) {
+@@ -2854,6 +2898,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+ @property(nonatomic,strong) dispatch_group_t handlers;
+ @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+ @property(nonatomic) BOOL schedulingDelivered;
++@property(nonatomic) BOOL completionDelivered;   // agx-cbsched=1: -finish took the completed handlers (a later one runs at once)
+ // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
+ // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
+ @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
+@@ -3240,9 +3285,57 @@ static uint64_t encodeCommandOf(id object) {
   if([object isKindOfClass:[NBEncoder class]])return ((NBEncoder *)object).commandBuffer->traceNumber;
   return 0;
  }
@@ -252,20 +277,20 @@ index d98a57f..d80e4c8 100644
  @implementation NBEncoder {
   std::unique_ptr<DrawStateNote> _drawNote;
 + std::unique_ptr<BindCache> _bindCache;   // agx-bindcache=1
-+}
+ }
 +// agx-bindcache=1: this encoder's slots, or nullptr (switch off, or a diagnostic that must see every bind: then what was known goes).
 +- (BindCache *)bindCache {
 + if(!bindCacheOn())return nullptr;
 + if(gDrawStats || dumpMaybe(_commandBuffer)){_bindCache.reset();return nullptr;}
 + if(!_bindCache)_bindCache.reset(new BindCache);
 + return _bindCache.get();
- }
++}
 +// agx-bindcache=1: the slot holds bytes now, not a buffer (the compute and render encoders' bytes: overrides call it).
 +- (void)forgetBuffer:(NSUInteger)index stage:(uint32_t)stage {if(_bindCache)_bindCache->forget(BindCache::kBuffer,stage,index);}
  - (void)dealloc {DetailSpan timing(16,(uintptr_t)_handle);if(_handle)nmb_encoder_discard(_handle);}
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
  - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
-@@ -3402,6 +3477,7 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3402,6 +3495,7 @@ static uint64_t encodeCommandOf(id object) {
  // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
  - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
   if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
@@ -273,7 +298,7 @@ index d98a57f..d80e4c8 100644
   if(buffer)[_commandBuffer own:buffer];
   if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
   if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
-@@ -3409,6 +3485,10 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3409,6 +3503,10 @@ static uint64_t encodeCommandOf(id object) {
  }
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
@@ -284,7 +309,7 @@ index d98a57f..d80e4c8 100644
   if(gDrawStats)[self noteState:kDSTexture key:stage<<8|(uint32_t)index object:(__bridge const void *)texture value:0];
   static const bool captureInputs=getenv("NATIVE_METAL_DUMP_INPUTS")!=nullptr;
   const bool captureInput=stage==2 && captureInputs;
-@@ -3433,6 +3513,7 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3433,6 +3531,7 @@ static uint64_t encodeCommandOf(id object) {
  }
  - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
   if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
@@ -292,7 +317,7 @@ index d98a57f..d80e4c8 100644
   if(sampler)[_commandBuffer own:sampler];
   [self dumpBind:sampler index:index stage:stage+8];
   if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
-@@ -3460,6 +3541,7 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3460,6 +3559,7 @@ static uint64_t encodeCommandOf(id object) {
  - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
  - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
  - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
@@ -300,7 +325,7 @@ index d98a57f..d80e4c8 100644
   id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
   if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
-@@ -3472,6 +3554,11 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3472,6 +3572,11 @@ static uint64_t encodeCommandOf(id object) {
  @end
  @implementation NBComputeEncoder
  - (MTLDispatchType)dispatchType {return self.dispatch;}
@@ -312,7 +337,7 @@ index d98a57f..d80e4c8 100644
  - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
   if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
   [self.commandBuffer own:state];
-@@ -3524,6 +3611,11 @@ static uint64_t encodeCommandOf(id object) {
+@@ -3524,6 +3629,11 @@ static uint64_t encodeCommandOf(id object) {
  @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
  @end
  @implementation NBRenderEncoder
@@ -324,22 +349,24 @@ index d98a57f..d80e4c8 100644
  - (void)noteDrawArea {
   if(!_targetW)return;
   if(_drawn[2]<=_drawn[0] || _drawn[3]<=_drawn[1]){memcpy(_drawn,_scissor,sizeof _drawn);return;}
-@@ -4160,18 +4252,38 @@ static char kUserDictionaryKey;
+@@ -4160,10 +4270,31 @@ static char kUserDictionaryKey;
   return self;
  }
  - (void)dealloc {DetailSpan timing(17,(uintptr_t)_handle);[self disown];nmb_command_buffer_release(_handle);}
-+// agx-usecount=cb (UniXNU/AdrenoMetal PR #76): the render server counts a surface this command buffer names in use once (a planar
-+// surface's Y and CbCr views are one surface), until -disown: real completion (-finish), a local refusal, or the command buffer's end.
++// m2v-surface-use-cmdbuf=1 / agx-usecount=cb (UniXNU/AdrenoMetal 397283c0, MIT): the render server counts the surface of each texture
++// this command buffer owns in use (+1 per owned texture, as upstream), until -disown: real completion (-finish), a local refusal, a
++// failed commit, or the command buffer's end (dealloc).
 +- (void)countSurfaceOf:(id)resource {
 + if(![resource isKindOfClass:[NBTexture class]])return;
 + IOSurfaceRef surface=[(NBTexture *)resource surface];
 + if(!surface)return;
-+ std::lock_guard<std::mutex> guard(surfaceUseLock);
-+ if(std::find(countedSurfaces.begin(),countedSurfaces.end(),surface)!=countedSurfaces.end())return;
-+ countedSurfaces.push_back((IOSurfaceRef)CFRetain(surface));
 + IOSurfaceIncrementUseCount(surface);
++ CFRetain(surface);
++ {std::lock_guard<std::mutex> guard(surfaceUseLock);countedSurfaces.push_back(surface);}
 + static std::atomic<bool> announced{false};
-+ if(!announced.exchange(true))GLOG(@"native-metal: agx-usecount=cb: render-server IOSurface use counted per in-flight command buffer");
++ if(!announced.exchange(true))
++  GLOG(@"native-metal: %s: render-server IOSurface use counted per in-flight command buffer",
++       surfaceUseWord()==1?"m2v-surface-use-cmdbuf=1":"agx-usecount=cb");
 +}
 +- (void)releaseCountedSurfaces {
 + std::vector<IOSurfaceRef> counted;
@@ -350,12 +377,11 @@ index d98a57f..d80e4c8 100644
   const NSUInteger before=_resourceOwners.count;
   [_resourceOwners addObject:resource];
   if(_resourceOwners.count!=before) {
++  if(gCountsSurfaceUse && useCountPerCommand())[self countSurfaceOf:resource];   // upstream counts before the hold
    if([(NBObject *)resource purgeHold:YES])noteLateUse();
    if(![(NBObject *)resource keepForCommand:_handle])[self refuse:lastError()];
-+  if(gCountsSurfaceUse && useCountPerCommand())[self countSurfaceOf:resource];
   }
- }
- // The resources go: the command buffer completed, was refused, or was released without a commit.
+@@ -4172,6 +4303,7 @@ static char kUserDictionaryKey;
  - (void)disown {
   for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
   [_resourceOwners removeAllObjects];
@@ -363,7 +389,96 @@ index d98a57f..d80e4c8 100644
  }
  - (void)watchTexture:(NBTexture *)texture {
   const uint8_t *bytes=texture.surface?(const uint8_t *)IOSurfaceGetBaseAddress(texture.surface):(const uint8_t *)texture.buffer.wrapped;
-@@ -4524,6 +4636,20 @@ static char kUserDictionaryKey;
+@@ -4392,8 +4524,38 @@ static char kUserDictionaryKey;
+  }
+  return made;
+ }
+-- (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+-- (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
++// agx-cbsched=1 (UniXNU/AdrenoMetal e14b5d02, MIT): a handler added after its kind was delivered runs at once (asynchronously), as
++// Metal runs it, instead of waiting in a list nobody reads again. Counted; the first and every 1000th are logged.
++static std::atomic<uint64_t> gCbSchedLate{0},gCbSchedFailed{0};
++static void cbSchedNote(std::atomic<uint64_t> &count,const char *what) {
++ const uint64_t n=++count;
++ if(n==1 || n%1000==0)
++  GLOG(@"native-metal: agx-cbsched=1: %s (%llu so far; late handlers %llu, failed command buffers %llu)",what,
++       (unsigned long long)n,(unsigned long long)gCbSchedLate.load(),(unsigned long long)gCbSchedFailed.load());
++}
++- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ if(!cbSchedOn()){@synchronized(self){[_scheduledHandlers addObject:[block copy]];}return;}
++ MTLCommandBufferHandler copy=[block copy];
++ bool already=false;
++ @synchronized(self){if(_schedulingDelivered)already=true;else [_scheduledHandlers addObject:copy];}
++ if(already) {
++  cbSchedNote(gCbSchedLate,"a scheduled handler added after scheduling ran at once");
++  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
++ }
++}
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
++ if(!block)return;
++ if(!cbSchedOn()){@synchronized(self){[_completedHandlers addObject:[block copy]];}return;}
++ MTLCommandBufferHandler copy=[block copy];
++ bool already=false;
++ @synchronized(self){if(_completionDelivered)already=true;else [_completedHandlers addObject:copy];}
++ if(already) {
++  cbSchedNote(gCbSchedLate,"a completed handler added after completion ran at once");
++  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
++  dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
++ }
++}
+ // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
+ - (void)presentDrawable:(id<MTLDrawable>)drawable {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
+ - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time {[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:time];}];}
+@@ -4424,6 +4586,18 @@ static char kUserDictionaryKey;
+   if(r.index==self.commitIndex)r.scheduledUs=took;
+  }
+  NSArray *handlers;
++ if(cbSchedOn()) {
++  // agx-cbsched=1 (e14b5d02): scheduling is delivered once, here or by -finish for a command buffer that failed first.
++  bool leave=false;
++  @synchronized(self){
++   if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
++  }
++  if(leave) {
++   for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
++   dispatch_group_leave(self->_schedulingHandlers);
++  }
++  return;
++ }
+  @synchronized(self){
+   _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
+  }
+@@ -4475,11 +4649,27 @@ static char kUserDictionaryKey;
+   nmb_command_buffer_release(handle);
+  }
+  NSArray *completedHandlers;
++ NSArray *scheduledHandlers=nil;
++ bool leaveScheduling=false;
+  @synchronized(self){
++  if(cbSchedOn()) {
++   // agx-cbsched=1 (e14b5d02): Metal runs a failed command buffer's scheduled handlers too, before its completed handlers (ANGLE
++   // Metal advances its scheduled serial in one and blocks EGL_ClientWaitSyncKHR on it). From here on a new handler runs at once.
++   if(!_schedulingDelivered){
++    _schedulingDelivered=YES;leaveScheduling=true;
++    scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
++   }
++   _completionDelivered=YES;
++  }
+   // A frontend refusal or a failed submission never scheduled. Unblock its waiter without inventing a scheduled event.
+-  if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
++  else if(!_schedulingDelivered){_schedulingDelivered=YES;[_scheduledHandlers removeAllObjects];dispatch_group_leave(_schedulingHandlers);}
+   completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
+  }
++ if(leaveScheduling) {
++  if(scheduledHandlers.count)cbSchedNote(gCbSchedFailed,"a command buffer that never scheduled ran its scheduled handlers before completion");
++  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
++  dispatch_group_leave(self->_schedulingHandlers);
++ }
+  if(!watched.empty()) {
+   // A command buffer refused before its commit never hashed its sources.
+   for(const WatchedSource &source:watched)
+@@ -4524,6 +4714,20 @@ static char kUserDictionaryKey;
   frontStage(traceNumber,self.commitIndex,2);
   ENCODE([self submit]);
   encodeFlush();
