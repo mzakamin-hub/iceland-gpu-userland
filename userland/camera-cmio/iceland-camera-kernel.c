@@ -173,9 +173,15 @@ int iceland_camera_kernel_torn(iceland_camera_kernel *kernel, const iceland_came
 {
     iceland_camera_kernel_info info;
 
+    uint64_t buffers, hold;
+
     if (iceland_camera_kernel_get_info(kernel, &info) != 0)
         return 1;
-    return info.frames >= frame->sequence + 2;
+    // CAM3: the kernel keeps a frame's buffer away from the write master for (its buffer count - 2) frames (4 buffers,
+    // the default: 2, as before; icecam_bufs=6: 4); a kernel never answers fewer than 4 buffers
+    buffers = info.buffer_count;
+    hold = buffers > 4 ? buffers - 2 : 2;
+    return info.frames >= frame->sequence + hold;
 }
 
 void iceland_camera_note(uint64_t kind, uint64_t a, uint64_t b)

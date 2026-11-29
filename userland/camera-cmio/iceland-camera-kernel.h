@@ -16,7 +16,8 @@
 //
 // The ring: the driver writes its three buffers in turn. The buffer of frame S stays as it is until frame S + 2 is
 // announced, so a reader copies (or converts) the frame and then asks selector 3: if the newest sequence is S + 2 or
-// more, the copy may be torn and is dropped.
+// more, the copy may be torn and is dropped. CAM3: with more buffers (the kernel word icecam_bufs=5 or 6: selector 3's
+// buffer count) the buffer stays as it is until S + (count - 2) is announced; 4 buffers keep the S + 2 rule.
 #ifndef ICELAND_CAMERA_KERNEL_H
 #define ICELAND_CAMERA_KERNEL_H
 

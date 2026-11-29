@@ -12,9 +12,9 @@
 	<key>CFBundleName</key>
 	<string>iceland-camera-probe</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3</string>
+	<string>0.4</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>NSCameraUsageDescription</key>
 	<string>The camera probe takes pictures from the tablet's front camera to check that it works.</string>
 </dict>
