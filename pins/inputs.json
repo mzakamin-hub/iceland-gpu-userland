@@ -69,10 +69,20 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "9e37114a87dfad820a7598c2fe989b0d231a79b652a40886d0fa7b329ca1cd8b"
     },
-    "set_bundle": {
-      "path": "patches/adrenometal-set-bundle.patch",
+    "gpu3_bundle": {
+      "path": "patches/adrenometal-gpu3-bundle.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "98faa003b783b18ca57f70d241ffdd24631020c9a603a439d650e7371b42bc49"
+      "sha256": "132aa7ad976614db525c586fab7ceecfe32a757c7ce20dcee18340d907736099"
+    },
+    "m2v_discard_uncommitted": {
+      "path": "patches/adrenometal-m2v-discard-uncommitted.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "04618a94dc6b0e5983878f37e9969efe6c115a0a7023dd14cc8ff9d7605db49f"
+    },
+    "unixnu_bridge_runtime_0090": {
+      "path": "patches/unixnu-bridge-runtime-0090.patch",
+      "applies_to": ".",
+      "sha256": "444e6348e0af1f23d4723f0774ab2c7c0fc6f7b0a53e8c9482a64571ee6cf657"
     }
   },
   "mesa_patches": {

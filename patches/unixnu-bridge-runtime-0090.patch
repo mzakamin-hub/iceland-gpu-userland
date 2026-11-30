@@ -1,0 +1,12 @@
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index f287800..396b2fc 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -32,6 +32,7 @@ SOURCE = args.source.resolve()
+ if subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text=True).strip() != PIN:
+     raise SystemExit('Translator revision differs from the qualified source pin')
+ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
++    '0090-discard-uncommitted-queue-reservations.patch',
+ ]]
+ 
+ 
