@@ -1,0 +1,336 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 249201b..51faedf 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -54,6 +54,7 @@
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeGpuTrace.h"
+ #include "NativeGpuLatency.h"
++#include "TextureTransferLayout.h"
+ 
+ extern "C" void sys_dcache_flush(void *start, size_t length);
+ 
+@@ -1816,6 +1817,33 @@ static size_t pvrtcLevelBytes(uint32_t width,uint32_t height,bool twoBit) {
+  while(down*4u<height)down<<=1;
+  return (size_t)across*down*8;
+ }
++// iceland GPUX (30 Nov 2026): a CPU transfer of a block-compressed texture (replaceRegion / getBytes) is sized in rows of blocks, after
++// Thxsry/unixnu-elden dd5b19bf "Size compressed Metal texture transfers in block rows" (MIT; TextureTransferLayout.h is that commit's
++// file). The byte count handed to the bridge was bytesPerRow times the region's texel rows: for a 4 x 4-block format four times the
++// rows the caller's bytes hold (the bridge's HostBytes, and getBytes' slice, then reach past the caller's buffer), and 0 for one row of
++// blocks given bytesPerRow 0 (a small mip: refused as a TextureBytesLayout). It now ends at the region's last byte, as metal2vulkan's
++// own copy check counts: (depth - 1) images, (block rows - 1) rows and one row of whole blocks. A format without blocks is sized as
++// before. Block sizes are dvmBlockFormat's (BC, ETC2 / EAC, ASTC); PVRTC is decoded on the CPU before this.
++static bool dvmBlockFormat(MTLPixelFormat format, NSUInteger &bytes, NSUInteger &width, NSUInteger &height);
++static std::optional<TextureTransferLayout> hostTransfer(MTLPixelFormat format, MTLSize size, NSUInteger row,
++                                                        const NSUInteger *image) {
++ NSUInteger blockBytes=0, blockWidth=1, blockHeight=1;
++ dvmBlockFormat(format,blockBytes,blockWidth,blockHeight);
++ const auto transfer=textureTransferLayout(size.width,size.height,size.depth,row,
++                              image?std::optional<uint64_t>(*image):std::nullopt,
++                              blockBytes,blockWidth,blockHeight);
++ // iceland: one line per process, at its first block-compressed transfer, so a run shows the block-row sizing ran.
++ static std::atomic<bool> told{false};
++ if(blockBytes && transfer && !told.exchange(true)) {
++  const unsigned long long texelRows=(unsigned long long)row*size.height,
++   before=(size.depth>1?(image?(unsigned long long)*image:texelRows)*(size.depth-1):0)+texelRows;
++  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: texture-transfer: fmt %lu %lux%lux%lu bytesPerRow %lu in %lux%lu blocks of %lu "
++         "bytes: %llu bytes (texel rows gave %llu)",(unsigned long)format,(unsigned long)size.width,(unsigned long)size.height,
++         (unsigned long)size.depth,(unsigned long)row,(unsigned long)blockWidth,(unsigned long)blockHeight,(unsigned long)blockBytes,
++         (unsigned long long)transfer->length,before);
++ }
++ return transfer;
++}
+ // All clients use one sample by default. The override also allows host qualification.
+ static bool singleSample() {
+  static const bool enabled=[] {
+@@ -1961,9 +1989,8 @@ NB_RESOURCE_SPI
+  if(isPvrtc(format))format=(MTLPixelFormat)pvrtcCarrier(format);
+  return [self view:nmb_texture_new_view_swizzle(_handle,format,type,l,r,packedSwizzle(swizzle))];
+ }
+-- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
++- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row imagePitch:(const NSUInteger *)image {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+  if(gLogTextures && textureLogTurn())
+   GLOG(@"native-metal: texture-log %llu replaceRegion origin %lu,%lu size %lux%lu level %lu slice %lu rows %lu | texture %llux%llu fmt %llu "
+         @"options %llx surface %u",(unsigned long long)gTexturesLogged.load(),(unsigned long)r.origin.x,(unsigned long)r.origin.y,
+@@ -1975,7 +2002,12 @@ NB_RESOURCE_SPI
+    _pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165)];
+   return;
+  }
+- if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
++ const auto transfer=hostTransfer((MTLPixelFormat)_descriptor.format,r.size,row,image);
++ if(!transfer){NBLOG(@"native-metal: replaceRegion invalid transfer layout");return;}
++ if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,transfer->imagePitch,transfer->length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
++}
++- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
++ [self replaceRegion:r mipmapLevel:level slice:slice withBytes:bytes bytesPerRow:row imagePitch:&image];
+ }
+ - (void)replacePvrtcRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes length:(size_t)length {
+  const bool twoBit=_pvrtc==160 || _pvrtc==161 || _pvrtc==164 || _pvrtc==165,alpha=_pvrtc>=164;
+@@ -1988,15 +2020,19 @@ NB_RESOURCE_SPI
+   NBLOG(@"native-metal: PVRTC replaceRegion refused: %@",lastError());
+ }
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
+- [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height];
++ [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row imagePitch:nullptr];
+ }
+-- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
++- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row imagePitch:(const NSUInteger *)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+- const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+- if(!nmb_texture_get_bytes(_handle,bytes,row,image,length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
++ const auto transfer=hostTransfer((MTLPixelFormat)_descriptor.format,r.size,row,image);
++ if(!transfer){NBLOG(@"native-metal: getBytes invalid transfer layout");return;}
++ if(!nmb_texture_get_bytes(_handle,bytes,row,transfer->imagePitch,transfer->length,region,level,slice))NBLOG(@"native-metal: getBytes refused: %@",lastError());
++}
++- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice {
++ [self getBytes:bytes bytesPerRow:row imagePitch:&image fromRegion:r mipmapLevel:level slice:slice];
+ }
+ - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)row fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level {
+- [self getBytes:bytes bytesPerRow:row bytesPerImage:row*r.size.height fromRegion:r mipmapLevel:level slice:0];
++ [self getBytes:bytes bytesPerRow:row imagePitch:nullptr fromRegion:r mipmapLevel:level slice:0];
+ }
+ @end
+ // A command can use many independent imports/views of one IOSurface. Their
+diff --git a/TextureTransferLayout.h b/TextureTransferLayout.h
+new file mode 100644
+index 0000000..4475808
+--- /dev/null
++++ b/TextureTransferLayout.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++struct TextureTransferLayout {
++    uint64_t imagePitch;
++    uint64_t length;
++};
++
++// The Rust bridge borrows a slice ending at the last accessible byte. Block-compressed
++// textures expose rows of whole blocks, even when a mip is smaller than a block.
++inline std::optional<TextureTransferLayout>
++textureTransferLayout(uint64_t width, uint64_t height, uint64_t depth,
++                      uint64_t rowPitch, std::optional<uint64_t> imagePitch,
++                      uint64_t blockBytes, uint64_t blockWidth, uint64_t blockHeight) {
++    if (!width || !height || !depth)
++        return TextureTransferLayout{imagePitch.value_or(0), 0};
++
++    uint64_t rows = height;
++    uint64_t lastRow = rowPitch;
++    if (blockBytes) {
++        rows = 1 + (height - 1) / blockHeight;
++        const uint64_t across = 1 + (width - 1) / blockWidth;
++        if (__builtin_mul_overflow(across, blockBytes, &lastRow))
++            return std::nullopt;
++        // A nonzero pitch shorter than a block row cannot describe that row.
++        if (rowPitch && rowPitch < lastRow)
++            return std::nullopt;
++    }
++
++    uint64_t image = imagePitch.value_or(0);
++    if (!imagePitch && depth > 1 && __builtin_mul_overflow(rows, rowPitch, &image))
++        return std::nullopt;
++
++    uint64_t precedingImages, precedingRows, length;
++    if (__builtin_mul_overflow(depth - 1, image, &precedingImages) ||
++        __builtin_mul_overflow(rows - 1, rowPitch, &precedingRows) ||
++        __builtin_add_overflow(precedingImages, precedingRows, &length) ||
++        __builtin_add_overflow(length, lastRow, &length) || length > PTRDIFF_MAX)
++        return std::nullopt;
++    return TextureTransferLayout{image, length};
++}
+diff --git a/tests/test_texture_transfer_layout.cpp b/tests/test_texture_transfer_layout.cpp
+new file mode 100644
+index 0000000..111285d
+--- /dev/null
++++ b/tests/test_texture_transfer_layout.cpp
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#include "TextureTransferLayout.h"
++#include <cassert>
++
++int main() {
++    // The last row of ASTC blocks can end at the caller's allocation boundary.
++    auto packed = textureTransferLayout(7, 9, 1, 32, 0, 16, 4, 4);
++    auto padded = textureTransferLayout(7, 9, 1, 64, 0, 16, 4, 4);
++    assert(packed && packed->length == 96);
++    assert(padded && padded->length == 160);
++
++    // bytesPerRow may be zero for a single block row.
++    auto mip = textureTransferLayout(1, 1, 1, 0, std::nullopt, 16, 12, 10);
++    assert(mip && mip->length == 16);
++
++    // The convenience selector implies three padded block rows per image.
++    auto volume = textureTransferLayout(7, 9, 3, 64, std::nullopt, 16, 4, 4);
++    assert(volume && volume->imagePitch == 192 && volume->length == 544);
++    auto strided = textureTransferLayout(7, 9, 3, 64, 256, 16, 4, 4);
++    assert(strided && strided->imagePitch == 256 && strided->length == 672);
++
++    // Overlapping explicitly pitched images still end at the last image's last block.
++    auto overlapping = textureTransferLayout(7, 9, 3, 64, 64, 16, 4, 4);
++    assert(overlapping && overlapping->length == 288);
++    assert(!textureTransferLayout(7, 9, 1, 16, 0, 16, 4, 4));
++
++    // BC1 has an eight-byte block. ASTC block width and height can differ.
++    assert(textureTransferLayout(5, 5, 1, 16, 0, 8, 4, 4)->length == 32);
++    assert(textureTransferLayout(11, 9, 1, 40, 0, 16, 10, 8)->length == 72);
++    assert(textureTransferLayout(10, 2, 1, 64, 0, 0, 1, 1)->length == 128);
++    assert(textureTransferLayout(0, 2, 1, UINT64_MAX, 0, 16, 4, 4)->length == 0);
++    assert(!textureTransferLayout(UINT64_MAX, 1, 1, 1, 0, 16, 4, 4));
++    assert(!textureTransferLayout(1, 9, 2, UINT64_MAX, std::nullopt, 16, 4, 4));
++    assert(!textureTransferLayout(1, 4, 2, 16, UINT64_MAX, 16, 4, 4));
++    assert(!textureTransferLayout(1, 4, 2, 16, PTRDIFF_MAX, 16, 4, 4));
++}
+diff --git a/tests/test_texture_transfer_layout_a840.cpp b/tests/test_texture_transfer_layout_a840.cpp
+new file mode 100644
+index 0000000..6d33ad0
+--- /dev/null
++++ b/tests/test_texture_transfer_layout_a840.cpp
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: MIT
++// iceland GPUX (30 Nov 2026): TextureTransferLayout.h (Thxsry/unixnu-elden dd5b19bf) over the block formats this macOS frontend sizes
++// on the A840 (dvmBlockFormat: BC1-BC7, ETC2 / EAC, ASTC 4x4 to 12x12 in sRGB, LDR and HDR), checked against metal2vulkan 87a869f7's
++// own copy check (TextureInner::copy: rows of whole blocks, bytes_per_row apart, images bytes_per_image apart, the last row's blocks).
++#include "TextureTransferLayout.h"
++#include <cassert>
++#include <cstdio>
++
++namespace {
++struct Block {
++    const char *name;
++    uint64_t bytes, width, height;
++};
++const Block kBlocks[] = {
++    {"BC1 BC4 ETC2_RGB8 ETC2_RGB8A1 EAC_R11", 8, 4, 4},
++    {"BC2 BC3 BC5 BC6H BC7 EAC_RG11 EAC_RGBA8", 16, 4, 4},
++    {"ASTC_4x4", 16, 4, 4},   {"ASTC_5x4", 16, 5, 4},   {"ASTC_5x5", 16, 5, 5},     {"ASTC_6x5", 16, 6, 5},
++    {"ASTC_6x6", 16, 6, 6},   {"ASTC_8x5", 16, 8, 5},   {"ASTC_8x6", 16, 8, 6},     {"ASTC_8x8", 16, 8, 8},
++    {"ASTC_10x5", 16, 10, 5}, {"ASTC_10x6", 16, 10, 6}, {"ASTC_10x8", 16, 10, 8},   {"ASTC_10x10", 16, 10, 10},
++    {"ASTC_12x10", 16, 12, 10}, {"ASTC_12x12", 16, 12, 12},
++};
++struct Size {
++    uint64_t width, height;
++};
++const Size kSizes[] = {{1, 1},     {2, 2},     {3, 3},     {4, 4},       {5, 7},       {7, 9},       {13, 9},
++                       {100, 75},  {257, 129}, {500, 300}, {1000, 600},  {1920, 1080}, {2800, 1980}, {4096, 4096}};
++
++uint64_t ceilDiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
++
++// metal2vulkan 87a869f7, crates/metal2vulkan-runtime/src/texture.rs, TextureInner::copy's `fits`.
++bool runtimeAccepts(uint64_t row, uint64_t rows, uint64_t images, uint64_t bpr, uint64_t bpi, uint64_t len) {
++    const unsigned __int128 imageSpan = (unsigned __int128)(rows - 1) * bpr + row;
++    const unsigned __int128 span = (unsigned __int128)(images - 1) * bpi + imageSpan;
++    return (rows == 1 || bpr >= row) && (images == 1 || bpi >= imageSpan) && span <= len;
++}
++
++unsigned layouts, overstated, refusedBefore, unchanged;
++uint64_t worstOver;
++
++// One transfer of a w x h x depth region: the layout, the runtime's verdict on it and one byte less, and the old texel-row count.
++void check(const Block &b, uint64_t w, uint64_t h, uint64_t depth, uint64_t pitch, std::optional<uint64_t> image) {
++    const uint64_t across = ceilDiv(w, b.width), rows = ceilDiv(h, b.height), row = across * b.bytes;
++    const auto l = textureTransferLayout(w, h, depth, pitch, image, b.bytes, b.width, b.height);
++    assert(l);
++    const uint64_t imagePitch = image ? *image : (depth > 1 ? rows * pitch : 0);
++    assert(l->imagePitch == imagePitch);
++    const uint64_t want = (depth - 1) * imagePitch + (rows - 1) * pitch + row;
++    assert(l->length == want);
++    assert(runtimeAccepts(row, rows, depth, pitch, l->imagePitch, l->length));
++    assert(!runtimeAccepts(row, rows, depth, pitch, l->imagePitch, l->length - 1));
++    // The frontend's count before the port: bytesPerRow times the texel rows, the convenience image being bytesPerRow x height.
++    const uint64_t oldImage = image ? *image : pitch * h;
++    const uint64_t old = (depth > 1 ? oldImage * (depth - 1) : 0) + pitch * h;
++    if (old > want) {
++        overstated++;
++        if (old - want > worstOver)
++            worstOver = old - want;
++    }
++    if (!runtimeAccepts(row, rows, depth, pitch, oldImage, old))
++        refusedBefore++;
++    layouts++;
++}
++}  // namespace
++
++int main() {
++    for (const Block &b : kBlocks) {
++        for (const Size &s : kSizes) {
++            // The size and every mip below it, as DVM's upload and a client's mip chain send them.
++            for (uint64_t w = s.width, h = s.height;; w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) {
++                const uint64_t row = ceilDiv(w, b.width) * b.bytes, rows = ceilDiv(h, b.height);
++                const uint64_t padded = ceilDiv(row, 256) * 256;
++                for (uint64_t pitch : {row, padded}) {
++                    check(b, w, h, 1, pitch, std::nullopt);
++                    check(b, w, h, 1, pitch, rows * pitch);
++                    check(b, w, h, 4, pitch, std::nullopt);
++                    check(b, w, h, 4, pitch, rows * pitch + 4096);
++                }
++                if (rows == 1)  // bytesPerRow 0 for one row of blocks
++                    check(b, w, h, 1, 0, std::nullopt);
++                if (w == 1 && h == 1)
++                    break;
++            }
++        }
++        // A pitch shorter than one row of blocks cannot describe it.
++        assert(!textureTransferLayout(b.width * 2, b.height, 1, b.bytes, std::nullopt, b.bytes, b.width, b.height));
++        // A region past the 64-bit range is refused, not wrapped.
++        assert(!textureTransferLayout(UINT64_MAX, b.height, 1, 0, std::nullopt, b.bytes, b.width, b.height));
++        assert(!textureTransferLayout(b.width, b.height * 2, 2, UINT64_MAX / 2, std::nullopt, b.bytes, b.width, b.height));
++    }
++    // Formats without blocks (RGBA8, and the 4:2:2 formats dvmBlockFormat does not list) are sized exactly as before.
++    for (const Size &s : kSizes) {
++        for (uint64_t texel : {1, 2, 4, 8, 16}) {
++            const uint64_t pitch = s.width * texel, padded = ceilDiv(pitch, 64) * 64;
++            for (uint64_t p : {pitch, padded}) {
++                assert(textureTransferLayout(s.width, s.height, 1, p, std::nullopt, 0, 1, 1)->length == p * s.height);
++                assert(textureTransferLayout(s.width, s.height, 1, p, p * s.height, 0, 1, 1)->length == p * s.height);
++                const uint64_t image = p * s.height + 256;
++                assert(textureTransferLayout(s.width, s.height, 3, p, image, 0, 1, 1)->length == 2 * image + p * s.height);
++                assert(textureTransferLayout(s.width, s.height, 3, p, std::nullopt, 0, 1, 1)->length == 3 * p * s.height);
++                unchanged += 4;
++            }
++        }
++    }
++    // An empty region moves nothing (Metal and the runtime copy nothing for it).
++    assert(textureTransferLayout(0, 4, 1, 16, std::nullopt, 16, 4, 4)->length == 0);
++    std::printf("A840 block formats: %u layouts, each accepted by the runtime's copy check and ending at its last byte; the texel-row "
++                "count overstated %u (by up to %llu bytes) and gave %u a byte count the runtime refuses; %u sizes without blocks "
++                "unchanged\n",
++                layouts, overstated, (unsigned long long)worstOver, refusedBefore, unchanged);
++    return 0;
++}
+diff --git a/tools/test_elden_texture_transfer.py b/tools/test_elden_texture_transfer.py
+new file mode 100644
+index 0000000..db52218
+--- /dev/null
++++ b/tools/test_elden_texture_transfer.py
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# From Thxsry/unixnu-elden dd5b19bf tools/test_elden_texture_transfer.py. iceland GPUX: the root is this AdrenoMetal
++# tree (tools/ is in it), and the A840 block-format cases build and run too.
++from pathlib import Path
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++
++class TextureTransferTest(unittest.TestCase):
++    @unittest.skipUnless(shutil.which('c++'), 'host C++ compiler unavailable')
++    def test_block_compressed_host_layout(self):
++        root = Path(__file__).resolve().parents[1]
++        with tempfile.TemporaryDirectory() as tmp:
++            for test in ('test_texture_transfer_layout', 'test_texture_transfer_layout_a840'):
++                exe = Path(tmp) / test
++                subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
++                                f'-I{root}', str(root / 'tests' / (test + '.cpp')),
++                                '-o', str(exe)], check=True)
++                subprocess.run([str(exe)], check=True)
++
++
++if __name__ == '__main__':
++    unittest.main()

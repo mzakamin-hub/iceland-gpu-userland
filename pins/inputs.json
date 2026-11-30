@@ -83,6 +83,11 @@
       "path": "patches/unixnu-bridge-runtime-0090.patch",
       "applies_to": ".",
       "sha256": "444e6348e0af1f23d4723f0774ab2c7c0fc6f7b0a53e8c9482a64571ee6cf657"
+    },
+    "texture_transfer_block_rows": {
+      "path": "patches/adrenometal-texture-transfer-block-rows.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "1a0ffd6301b32eee1638bdf12dff5b83a147c1070ee59b27dfc74d5b1a1042ab"
     }
   },
   "mesa_patches": {
