@@ -678,8 +678,11 @@ jobs:
           xcrun ar rcs libpm4_a740.a $o/pm4_*.o $o/pm4a8_*.o
           xcrun ar rcs libair_to_nir.a $o/air_*.o
           export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0
-          cargo +1.98.0 build --manifest-path $N/Cargo.toml -p native-metal-v2-ffi --release --target arm64e-apple-darwin \
-            -Z build-std=std,panic_unwind
+          # --print native-static-libs: the system libraries the staticlib needs at the bundle link (kept for the next step)
+          RUSTFLAGS="--print native-static-libs" cargo +1.98.0 build --manifest-path $N/Cargo.toml -p native-metal-v2-ffi \
+            --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind 2>&1 | tee rust-build.log
+          sed -n 's/.*native-static-libs: //p' rust-build.log | tail -n 1 > rust-native-libs.txt
+          echo "rust native libs: $(cat rust-native-libs.txt)"
           ls -la $N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
 
       - name: Link NativeAdrenoMetalV2.bundle, PAC rewrite, hygiene
@@ -687,8 +690,11 @@ jobs:
           set -euo pipefail
           N=nm; B=build-mesa; out=artifacts/nm0; mkdir -p $out
           xcrun clang -target $TARGET -isysroot $SDK_PATH -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o objs/pac.o
+          # include roots: the .mm reaches air-to-nir / pm4 headers by relative path, and those headers include their siblings
+          # as "air_to_nir/..." / "pm4_a740/..." and the schema as "native_metal/..." (run 46376315475: air_cache_cabi.h:7)
           xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -fobjc-arc -fexceptions \
-            -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o
+            -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
+            -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o
           libs="libpm4_a740.a libair_to_nir.a $N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
                 $B/src/freedreno/ir3/libfreedreno_ir3.a $B/src/freedreno/isa/libir3encode.a $B/src/freedreno/isa/libir3decode.a
                 $B/src/freedreno/common/libfreedreno_common.a $B/src/compiler/nir/libnir.a $B/src/compiler/isaspec/libisaspec.a
@@ -696,7 +702,8 @@ jobs:
                 $B/src/util/libmesa_util_simd.a $B/src/util/blake3/libblake3.a"
           xcrun clang++ -target $TARGET -isysroot $SDK_PATH -bundle -Wl,-undefined,error -Wl,-map,$out/link.map \
             -F$SDK_PATH/System/Library/PrivateFrameworks -framework IOGPU -framework Metal -framework IOSurface \
-            -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs -o $out/NativeAdrenoMetal
+            -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs $(cat rust-native-libs.txt) \
+            -o $out/NativeAdrenoMetal
           python3 ux/scripts/rust-pac-rewrite.py $out/NativeAdrenoMetal $out/link.map libnative_metal_v2_ffi.a | tee $out/pac-rewrite.txt
           grep -q ' 0 x30' $out/pac-rewrite.txt || { echo "PAC rewrite did not report 0 x30 left"; exit 1; }
           xcrun otool -L $out/NativeAdrenoMetal | tee $out/otool-L.txt
