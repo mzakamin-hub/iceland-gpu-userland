@@ -69,10 +69,10 @@
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "9e37114a87dfad820a7598c2fe989b0d231a79b652a40886d0fa7b329ca1cd8b"
     },
-    "pbv_bundle": {
-      "path": "patches/adrenometal-pbv-bundle.patch",
+    "set_bundle": {
+      "path": "patches/adrenometal-set-bundle.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "85f069aae8bad568378dac5854f9b72a17402862086354b32991a61b4b69eda8"
+      "sha256": "98faa003b783b18ca57f70d241ffdd24631020c9a603a439d650e7371b42bc49"
     }
   },
   "mesa_patches": {
