@@ -605,7 +605,20 @@ jobs:
       - name: Host tools
         run: |
           python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
-          brew install ninja
+          # bison >= 3 (Mesa runs it with -Wcounterexamples; Xcode's bison 2.3 rejects -W: run 46375502844) and flex 2.6.4,
+          # exactly as the c1 Turnip job gets them (keg-only bison on PATH; flex 2.6.4 from its sha256-checked tarball).
+          brew install ninja bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          "$(brew --prefix bison)/bin/bison" --version | head -n 1
+          flex_dir="$RUNNER_TEMP/flex-2.6.4"
+          curl -fsSL -o "$RUNNER_TEMP/flex-2.6.4.tar.gz" https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz
+          echo "e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995  $RUNNER_TEMP/flex-2.6.4.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/flex-2.6.4.tar.gz" -C "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP/flex-2.6.4" && ./configure --prefix="$flex_dir/install" --disable-nls --disable-shared > "$RUNNER_TEMP/flex-configure.log" 2>&1 \
+            && make -j"$(sysctl -n hw.ncpu)" > "$RUNNER_TEMP/flex-make.log" 2>&1 && make install > /dev/null 2>&1) \
+            || { tail -n 40 "$RUNNER_TEMP"/flex-*.log; exit 1; }
+          echo "$flex_dir/install/bin" >> "$GITHUB_PATH"
+          "$flex_dir/install/bin/flex" --version
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           rustup run 1.98.0 rustc --version
 
