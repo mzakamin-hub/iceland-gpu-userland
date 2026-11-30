@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: 'c0 = environment; c12 = Turnip, plugin and daemon; shim = q33e boot shim; absentd = S5 stand-in'
+        description: 'c0 = environment; c12 = Turnip, plugin and daemon; shim = q33e boot shim; absentd = S5 stand-in; nm0 = NativeMetal A8XX bundle link'
         type: choice
-        options: [c0, c12, shim, absentd]
+        options: [c0, c12, shim, absentd, nm0]
         required: true
         default: c0
       xcode:
@@ -572,3 +572,135 @@ jobs:
           path: artifacts/absentd
           retention-days: 1
           if-no-files-found: error
+
+  nativemetal-a8xx:
+    # NM0 (lane NM0, 30 Nov): NativeMetal's arm64e plug-in bundle with the A8XX emitter, link-only. Fetches UniXNU/NativeMetal at
+    # 87877edc (public, MIT by SPDX + Cargo.toml) and applies patches/nativemetal-nm0 (Elden's OS-neutral A830 delta + our A840
+    # work); Mesa 85fda3b (same mirror pin as c12) with NativeMetal's patches 0002-0004. Checks: the bundle links with
+    # -undefined error, UniXNU's rust-pac-rewrite.py leaves 0 x30, and the image has 0 Vulkan / Turnip / LLVM symbols or libraries.
+    # Nothing here runs the bundle; no Apple material is fetched.
+    name: nm0 NativeMetal A8XX bundle link
+    if: inputs.stage == 'nm0'
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      NM_COMMIT: 87877edc491c869bff5288178ee4d6609bce562b
+      MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      TARGET: arm64e-apple-macos27.0
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Host tools
+        run: |
+          python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
+          brew install ninja
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          rustup run 1.98.0 rustc --version
+
+      - name: Fetch NativeMetal, UniXNU's PAC rewriter and Mesa at their pins
+        run: |
+          set -euo pipefail
+          git init -q nm && git -C nm fetch -q --depth 1 https://github.com/UniXNU/NativeMetal.git "$NM_COMMIT"
+          git -C nm checkout -q FETCH_HEAD
+          git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm0/*.patch
+          git -C nm log --oneline -8
+          ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
+          git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
+          git init -q mesa && git -C mesa fetch -q --depth 1 https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa "$MESA_COMMIT"
+          git -C mesa checkout -q FETCH_HEAD
+          for p in nm/patches/000*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
+
+      - name: Mesa 85fda3b static compiler libraries for arm64e
+        run: |
+          set -euo pipefail
+          cat > cross.ini <<EOF
+          [binaries]
+          c = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          cpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          objc = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          ar = ['xcrun', 'ar']
+          strip = ['xcrun', 'strip']
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
+          meson setup build-mesa mesa --cross-file cross.ini -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= \
+            -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled \
+            -Dgles2=disabled -Dllvm=disabled -Dxmlconfig=disabled -Dshader-cache=enabled -Dtools=freedreno \
+            -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dzstd=disabled -Db_staticpic=true
+          ninja -C build-mesa src/freedreno/ir3/libfreedreno_ir3.a src/compiler/nir/libnir.a src/freedreno/isa/libir3encode.a \
+            src/freedreno/isa/libir3decode.a src/freedreno/common/libfreedreno_common.a src/compiler/isaspec/libisaspec.a \
+            src/compiler/libcompiler.a src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a \
+            src/util/blake3/libblake3.a
+
+      - name: C++ (air-to-nir, both pm4 instantiations, descriptors) and the Rust FFI for arm64e
+        run: |
+          set -euo pipefail
+          N=nm; M=mesa; B=build-mesa; o=objs; mkdir -p $o
+          # link check: warnings are reported, not fatal (the host -Werror builds are g++ on Linux)
+          cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -DNDEBUG -Wall -Wno-unused-function"
+          inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include"
+          for f in ib_writer emitter sysmem_3d gmem_a740 ubwc_a740 descriptors_a740; do $cxx -fexceptions $inc -c $N/cpp/pm4-a740/src/$f.cpp -o $o/pm4_$f.o; done
+          for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx -fexceptions $inc -c $f -o $o/pm4a8_$(basename $f .cpp).o; done
+          air="-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1
+               -I$N/cpp/air-to-nir/include -I$N/cpp/air-to-nir/src -isystem $M/include -isystem $M/src -isystem $M/src/compiler
+               -isystem $M/src/compiler/nir -isystem $M/src/freedreno -isystem $M/src/freedreno/common -isystem $M/src/freedreno/ir3
+               -isystem $B/src -isystem $B/src/compiler -isystem $B/src/compiler/nir -isystem $B/src/freedreno/ir3 -isystem $B/src/freedreno/isa"
+          for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
+            $cxx -fexceptions $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
+          xcrun ar rcs libpm4_a740.a $o/pm4_*.o $o/pm4a8_*.o
+          xcrun ar rcs libair_to_nir.a $o/air_*.o
+          export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0
+          cargo +1.98.0 build --manifest-path $N/Cargo.toml -p native-metal-v2-ffi --release --target arm64e-apple-darwin \
+            -Z build-std=std,panic_unwind
+          ls -la $N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
+
+      - name: Link NativeAdrenoMetalV2.bundle, PAC rewrite, hygiene
+        run: |
+          set -euo pipefail
+          N=nm; B=build-mesa; out=artifacts/nm0; mkdir -p $out
+          xcrun clang -target $TARGET -isysroot $SDK_PATH -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o objs/pac.o
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -fobjc-arc -fexceptions \
+            -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o
+          libs="libpm4_a740.a libair_to_nir.a $N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
+                $B/src/freedreno/ir3/libfreedreno_ir3.a $B/src/freedreno/isa/libir3encode.a $B/src/freedreno/isa/libir3decode.a
+                $B/src/freedreno/common/libfreedreno_common.a $B/src/compiler/nir/libnir.a $B/src/compiler/isaspec/libisaspec.a
+                $B/src/compiler/libcompiler.a $B/src/util/libmesa_util.a $B/src/c11/impl/libmesa_util_c11.a
+                $B/src/util/libmesa_util_simd.a $B/src/util/blake3/libblake3.a"
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -bundle -Wl,-undefined,error -Wl,-map,$out/link.map \
+            -F$SDK_PATH/System/Library/PrivateFrameworks -framework IOGPU -framework Metal -framework IOSurface \
+            -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs -o $out/NativeAdrenoMetal
+          python3 ux/scripts/rust-pac-rewrite.py $out/NativeAdrenoMetal $out/link.map libnative_metal_v2_ffi.a | tee $out/pac-rewrite.txt
+          grep -q ' 0 x30' $out/pac-rewrite.txt || { echo "PAC rewrite did not report 0 x30 left"; exit 1; }
+          xcrun otool -L $out/NativeAdrenoMetal | tee $out/otool-L.txt
+          xcrun nm -u $out/NativeAdrenoMetal > $out/nm-u.txt; xcrun nm -gU $out/NativeAdrenoMetal > $out/nm-defined.txt
+          if grep -i -E 'vulkan|libvk|turnip|llvm' $out/otool-L.txt; then echo "forbidden library"; exit 1; fi
+          if grep -E '(^|[ _])(vk[A-Z]|tu_|_tu_|LLVM)' $out/nm-u.txt $out/nm-defined.txt; then echo "forbidden symbol"; exit 1; fi
+          grep -c 'nm_pm4_a8xx_emit_batch_inprocess' $out/nm-defined.txt || true
+          codesign --force --sign - --pagesize 4096 $out/NativeAdrenoMetal
+          codesign --verify --strict $out/NativeAdrenoMetal && shasum -a 256 $out/NativeAdrenoMetal | tee $out/sha256.txt
+          echo "NM0-LINK-PASS"
+
+      - name: Upload the link record (no bundle binary)
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nm0-link-record
+          path: |
+            artifacts/nm0/*.txt
+          retention-days: 1
+          if-no-files-found: warn

@@ -1,0 +1,41 @@
+From 0627db768c0816e619b707cae7aba31016395616 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:07:42 +0200
+Subject: [PATCH 3/6] air-to-nir: precompile_corpus.py --chip passes the target
+ chip to the worker
+
+nm_air_precompile already takes --chip a740|a750|0x...; the corpus driver
+had no way to forward it, so every sweep compiled for A740. NM0 corpus
+(local macOS 27.3 26C5035r, 302 unique metallibs): A840 0x44050a31
+11,770 / 15,397 = 76.44 %, identical pass / fail / status histogram to
+A740 on the same corpus; IR3 39.8 MiB vs 40.5 MiB (gen8 codegen).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/air-to-nir/tools/precompile_corpus.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/cpp/air-to-nir/tools/precompile_corpus.py b/cpp/air-to-nir/tools/precompile_corpus.py
+index 07c5905..ccf8bdf 100644
+--- a/cpp/air-to-nir/tools/precompile_corpus.py
++++ b/cpp/air-to-nir/tools/precompile_corpus.py
+@@ -89,6 +89,7 @@ def main():
+     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
+     ap.add_argument("--timeout", type=int, default=120)
+     ap.add_argument("--fs-desc-set-1", action="store_true")
++    ap.add_argument("--chip", default="", help="Target chip passed to the worker (a740, a750 or 0x... e.g. 0x44050a31)")
+     args = ap.parse_args()
+ 
+     mesa_src, mesa_bld = find_mesa_host(args.mesa_src, args.mesa_build)
+@@ -126,6 +127,8 @@ def main():
+                 cmd += ["--cache-dir", args.cache_dir]
+             if args.fs_desc_set_1:
+                 cmd += ["--fs-desc-set-1"]
++            if args.chip:
++                cmd += ["--chip", args.chip]
+             try:
+                 r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=args.timeout)
+                 if r.returncode != 0:
+-- 
+2.43.0
+

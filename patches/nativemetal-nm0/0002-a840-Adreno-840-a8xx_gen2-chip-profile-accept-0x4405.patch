@@ -1,0 +1,557 @@
+From 46dcc5cfab45118a86a6a2e8bd364af2152493dd Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:07:42 +0200
+Subject: [PATCH 2/6] a840: Adreno 840 (a8xx_gen2) chip profile; accept
+ 0x44050a31
+
+chip.rs: ADRENO840_PROFILE with the gen2 values from Mesa 85fda3b
+freedreno_devices.py (a8xx_gen2 :1306-1325, the A840 entry :1396-1415):
+reg_size_vec4 128, 6 CCUs / 3 slices, tile align 96 x 32, tile max
+16416 x 16384, sysmem depth CCU THREE_QUARTER (field value 3, gen2
+meaning) 192 KiB per CCU, GMEM-mode carve-out as gen1, has_fs_tex_prefetch
+false, no QCTDD10982019 (gen1 only), salu narrowing quirk. GMEM 18 MiB,
+UBWC 6, highest bank bit 16, swizzle 6, macrotile 1, flags ClientIova and
+the [4 GB, 8 GB) window are our kernel's GetDeviceInfo answer (kit2-all1
+642f4b87 AGXAccelerator.cpp:1506-1516, hakios_iceland_gpu.c
+hakios_iceland_gpu_agx_facts). GMEM usable in GMEM mode is computed the
+way Mesa fd6_gmem_cache.h __calc_gmem_cache_offsets does for chip 8:
+18 MiB - 6 x 385,024 B = 0xFCC000 (16,564,224 B; the survey's "~16.2 MiB"
+was an estimate). New Gen8Props / Gen8CcuLayout carry the per-mode
+carve-out; a840_device_info_stub() mirrors our kernel's answer.
+pm4_backend_ready stays false (no live A8XX submission before T1/T2).
+
+schema: ADRENO840_* constants (Rust + C header), is_gen8_adreno_chip();
+is_supported_adreno_chip() now also takes 0x44050a31 (the backend's
+open gate and the planner's pipeline-key check).
+
+air-to-nir: NM_AIR_CHIP_ADRENO_840 accepted with the gen 8 check (Mesa
+resolves 0x44050a31 via its 0xffff44050A31 wildcard entry); revision
+air-to-nir-v13-a750r3+a830+a840. The QCTDD10982019 reflection flag is
+now keyed on the A830 chip ids instead of `gen == 8` behind an
+if-constexpr whose discarded branch would not compile without Elden's
+patch 0001 (and would have flagged A840 wrongly).
+
+Host: cargo test schema 4/4, backend-xnu-adreno 17/17, metal-plan
+28/28, native-metal-v2-ffi 24/24.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |   1 +
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   8 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  11 +-
+ rust/backend-xnu-adreno/src/chip.rs           | 239 +++++++++++++++++-
+ .../include/native_metal/resource_contract.h  |  22 ++
+ schema/rust/src/resource.rs                   |  38 ++-
+ 6 files changed, 301 insertions(+), 18 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 5265b06..14a99a4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -16,6 +16,7 @@ extern "C" {
+ #define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+ #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
+ #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
++#define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
+ #define NM_AIR_CABI_VERSION         UINT32_C(3) /* v3: per-linked-function FCs + NmAirStitchGraph */
+ #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+ #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 37226aa..fb2bef2 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -11,7 +11,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v13-a750r3+a830+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v13-a750r3+a830+a840+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+@@ -70,7 +70,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     *out_compiler = nullptr;
+     const bool is_a7xx = (chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_750);
+     const bool is_a830 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+-    if (!is_a7xx && !is_a830) return NM_AIR_ERR_UNSUPPORTED_CHIP;
++    const bool is_a840 = (chip_id == NM_AIR_CHIP_ADRENO_840);
++    const bool is_a8xx = is_a830 || is_a840;
++    if (!is_a7xx && !is_a8xx) return NM_AIR_ERR_UNSUPPORTED_CHIP;
+ 
+     auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
+     if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
+@@ -80,7 +82,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     ctx->dev_id.chip_id = chip_id;
+     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
+     const unsigned gen = fd_dev_gen(&ctx->dev_id);
+-    const unsigned expected_gen = is_a830 ? 8u : 7u;
++    const unsigned expected_gen = is_a8xx ? 8u : 7u;
+     if (!info || gen != expected_gen) {
+         std::free(ctx);
+         return NM_AIR_ERR_UNSUPPORTED_CHIP;
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index f330479..2a5b7dd 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -353,12 +353,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
+     if (compiler->info->props.load_shader_consts_via_preamble)           refl.flags |= NM_AIR_REFL_PREAMBLE_CONSTS;
+-    bool double_pvtmem_erratum = false;
+-    if constexpr (requires(const struct fd_dev_info *info_ptr) { info_ptr->props.QCTDD10982019_double_pvtmem_size; }) {
+-        double_pvtmem_erratum = compiler->info->props.QCTDD10982019_double_pvtmem_size;
+-    } else {
+-        double_pvtmem_erratum = (compiler->gen == 8);
+-    }
++    // QCTDD10982019 (double per-wave pvtmem) is an a8xx_gen1 (A830) erratum only; Mesa 85fda3b
++    // has no fd_dev_info flag for it (Elden's patch 0001 adds one; we do not apply it), so key it
++    // on the chip id: never on A740/A750 (gen7) or A840 (a8xx_gen2).
++    const bool double_pvtmem_erratum =
++        (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+     if (double_pvtmem_erratum) refl.flags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
+ 
+     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
+diff --git a/rust/backend-xnu-adreno/src/chip.rs b/rust/backend-xnu-adreno/src/chip.rs
+index 2ffc6fd..503246a 100644
+--- a/rust/backend-xnu-adreno/src/chip.rs
++++ b/rust/backend-xnu-adreno/src/chip.rs
+@@ -1,10 +1,14 @@
+-//! Adreno hardware chip profiles (`A740` Gen7 and `A830` Gen8 Phase 0 stub).
++//! Adreno hardware chip profiles: `A740` (Gen7), `A830` (Gen8 `a8xx_gen1`, Elden's delta) and
++//! `A840` (Gen8 `a8xx_gen2`, SM8850 / OnePlus Pad 4).
+ //!
+-//! Values are pinned directly to Mesa `85fda3b36405` (`src/freedreno/common/freedreno_devices.py`)
+-//! and the Elden SM8750 / Adreno 830 KMD (`A830Regs.h`, `Adreno830Start.cpp`).
++//! Values are pinned directly to Mesa `85fda3b36405` (`src/freedreno/common/freedreno_devices.py`,
++//! `fd6_gmem_cache.h`), the Elden SM8750 / Adreno 830 KMD (`A830Regs.h`, `Adreno830Start.cpp`) for
++//! A830, and our kernel's GetDeviceInfo answer for A840 (kit2-all1 642f4b87 `AGXAccelerator.cpp`
++//! :1506-1516, `hakios_iceland_gpu.c` `hakios_iceland_gpu_agx_facts`).
+ //!
+-//! Note: Live PM4 submission on Adreno 830 (`0x44050000`) remains gated off in
+-//! `XnuAdrenoBackend::new` until Phase 1 (`pm4-a830` + Gen8 `air-to-nir`) is implemented.
++//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740 today. On Gen8 the
++//! A8XX emitter path is host-verified (cffdump) only; `pm4_backend_ready` stays false until a
++//! device run (T1 on Arch / drm-msm, then T2 on macOS) proves it.
+ 
+ use native_metal_schema::{
+     ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
+@@ -14,6 +18,11 @@ use native_metal_schema::{
+     ADRENO830_NUM_SLICES, ADRENO830_TILE_ALIGN_H, ADRENO830_TILE_ALIGN_W, ADRENO830_TILE_MAX_H,
+     ADRENO830_TILE_MAX_W, ADRENO830_UBWC_SWIZZLE, ADRENO830_UBWC_VERSION,
+     ADRENO830_UCHE_TRAP_BASE, ADRENO830_VA_SIZE_DEFAULT, ADRENO830_VA_START_DEFAULT,
++    ADRENO840_CHIP_ID, ADRENO840_GMEM_BASE, ADRENO840_GMEM_BYTES, ADRENO840_GMEM_USABLE_BYTES,
++    ADRENO840_HIGHEST_BANK_BIT, ADRENO840_MACROTILE_MODE, ADRENO840_NUM_CCU, ADRENO840_NUM_SLICES,
++    ADRENO840_REG_SIZE_VEC4, ADRENO840_TILE_ALIGN_H, ADRENO840_TILE_ALIGN_W, ADRENO840_TILE_MAX_H,
++    ADRENO840_TILE_MAX_W, ADRENO840_UBWC_SWIZZLE, ADRENO840_UBWC_VERSION,
++    ADRENO840_UCHE_TRAP_BASE, ADRENO840_VA_SIZE_DEFAULT, ADRENO840_VA_START_DEFAULT,
+ };
+ 
+ use crate::abi::{device_flags, NativeAdrenoAbiDeviceInfo};
+@@ -24,6 +33,73 @@ pub enum AdrenoGeneration {
+     Gen8,
+ }
+ 
++/// `enum a6xx_ccu_cache_size` field value (Mesa `freedreno_dev_info.py` `CCUColorCacheFraction`).
++/// Value 3 is EIGHTH up to `a8xx_gen1` and THREE_QUARTER from `a8xx_gen2` on.
++pub mod ccu_fraction {
++    pub const FULL: u32 = 0;
++    pub const HALF: u32 = 1;
++    pub const QUARTER: u32 = 2;
++    pub const EIGHTH: u32 = 3;
++    pub const THREE_QUARTER_GEN2: u32 = 3;
++}
++
++/// The Gen8 per-CCU GMEM / sysmem carve-out (`fd6_calc_gmem_cache_offsets`, chip 8). Sizes are per
++/// CCU in bytes; the carve-out is taken from the top of GMEM in the order bv_pos, attr, pos, color,
++/// depth.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Gen8CcuLayout {
++    pub vpc_attr_buf_size: u32,
++    pub vpc_pos_buf_size: u32,
++    pub vpc_bv_pos_buf_size: u32,
++    pub color_cache_fraction: u32,
++    pub color_cache_size: u32,
++    pub depth_cache_fraction: u32,
++    pub depth_cache_size: u32,
++}
++
++/// Offsets of one mode's carve-out (mirror of Mesa `struct fd6_gmem_config`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct Gen8CcuOffsets {
++    pub vpc_bv_pos_buf_offset: u32,
++    pub vpc_attr_buf_offset: u32,
++    pub vpc_pos_buf_offset: u32,
++    pub color_ccu_offset: u32,
++    pub depth_ccu_offset: u32,
++}
++
++impl Gen8CcuLayout {
++    /// Mesa `__calc_gmem_cache_offsets`: returns the offsets and the GMEM left below them.
++    #[must_use]
++    pub const fn offsets(&self, gmem_bytes: u32, num_ccu: u32) -> (Gen8CcuOffsets, u32) {
++        let bv = gmem_bytes - num_ccu * self.vpc_bv_pos_buf_size;
++        let attr = bv - num_ccu * self.vpc_attr_buf_size;
++        let pos = attr - num_ccu * self.vpc_pos_buf_size;
++        let color = pos - num_ccu * self.color_cache_size;
++        let depth = color - num_ccu * self.depth_cache_size;
++        (
++            Gen8CcuOffsets {
++                vpc_bv_pos_buf_offset: bv,
++                vpc_attr_buf_offset: attr,
++                vpc_pos_buf_offset: pos,
++                color_ccu_offset: color,
++                depth_ccu_offset: depth,
++            },
++            depth,
++        )
++    }
++}
++
++/// Gen8-only properties (None on Gen7).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Gen8Props {
++    /// `a8xx_gen1` = 1, `a8xx_gen2` = 2.
++    pub sub_gen: u32,
++    pub sysmem: Gen8CcuLayout,
++    pub gmem: Gen8CcuLayout,
++    /// `has_fs_tex_prefetch` (a7xx_base true; a8xx_gen2 false).
++    pub has_fs_tex_prefetch: bool,
++}
++
+ /// Static architecture facts and silicon errata flags per Adreno target.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct AdrenoChipProfile {
+@@ -32,6 +108,8 @@ pub struct AdrenoChipProfile {
+     pub generation: AdrenoGeneration,
+     pub gmem_base: u64,
+     pub gmem_bytes: u32,
++    /// GMEM usable for tile attachments in GMEM mode.
++    pub gmem_usable_bytes: u32,
+     pub uche_trap_base: u64,
+     pub num_ccu: u32,
+     pub num_slices: u32,
+@@ -43,24 +121,29 @@ pub struct AdrenoChipProfile {
+     pub highest_bank_bit: u32,
+     pub ubwc_swizzle: u32,
+     pub macrotile_mode: u32,
++    /// `reg_size_vec4` (a7xx_base / a8xx_base / a8xx_gen1 96, a8xx_gen2 128).
++    pub reg_size_vec4: u32,
+     /// `a7xx_gen3` / `a8xx_base`: shader immediates live in shader BO preamble rather than CP_LOAD_STATE6.
+     pub load_shader_consts_via_preamble: bool,
+-    /// `a8xx_base`: A830 uses dual-wave dispatch instead of THREAD128 (`DOUBLE_THREADSIZE`).
++    /// `a8xx_base`: dual-wave dispatch instead of THREAD128 (`DOUBLE_THREADSIZE`).
+     pub supports_double_threadsize: bool,
+     /// `a8xx_gen1` errata `QCTDD10982019`: double per-wave private memory allocation size.
+     pub qctdd10982019_double_pvtmem_size: bool,
+-    /// `a8xx_gen1`: requires SALU integer narrowing workaround in `ir3`.
++    /// `a8xx_gen1` / `a8xx_gen2`: SALU integer narrowing workaround in `ir3`.
+     pub has_salu_int_narrowing_quirk: bool,
+-    /// Whether live PM4 emission is implemented and verified for this chip in the current build.
++    pub gen8: Option<Gen8Props>,
++    /// Whether live PM4 emission is implemented and verified on silicon for this chip.
+     pub pm4_backend_ready: bool,
+ }
+ 
++/// Mesa `a7xx_base` / `a7xx_gen1` (FD740). GMEM usable: metal-plan `ADRENO740_GMEM_USABLE_BYTES`.
+ pub const ADRENO740_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+     name: "Adreno 740",
+     chip_id: ADRENO740_CHIP_ID,
+     generation: AdrenoGeneration::Gen7,
+     gmem_base: ADRENO740_GMEM_BASE,
+     gmem_bytes: ADRENO740_GMEM_BYTES,
++    gmem_usable_bytes: 0x002F_4000,
+     uche_trap_base: ADRENO740_UCHE_TRAP_BASE,
+     num_ccu: 4,
+     num_slices: 1,
+@@ -72,19 +155,53 @@ pub const ADRENO740_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+     highest_bank_bit: ADRENO740_HIGHEST_BANK_BIT,
+     ubwc_swizzle: ADRENO740_UBWC_SWIZZLE,
+     macrotile_mode: ADRENO740_MACROTILE_MODE,
++    reg_size_vec4: 96,
+     load_shader_consts_via_preamble: false,
+     supports_double_threadsize: true,
+     qctdd10982019_double_pvtmem_size: false,
+     has_salu_int_narrowing_quirk: false,
++    gen8: None,
+     pm4_backend_ready: true,
+ };
+ 
++/// Mesa `a8xx_gen1` (`freedreno_devices.py:1286-1304`).
++const A8XX_GEN1_SYSMEM: Gen8CcuLayout = Gen8CcuLayout {
++    vpc_attr_buf_size: 131_072,
++    vpc_pos_buf_size: 65_536,
++    vpc_bv_pos_buf_size: 32_768,
++    color_cache_fraction: ccu_fraction::FULL,
++    color_cache_size: 128 * 1024,
++    depth_cache_fraction: ccu_fraction::FULL,
++    depth_cache_size: 256 * 1024,
++};
++/// Mesa `a8xx_gen1` / `a8xx_gen2` GMEM-mode carve-out (identical in both).
++const A8XX_GMEM_MODE: Gen8CcuLayout = Gen8CcuLayout {
++    vpc_attr_buf_size: 49_152,
++    vpc_pos_buf_size: 24_576,
++    vpc_bv_pos_buf_size: 32_768,
++    color_cache_fraction: ccu_fraction::EIGHTH,
++    color_cache_size: 16 * 1024,
++    depth_cache_fraction: ccu_fraction::FULL,
++    depth_cache_size: 256 * 1024,
++};
++/// Mesa `a8xx_gen2` (`freedreno_devices.py:1306-1325`): sysmem depth CCU THREE_QUARTER, 192 KiB.
++const A8XX_GEN2_SYSMEM: Gen8CcuLayout = Gen8CcuLayout {
++    vpc_attr_buf_size: 131_072,
++    vpc_pos_buf_size: 65_536,
++    vpc_bv_pos_buf_size: 32_768,
++    color_cache_fraction: ccu_fraction::FULL,
++    color_cache_size: 128 * 1024,
++    depth_cache_fraction: ccu_fraction::THREE_QUARTER_GEN2,
++    depth_cache_size: 192 * 1024,
++};
++
+ pub const ADRENO830_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+     name: "Adreno 830",
+     chip_id: ADRENO830_CHIP_ID,
+     generation: AdrenoGeneration::Gen8,
+     gmem_base: ADRENO830_GMEM_BASE,
+     gmem_bytes: ADRENO830_GMEM_BYTES,
++    gmem_usable_bytes: A8XX_GMEM_MODE.offsets(ADRENO830_GMEM_BYTES, ADRENO830_NUM_CCU).1,
+     uche_trap_base: ADRENO830_UCHE_TRAP_BASE,
+     num_ccu: ADRENO830_NUM_CCU,
+     num_slices: ADRENO830_NUM_SLICES,
+@@ -96,10 +213,52 @@ pub const ADRENO830_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+     highest_bank_bit: ADRENO830_HIGHEST_BANK_BIT,
+     ubwc_swizzle: ADRENO830_UBWC_SWIZZLE,
+     macrotile_mode: ADRENO830_MACROTILE_MODE,
++    reg_size_vec4: 96,
+     load_shader_consts_via_preamble: true,
+     supports_double_threadsize: false,
+     qctdd10982019_double_pvtmem_size: true,
+     has_salu_int_narrowing_quirk: true,
++    gen8: Some(Gen8Props {
++        sub_gen: 1,
++        sysmem: A8XX_GEN1_SYSMEM,
++        gmem: A8XX_GMEM_MODE,
++        has_fs_tex_prefetch: true,
++    }),
++    pm4_backend_ready: false,
++};
++
++/// SM8850 / OnePlus Pad 4 Adreno 840: Mesa `a8xx_gen2` + the A840 entry (`freedreno_devices.py`
++/// :1396-1415: 6 CCUs, 3 slices, tile align 96 x 32, tile max 16416 x 16384); GMEM 18 MiB, UBWC 6,
++/// highest bank bit 16 and the [4 GB, 8 GB) window from our kernel. No QCTDD10982019 (gen1 only).
++pub const ADRENO840_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
++    name: "Adreno 840",
++    chip_id: ADRENO840_CHIP_ID,
++    generation: AdrenoGeneration::Gen8,
++    gmem_base: ADRENO840_GMEM_BASE,
++    gmem_bytes: ADRENO840_GMEM_BYTES,
++    gmem_usable_bytes: ADRENO840_GMEM_USABLE_BYTES,
++    uche_trap_base: ADRENO840_UCHE_TRAP_BASE,
++    num_ccu: ADRENO840_NUM_CCU,
++    num_slices: ADRENO840_NUM_SLICES,
++    tile_align_w: ADRENO840_TILE_ALIGN_W,
++    tile_align_h: ADRENO840_TILE_ALIGN_H,
++    tile_max_w: ADRENO840_TILE_MAX_W,
++    tile_max_h: ADRENO840_TILE_MAX_H,
++    ubwc_version: ADRENO840_UBWC_VERSION,
++    highest_bank_bit: ADRENO840_HIGHEST_BANK_BIT,
++    ubwc_swizzle: ADRENO840_UBWC_SWIZZLE,
++    macrotile_mode: ADRENO840_MACROTILE_MODE,
++    reg_size_vec4: ADRENO840_REG_SIZE_VEC4,
++    load_shader_consts_via_preamble: true,
++    supports_double_threadsize: false,
++    qctdd10982019_double_pvtmem_size: false,
++    has_salu_int_narrowing_quirk: true,
++    gen8: Some(Gen8Props {
++        sub_gen: 2,
++        sysmem: A8XX_GEN2_SYSMEM,
++        gmem: A8XX_GMEM_MODE,
++        has_fs_tex_prefetch: false,
++    }),
+     pm4_backend_ready: false,
+ };
+ 
+@@ -114,6 +273,8 @@ pub const fn lookup_chip_profile(chip_id: u32) -> Option<&'static AdrenoChipProf
+         Some(&ADRENO740_PROFILE)
+     } else if is_adreno830_chip_id(chip_id) {
+         Some(&ADRENO830_PROFILE)
++    } else if chip_id == ADRENO840_CHIP_ID {
++        Some(&ADRENO840_PROFILE)
+     } else {
+         None
+     }
+@@ -139,6 +300,27 @@ pub const fn a830_device_info_stub() -> NativeAdrenoAbiDeviceInfo {
+     }
+ }
+ 
++/// The `NativeAdrenoAbiDeviceInfo` our kernel answers on the A840 (kit2-all1 642f4b87
++/// AGXAccelerator.cpp mGetDeviceInfo: GMEM 18 MiB, highest bank bit 16, swizzle 6, macrotile 1,
++/// UBWC 6, flags ClientIova only; hakios_iceland_gpu_agx_facts: chip, GMEM base, UCHE trap, window).
++#[must_use]
++pub const fn a840_device_info_stub() -> NativeAdrenoAbiDeviceInfo {
++    NativeAdrenoAbiDeviceInfo {
++        chip_id: ADRENO840_CHIP_ID,
++        gmem_bytes: ADRENO840_GMEM_BYTES,
++        gmem_base: ADRENO840_GMEM_BASE,
++        uche_trap_base: ADRENO840_UCHE_TRAP_BASE,
++        va_start: ADRENO840_VA_START_DEFAULT,
++        va_size: ADRENO840_VA_SIZE_DEFAULT,
++        highest_bank_bit: ADRENO840_HIGHEST_BANK_BIT,
++        ubwc_swizzle: ADRENO840_UBWC_SWIZZLE,
++        macrotile_mode: ADRENO840_MACROTILE_MODE,
++        ubwc_version: ADRENO840_UBWC_VERSION,
++        flags: device_flags::CLIENT_IOVA,
++        reserved: 0,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -149,6 +331,7 @@ mod tests {
+         assert_eq!(p7.generation, AdrenoGeneration::Gen7);
+         assert!(p7.pm4_backend_ready);
+         assert!(!p7.load_shader_consts_via_preamble);
++        assert!(p7.gen8.is_none());
+ 
+         let p8 = lookup_chip_profile(ADRENO830_CHIP_ID).expect("A830 profile");
+         assert_eq!(lookup_chip_profile(ADRENO830_CHIP_ID_KGSL), Some(p8));
+@@ -176,4 +359,44 @@ mod tests {
+         assert_eq!(info.macrotile_mode, 1);
+         assert_eq!(info.reserved, 0);
+     }
++
++    #[test]
++    fn a840_gen2_profile_matches_mesa_and_our_kernel() {
++        let p = lookup_chip_profile(0x4405_0A31).expect("A840 profile");
++        assert_eq!(p.name, "Adreno 840");
++        assert_eq!(p.generation, AdrenoGeneration::Gen8);
++        assert_eq!(p.reg_size_vec4, 128);
++        assert_eq!(p.gmem_bytes, 18 * 1024 * 1024);
++        assert_eq!(p.gmem_base, 0x0400_0000);
++        assert_eq!(p.ubwc_version, 6);
++        assert_eq!((p.num_ccu, p.num_slices), (6, 3));
++        assert_eq!((p.tile_align_w, p.tile_align_h, p.tile_max_w, p.tile_max_h), (96, 32, 16416, 16384));
++        assert!(!p.qctdd10982019_double_pvtmem_size, "QCTDD10982019 is a8xx_gen1 only");
++        assert!(!p.supports_double_threadsize);
++        assert!(!p.pm4_backend_ready, "no live A8XX submission before a device run");
++        let g = p.gen8.expect("gen8 props");
++        assert_eq!(g.sub_gen, 2);
++        assert!(!g.has_fs_tex_prefetch);
++        assert_eq!(g.sysmem.depth_cache_fraction, ccu_fraction::THREE_QUARTER_GEN2);
++        assert_eq!(g.sysmem.depth_cache_size, 192 * 1024);
++        assert_eq!(g.gmem.depth_cache_size, 256 * 1024);
++        // Mesa fd6_calc_gmem_cache_offsets (chip 8), GMEM mode on 18 MiB with 6 CCUs.
++        let (o, usable) = g.gmem.offsets(p.gmem_bytes, p.num_ccu);
++        assert_eq!(usable, 0x00FC_C000);
++        assert_eq!(usable, p.gmem_usable_bytes);
++        assert_eq!(o.vpc_bv_pos_buf_offset, 0x0120_0000 - 6 * 32_768);
++        assert_eq!(o.color_ccu_offset - o.depth_ccu_offset, 6 * 256 * 1024);
++        // Sysmem mode: the three-quarter depth CCU sits lowest.
++        let (s, _) = g.sysmem.offsets(p.gmem_bytes, p.num_ccu);
++        assert_eq!(s.color_ccu_offset - s.depth_ccu_offset, 6 * 192 * 1024);
++        // A830's derived usable GMEM (12 MiB) for comparison.
++        assert_eq!(ADRENO830_PROFILE.gmem_usable_bytes, 0x00C0_0000 - 6 * 385_024);
++
++        let info = a840_device_info_stub();
++        assert_eq!(info.chip_id, 0x4405_0A31);
++        assert_eq!(info.gmem_bytes, 18 << 20);
++        assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
++        assert!(info.gmem_base + u64::from(info.gmem_bytes) <= info.va_start);
++        assert_eq!(info.flags, device_flags::CLIENT_IOVA);
++    }
+ }
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index fe7daa0..f878a64 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -54,6 +54,28 @@ extern "C" {
+ #define NM_ADRENO830_MACROTILE_MODE       UINT32_C(1)
+ #define NM_ADRENO830_PAGE_BYTES           UINT32_C(4096)
+ 
++/* SM8850 / Adreno 840 (Gen8 a8xx_gen2): Mesa 85fda3b freedreno_devices.py:1306-1325, :1396-1415 and
++ * our kernel's GetDeviceInfo answer (mirrors schema/rust/src/resource.rs ADRENO840_*) */
++#define NM_ADRENO840_CHIP_ID              UINT32_C(0x44050a31)
++#define NM_ADRENO840_GMEM_BASE            UINT64_C(0x0000000004000000)
++#define NM_ADRENO840_GMEM_BYTES           UINT32_C(18874368)
++#define NM_ADRENO840_GMEM_USABLE_BYTES    UINT32_C(0x00fcc000)
++#define NM_ADRENO840_UCHE_TRAP_BASE       UINT64_C(0x0001fffffffff000)
++#define NM_ADRENO840_VA_START_DEFAULT     UINT64_C(0x0000000100000000)
++#define NM_ADRENO840_VA_SIZE_DEFAULT      UINT64_C(0x0000000100000000)
++#define NM_ADRENO840_NUM_CCU              UINT32_C(6)
++#define NM_ADRENO840_NUM_SLICES           UINT32_C(3)
++#define NM_ADRENO840_TILE_ALIGN_W         UINT32_C(96)
++#define NM_ADRENO840_TILE_ALIGN_H         UINT32_C(32)
++#define NM_ADRENO840_TILE_MAX_W           UINT32_C(16416)
++#define NM_ADRENO840_TILE_MAX_H           UINT32_C(16384)
++#define NM_ADRENO840_UBWC_VERSION         UINT32_C(6)
++#define NM_ADRENO840_HIGHEST_BANK_BIT     UINT32_C(16)
++#define NM_ADRENO840_UBWC_SWIZZLE         UINT32_C(6)
++#define NM_ADRENO840_MACROTILE_MODE       UINT32_C(1)
++#define NM_ADRENO840_REG_SIZE_VEC4        UINT32_C(128)
++#define NM_ADRENO840_PAGE_BYTES           UINT32_C(4096)
++
+ enum NmBackendKind {
+     NM_BACKEND_INVALID    = 0,
+     NM_BACKEND_LINUX_MSM  = 1,
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index 5224e7d..9bed69e 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -2,10 +2,21 @@ use core::mem::{align_of, offset_of, size_of};
+ 
+ pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
+ pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
++/// Adreno 840 (SM8850, `a8xx_gen2`): Mesa 85fda3b `freedreno_devices.py:1397` `0xffff44050A31`,
++/// the chip id our kernel's GetDeviceInfo answers (AGXAccelerator.cpp `agx_soft_facts`, msm's).
++pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
+ 
++/// Chips the planner and the XNU backend accept. A840 is accepted for planning, compiling and
++/// host decode; live PM4 submission on it stays behind `AdrenoChipProfile::pm4_backend_ready`.
+ #[inline]
+ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
++    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID
++}
++
++/// Gen8 (A8XX) chips: A830 (Elden's delta) and A840 (ours). Selects the A8XX PM4 emitter.
++#[inline]
++pub const fn is_gen8_adreno_chip(chip_id: u32) -> bool {
++    chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO830_CHIP_ID_KGSL || chip_id == ADRENO840_CHIP_ID
+ }
+ pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
+ pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
+@@ -49,6 +60,31 @@ pub const ADRENO830_UBWC_SWIZZLE: u32 = 6;
+ pub const ADRENO830_MACROTILE_MODE: u32 = 1;
+ pub const ADRENO830_PAGE_BYTES: u32 = 4096;
+ 
++// OnePlus Pad 4 / SM8850 / Adreno 840 (`a8xx_gen2`) hardware constants: Mesa 85fda3b
++// `freedreno_devices.py:1306-1325` (a8xx_gen2) + `:1396-1415` (the A840 entry) and our kernel's
++// GetDeviceInfo answer (kit2-all1 642f4b87 AGXAccelerator.cpp:1506-1516, hakios_iceland_gpu.c
++// hakios_iceland_gpu_agx_facts: GMEM_RANGE_MIN, UCHE_TRAP_BASE, the [4 GB, 8 GB) window).
++pub const ADRENO840_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
++pub const ADRENO840_GMEM_BYTES: u32 = 18 * 1024 * 1024; // 18 MiB (`0x0120_0000`)
++/// GMEM below the per-CCU carve-out in GMEM mode (Mesa `fd6_gmem_cache.h` `__calc_gmem_cache_offsets`,
++/// chip 8: 6 CCUs x (bv_pos 32 KiB + attr 48 KiB + pos 24 KiB + color 16 KiB + depth 256 KiB)).
++pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000; // 16,564,224 B (15.80 MiB)
++pub const ADRENO840_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
++pub const ADRENO840_VA_START_DEFAULT: u64 = 0x0000_0001_0000_0000;
++pub const ADRENO840_VA_SIZE_DEFAULT: u64 = 0x0000_0001_0000_0000;
++pub const ADRENO840_NUM_CCU: u32 = 6;
++pub const ADRENO840_NUM_SLICES: u32 = 3;
++pub const ADRENO840_TILE_ALIGN_W: u32 = 96;
++pub const ADRENO840_TILE_ALIGN_H: u32 = 32;
++pub const ADRENO840_TILE_MAX_W: u32 = 16_416;
++pub const ADRENO840_TILE_MAX_H: u32 = 16_384;
++pub const ADRENO840_UBWC_VERSION: u32 = 6;
++pub const ADRENO840_HIGHEST_BANK_BIT: u32 = 16;
++pub const ADRENO840_UBWC_SWIZZLE: u32 = 6;
++pub const ADRENO840_MACROTILE_MODE: u32 = 1;
++pub const ADRENO840_REG_SIZE_VEC4: u32 = 128;
++pub const ADRENO840_PAGE_BYTES: u32 = 4096;
++
+ #[repr(u32)]
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub enum BackendKind {
+-- 
+2.43.0
+
