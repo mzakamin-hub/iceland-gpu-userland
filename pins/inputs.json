@@ -97,7 +97,7 @@
     "fail_signal": {
       "path": "patches/adrenometal-fail-signal.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "8b2e71dc2da44254a8601a93598c217f44e852417deee897c09207b7a4dd173b"
+      "sha256": "c5cd5fc4f57255347bd643f7f9b2569666fec8248bf79ba06d0253315b738f29"
     }
   },
   "mesa_patches": {

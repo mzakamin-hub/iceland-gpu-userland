@@ -1,11 +1,11 @@
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index 51faedf..833df26 100644
+index 51faedf..5cb154a 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -694,6 +694,20 @@ static void discardUncommittedOf(NmbCommandBuffer *handle,bool enqueued,bool unc
-   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: m2v-discard-uncommitted=1: %llu enqueued command buffers released without a commit gave their queue place back",
-          (unsigned long long)n);
- }
+@@ -3094,6 +3094,26 @@ static bool freezeWallpaperOn() {
+ static std::recursive_mutex gWallpaperLock;
+ static uint64_t gWallpaperFrozenCommand,gWallpaperFrozenAt,gWallpaperAllowed,gWallpaperParked;
+ static NBTexture *gWallpaperFrozenOutput;
 +// iceland NM1 (1 Dec 2026): one more switch, off when absent (not in agx-set).
 +// - agx-failsignal=1 (NATIVE_METAL_FAILSIGNAL=1): a command buffer the frontend refuses (an encode refusal, a refused native
 +//   presentation, a failed commit: -submit's failedLocally) still signals the events it encoded (encodeSignalEvent:value:). Its own
@@ -18,22 +18,18 @@ index 51faedf..833df26 100644
 +//   after UniXNU/NativeMetal 0db20450 (PR #8, huanmeng; MIT by SPDX header) "signal encoded events when a command buffer fails",
 +//   re-cut for this frontend (no code of it). Off: one line at the 1st, 64th and every 1024th refused command buffer that encoded
 +//   signals, saying they stay unsignalled; on: the same counts for the signals sent.
++// Placed here, clear of the earlier patches' hunks: CI's verify-pins.py needs each pinned patch to reverse-apply alone on the final tree.
 +static bool failSignalOn() {static const bool on=gpuaddWord("NATIVE_METAL_FAILSIGNAL","1","agx-failsignal=1");return on;}
 +static std::atomic<uint64_t> gFailSignalCommands{0},gFailSignalEvents{0},gFailSignalRefused{0};
- // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
- // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
- // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
-@@ -3069,6 +3083,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
- // agx-cbwait=1: entered at commit, left by the encoding thread once this command buffer's -submit ran (nil when off)
- @property(nonatomic,strong) dispatch_group_t encodeSubmission;
- @property(nonatomic) BOOL completionDelivered;   // agx-cbsched=1: -finish took the completed handlers (a later one runs at once)
++@interface NBCommandBuffer ()
 +// agx-failsignal=1: the events this command buffer encoded a signal of, with the value (@[event, value]); counted whatever the word
 +@property(nonatomic,strong) NSMutableArray *encodedSignals;
 +@property(nonatomic) uint32_t encodedSignalCount;
- // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
- // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
- @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
-@@ -4744,6 +4761,14 @@ static void cbSchedNote(std::atomic<uint64_t> &count,const char *what) {
++@end
+ struct SingleSampleCopy {
+  NmbTexture *source,*destination;
+  uint64_t sourceLevel,sourceSlice,destinationLevel,destinationSlice;
+@@ -4744,6 +4764,14 @@ static void cbSchedNote(std::atomic<uint64_t> &count,const char *what) {
  - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
   if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
   if(self.committed){[self refuse:@"event encoded after commit"];return;}
@@ -48,7 +44,7 @@ index 51faedf..833df26 100644
   ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
          if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
           [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
-@@ -4974,6 +4999,7 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
+@@ -4974,6 +5002,7 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
       nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
     frontStage(traceNumber,self.commitIndex,7);
     self.submitted=YES;
@@ -56,7 +52,7 @@ index 51faedf..833df26 100644
     if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
     [self fireEarly];return;
    }
-@@ -4981,9 +5007,41 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
+@@ -4981,9 +5010,41 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
    [self refuse:[@"commit: " stringByAppendingString:lastError()]];
   }
   self.failedLocally=YES;gCommitFailures++;
