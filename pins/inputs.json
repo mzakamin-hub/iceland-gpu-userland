@@ -102,7 +102,7 @@
     "xp_shared_event": {
       "path": "patches/adrenometal-xp-shared-event.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "6f11c5ca9db0628e61de146509567d3bcce33f2bd7ffaccb00c89913ee8d77c2"
+      "sha256": "f9552e1488f2f86256a6b0fa7d2d8ebfe130b77cb880bdf7c759781d007fcdde"
     }
   },
   "mesa_patches": {

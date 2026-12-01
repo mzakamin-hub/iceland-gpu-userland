@@ -1,8 +1,8 @@
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index 5cb154a..dc7d0ce 100644
+index 5cb154a..91815e4 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -2911,16 +2911,183 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
+@@ -2911,16 +2911,184 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  @implementation NBEvent
  - (void)dealloc {DetailSpan timing(14,(uintptr_t)_handle);nmb_event_release(_handle);}
  @end
@@ -18,7 +18,8 @@ index 5cb154a..dc7d0ce 100644
 +//     runtime has reached that value (a runtime listener; the highest value encoded before the mirror was made is followed the same way);
 +//   . in: a value this process waits for (encodeWaitForEvent:value:, waitUntilSignaledValue:timeoutMS:, notifyListener:atValue:block:)
 +//     is raised on the runtime event once the mirror reaches it (one IOSurfaceSharedEventListener per process, a kernel listener per
-+//     distinct value, at most 256 waiting per event), and -signaledValue answers the higher of the two.
++//     distinct value, at most 32 waiting per event: the kernel keeps 512 waits and listeners for the whole system, MINI_EVENT_WAITS),
++//     and -signaledValue answers the higher of the two.
 +//   The device's two import methods and the two encode hooks are installed at the device's creation only with the word; -eventPort and
 +//   -IOSurfaceSharedEvent are not claimed (respondsToSelector:) without it. Every kernel method is asked by name and checked first:
 +//   a missing one refuses (counted), as before. After UniXNU/NativeMetal 87877edc NativeAdrenoMetalV2.mm (NMV2SharedEvent and its
@@ -143,7 +144,7 @@ index 5cb154a..dc7d0ce 100644
 + id listener=xpListener();
 + {
 +  std::lock_guard<std::mutex> lock(_xpLock);
-+  if(!listener || _xpForwards.size()>=256){xpCount(gXpRefused,"a wait not followed (no kernel listener, or 256 waiting)");return;}
++  if(!listener || _xpForwards.size()>=32){xpCount(gXpRefused,"a wait not followed (no kernel listener, or 32 waiting)");return;}
 +  if(!_xpForwards.insert(value).second)return;   // already followed
 + }
 + __weak NBSharedEvent *weakSelf=self;
@@ -190,7 +191,7 @@ index 5cb154a..dc7d0ce 100644
   dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
   NSArray *job=@[self,queue,[block copy]];
   if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
-@@ -2928,8 +3095,20 @@ static void notified(void *context,uint64_t value);
+@@ -2928,8 +3096,20 @@ static void notified(void *context,uint64_t value);
    NBLOG(@"native-metal: notifyListener refused: %@",lastError());
   }
  }
@@ -212,7 +213,7 @@ index 5cb154a..dc7d0ce 100644
   if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (cross-process)");
   return nil;
  }
-@@ -2939,6 +3118,57 @@ static void notified(void *context,uint64_t value) {
+@@ -2939,6 +3119,57 @@ static void notified(void *context,uint64_t value) {
   id<MTLSharedEvent> event=job[0];MTLSharedEventNotificationBlock block=job[2];
   dispatch_async(job[1],^{block(event,value);});
  }
@@ -270,7 +271,7 @@ index 5cb154a..dc7d0ce 100644
  @interface NBFence : NBObject
  @property(nonatomic) NmbFence *handle;
  @end
-@@ -6815,6 +7045,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -6815,6 +7046,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
     {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
     {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
    for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
