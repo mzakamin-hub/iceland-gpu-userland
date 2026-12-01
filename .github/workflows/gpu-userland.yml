@@ -257,6 +257,17 @@ jobs:
         working-directory: unixnu
         run: python3 scripts/build-turnip-darwin.py --target macos27
 
+      - name: Give Turnip a Mach-O UUID from its source identity
+        run: |
+          set -euo pipefail
+          # SC3: the Turnip link is not reproducible and the Actions cache is per branch, so each new branch gave the same compiler a new
+          # LC_UUID, which keys ir3's disk cache, gpu-build.json's cache_build and Shader Cache's priming: every add-on primed the whole
+          # system again. The UUID now comes from builtin-build-profile.json's source_id (scripts/stable-turnip-uuid.py), built or
+          # reused alike, before anything signs the dylib.
+          dylib=unixnu/build/mesa-tu-macos27/src/freedreno/vulkan/libvulkan_freedreno.dylib
+          python3 scripts/stable-turnip-uuid.py "$dylib" unixnu/build/mesa-tu-macos27/builtin-build-profile.json
+          xcrun dwarfdump --uuid "$dylib"
+
       - name: Keep the Turnip build for the next run
         if: inputs.reuse != 'no' && steps.turnip-cache.outputs.cache-hit != 'true'
         run: |
@@ -434,6 +445,15 @@ jobs:
           # this app's root worker, never in the plugin. Built from the same patched AdrenoMetal tree as the plugin, signed ad hoc;
           # it writes shader-cache-trust.json (the three CDHashes) beside the app.
           python3 drivers/AdrenoMetal/tools/build-shader-cache-app.py build/adreno-metal-plugin-macos27
+
+      - name: Check the bundled Turnip's source-derived UUID
+        run: |
+          set -euo pipefail
+          # SC3: the bundle's Turnip carries the UUID of c1's profile, so gpu-build.json's cache_build follows the compiler's inputs.
+          bundle=unixnu/build/adreno-metal-plugin-macos27/NativeAdrenoMetal.bundle
+          python3 scripts/stable-turnip-uuid.py "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" c1-turnip/builtin-build-profile.json --check
+          python3 -c 'import json,sys;b=json.load(open(sys.argv[1]));print("cache_build", b["cache_build"], "runtime", b["runtime"], "turnip_uuid", b["turnip_uuid"])' \
+            "$bundle/Contents/Resources/gpu-build.json"
 
       - name: Sign reports, manifest and bundle tarball
         run: |

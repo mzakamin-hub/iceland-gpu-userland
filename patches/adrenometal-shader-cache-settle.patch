@@ -1,0 +1,354 @@
+diff --git a/PrimeShaders.h b/PrimeShaders.h
+index d56d13d..1c5b9c5 100644
+--- a/PrimeShaders.h
++++ b/PrimeShaders.h
+@@ -38,12 +38,16 @@ extern "C" {volatile uint32_t native_prime_compiling, native_prime_libraries_don
+ // in this process, 2 the whole system).
+ volatile uint32_t native_prime_libraries_primed, native_prime_libraries_skipped, native_prime_scope;
+ volatile uint32_t native_prime_pass_complete, native_prime_libraries_failed, native_prime_functions_refused,
+-                  native_prime_functions_skipped, native_prime_inventory_failed;}
++                  native_prime_functions_skipped, native_prime_inventory_failed;
++// iceland SC3: the functions of this pass that cannot be primed on this device or without their client's own inputs (notPrimable()).
++volatile uint32_t native_prime_functions_na;}
+ 
+ extern "C" void native_bridge_metal_quiet_problems(bool);
+ namespace prime {
+ static std::function<void(const std::string &, const std::string &)> progress;
+ static std::function<bool()> cancelled;
++// iceland SC3 (macOS): whether someone is using the machine now (Shader Cache's worker answers from the HID idle time); unset, never.
++static std::function<bool()> userBusy;
+ static bool stopping() {return cancelled && cancelled();}
+ static void report(const std::string &library = {}, const std::string &function = {}) {
+     if (progress) progress(library, function);
+@@ -155,9 +159,19 @@ static std::vector<std::string> libraries(const std::string &listPath, std::stri
+ #if !TARGET_OS_OSX
+ static constexpr unsigned kQuietCommits = 8;
+ #endif
++// iceland SC3 (macOS): the worker is a process of its own, so the commit count above would see only its own work. It asks userBusy
++// (input in the last few seconds) instead and waits while someone is using the machine, at most 10 s per pipeline as above, so a
++// rebuild after a GPU userland change does not compile through gestures and typing (gpu4tex: worker at 99 % of a core through the
++// gesture series, 26.6 / 27.5 fps against 28.3 / 28.8).
+ static uint64_t waitForQuiet() {
+ #if TARGET_OS_OSX
+-    return 0;
++    if (!userBusy) return 0;
++    const uint64_t began = nowMs();
++    while (!stopping() && nowMs() - began < 10000 && userBusy()) {
++        native_prime_compiling = 2;
++        usleep(250000);
++    }
++    return nowMs() - began;
+ #else
+     const uint64_t began = nowMs();
+     uint64_t quietSince = 0;
+@@ -375,6 +389,80 @@ static id<MTLFunction> defaultFunction(id<MTLLibrary> lib, NSString *name, unsig
+     return function;
+ }
+ 
++// iceland SC3: a kernel with [[stage_in]] is refused without a stage-input descriptor (NeedsInput(StageInputDescriptor), 18 SceneKit and
++// CoreRE3DGSFoundation kernels of the w0 pass). Canonical packed inputs as vertexInputs makes them, one buffer per attribute counted down
++// from slot 30 so they stay clear of the kernel's own buffer arguments, stepped per thread in x.
++static MTLStageInputOutputDescriptor *stageInputs(id<MTLFunction> function) {
++    MTLStageInputOutputDescriptor *descriptor = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
++    NSUInteger slot = 30;
++    for (MTLAttribute *attribute in function.stageInputAttributes) {
++        const NSUInteger index = attribute.attributeIndex, type = attribute.attributeType;
++        if (index >= 31 || !attribute.isActive || slot < 16) continue;
++        MTLAttributeFormat format = MTLAttributeFormatInvalid;
++        NSUInteger bytes = 0;
++        struct Family {NSUInteger type, bytes; MTLAttributeFormat scalar, vector2;};
++        static const Family families[] = {
++            {MTLDataTypeFloat,4,MTLAttributeFormatFloat,MTLAttributeFormatFloat2},
++            {MTLDataTypeHalf,2,MTLAttributeFormatHalf,MTLAttributeFormatHalf2},
++            {MTLDataTypeInt,4,MTLAttributeFormatInt,MTLAttributeFormatInt2},
++            {MTLDataTypeUInt,4,MTLAttributeFormatUInt,MTLAttributeFormatUInt2},
++            {MTLDataTypeShort,2,MTLAttributeFormatShort,MTLAttributeFormatShort2},
++            {MTLDataTypeUShort,2,MTLAttributeFormatUShort,MTLAttributeFormatUShort2},
++            {MTLDataTypeChar,1,MTLAttributeFormatChar,MTLAttributeFormatChar2},
++            {MTLDataTypeUChar,1,MTLAttributeFormatUChar,MTLAttributeFormatUChar2},
++        };
++        for (const Family &family : families) if (type >= family.type && type < family.type + 4) {
++            const NSUInteger lanes = type - family.type + 1;
++            format = lanes == 1 ? family.scalar : (MTLAttributeFormat)(family.vector2 + lanes - 2);
++            bytes = family.bytes * lanes;
++            break;
++        }
++        if (format == MTLAttributeFormatInvalid) continue;
++        descriptor.attributes[index].format = format;
++        descriptor.attributes[index].offset = 0;
++        descriptor.attributes[index].bufferIndex = slot;
++        descriptor.layouts[slot].stride = bytes;
++        descriptor.layouts[slot].stepFunction = MTLStepFunctionThreadPositionInGridX;
++        --slot;
++    }
++    return descriptor;
++}
++
++// iceland SC3: the colour attachment a refusal names (InvalidDescriptor(ColorAttachment { index: N, .. })), NSNotFound without one.
++static NSUInteger refusedColorAttachment(NSError *error) {
++    NSString *why = error.localizedDescription;
++    NSRange at = why ? [why rangeOfString:@"ColorAttachment { index: "] : NSMakeRange(NSNotFound, 0);
++    if (at.location == NSNotFound) return NSNotFound;
++    const NSInteger index = [[why substringFromIndex:NSMaxRange(at)] integerValue];
++    return index >= 0 && index < 8 ? (NSUInteger)index : NSNotFound;
++}
++
++#if TARGET_OS_OSX
++// iceland SC3 (macOS): a refusal the primer cannot answer, recorded as not primable (prime-na2, na= in the log) so that it no longer keeps
++// its library unfinished and the pass from ever ending complete (the w0 pass: 585 of 664 refusals):
++//   1 a tile function (NeedsInput(TileAttachments)) on a device of no Apple GPU family: tile shading is an Apple-family feature, so no
++//     client of this device makes that pipeline (QuartzCore's tile_* blurs, MetalFX warpImage, CoreRE mxi: 29);
++//   2 ray tracing on a device that answers supportsRaytracing NO (16);
++//   3 (the caller) a function the library cannot make without its client's own function constants: no function and no error
++//     (MPSNeuralNetwork's cnnConv* kernels: 268);
++//   4 a call to a linked function its library does not define, which the client links from elsewhere (MPSNDArray's scans: 270).
++// 0: a refusal of the translator or the runtime, counted as refused as before.
++static unsigned notPrimable(id<MTLDevice> device, id<MTLLibrary> lib, NSError *error) {
++    NSString *why = error.localizedDescription ?: @"";
++    if ([why containsString:@"NeedsInput(TileAttachments)"] && [device respondsToSelector:@selector(supportsFamily:)] &&
++        ![device supportsFamily:MTLGPUFamilyApple4]) return 1;
++    if ([why containsString:@"feature: RayTracing"] && [device respondsToSelector:@selector(supportsRaytracing)] &&
++        !device.supportsRaytracing) return 2;
++    NSRange at = [why rangeOfString:@"LinkedFunction { symbol: \""];
++    if (at.location != NSNotFound) {
++        NSString *rest = [why substringFromIndex:NSMaxRange(at)];
++        NSRange end = [rest rangeOfString:@"\""];
++        if (end.location != NSNotFound && ![lib.functionNames containsObject:[rest substringToIndex:end.location]]) return 4;
++    }
++    return 0;
++}
++#endif
++
+ // Canonical packed inputs follow the function's reflected scalar type and lane count.
+ static MTLVertexDescriptor *vertexInputs(id<MTLFunction> function) {
+     MTLVertexDescriptor *descriptor = [MTLVertexDescriptor vertexDescriptor];
+@@ -431,9 +519,11 @@ static id<MTLFunction> systemTreatments(id<MTLDevice> device) {
+ static std::string library(id<MTLDevice> device, const std::string &path, const std::string &current, const std::set<std::string> &bad,
+                            const std::string &functionsPath, const std::set<std::string> &functionsDone,
+                            const std::string &refusedPath, const std::set<std::string> &refusedDone,
++                           const std::string &naPath, const std::set<std::string> &naDone,
+                            const std::string &build, bool &complete) {
+     complete = false;
+     unsigned kernels = 0, renders = 0, made = 0, refused = 0, skipped = 0, zeroed = 0, linkedMade = 0, halfMade = 0;
++    unsigned na = 0, stagedMade = 0, colorsMade = 0;   // iceland SC3
+     const unsigned earlierRefusals = native_prime_functions_refused;
+     uint64_t waited = 0;
+     std::string firstRefusal;   // the first refused function and why, so the log tells translator gaps from unspecialized constants
+@@ -465,7 +555,15 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+                 if (refusedDone.count(attemptKey)) {++refused; continue;}
+                 if (functionsDone.count(doneKey)) {++made; continue;}
+                 id<MTLFunction> function = defaultFunction(lib, name, zeroed);
++#if TARGET_OS_OSX
++                // iceland SC3: what an earlier pass of this build found not primable is not tried again (prime-na2); a function that
++                // cannot be made without its client's constants is not primable (notPrimable() 3).
++                if (naDone.count(attemptKey)) {++na; continue;}
++                if (!function) {++na; native_prime_functions_na = native_prime_functions_na + 1; appendLine(naPath, attemptKey); report(path, name.UTF8String); continue;}
++#else
++                (void)naDone;
+                 if (!function) {++refused; native_prime_functions_refused = earlierRefusals + refused; appendLine(refusedPath, attemptKey); report(path, name.UTF8String); continue;}
++#endif
+                 const MTLFunctionType type = function.functionType;
+                 if (type != MTLFunctionTypeKernel && type != MTLFunctionTypeVertex) continue;
+                 waited += waitForQuiet();
+@@ -480,6 +578,15 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+                             ok = linkedKernel(device, lib, function, &error);
+                             if (ok) ++linkedMade;
+                         }
++                        // iceland SC3: a [[stage_in]] kernel, made again with canonical stage inputs (stageInputs()).
++                        if (!ok && [error.localizedDescription containsString:@"NeedsInput(StageInputDescriptor"]) {
++                            MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
++                            d.computeFunction = function;
++                            d.stageInputDescriptor = stageInputs(function);
++                            error = nil;
++                            ok = [device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error] != nil;
++                            if (ok) ++stagedMade;
++                        }
+                     } else {
+                         ++renders;
+                         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+@@ -498,6 +605,17 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+                             }
+                         }
+                         ok = [device newRenderPipelineStateWithDescriptor:d error:&error] != nil;
++                        // iceland SC3: a fragment function that writes colour attachments past 0 is refused while they have no format
++                        // (InvalidDescriptor(ColorAttachment { index: N, .. }): QuartzCore's path_blit_*, PencilKit, SceneKit, Eryx,
++                        // CoreOCModules). Attachment N takes attachment 0's format and the pipeline is made again, up to 8 attachments.
++                        for (unsigned round = 0; !ok && round < 7; ++round) {
++                            const NSUInteger index = refusedColorAttachment(error);
++                            if (index == NSNotFound || index == 0 || d.colorAttachments[index].pixelFormat != MTLPixelFormatInvalid) break;
++                            d.colorAttachments[index].pixelFormat = d.colorAttachments[0].pixelFormat;
++                            error = nil;
++                            ok = [device newRenderPipelineStateWithDescriptor:d error:&error] != nil;
++                            if (ok) ++colorsMade;
++                        }
+                         if (!ok && [error.localizedDescription containsString:@"RasterizedVoidVertex"]) {
+                             d.rasterizationEnabled = NO;
+                             error = nil;
+@@ -532,6 +650,20 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+                     ok = false;
+                 }
+                 native_prime_compiling = 0;
++#if TARGET_OS_OSX
++                const unsigned unprimable = ok ? 0 : notPrimable(device, lib, error);
++#else
++                const unsigned unprimable = 0;
++#endif
++                if (unprimable) {
++                    appendLine(naPath, attemptKey);
++                    ++na;
++                    native_prime_functions_na = native_prime_functions_na + 1;
++                    report(path, name.UTF8String);
++                    error = nil;
++                    usleep(20000);
++                    continue;
++                }
+                 appendLine(ok ? functionsPath : refusedPath, ok ? doneKey : attemptKey);
+                 ok ? ++made : ++refused;
+                 if (ok) native_prime_made = native_prime_made + 1;
+@@ -553,9 +685,10 @@ static std::string library(id<MTLDevice> device, const std::string &path, const
+     native_prime_functions_refused = earlierRefusals + refused;
+     native_prime_functions_skipped = native_prime_functions_skipped + skipped;
+     complete = refused == 0 && skipped == 0;
+-    char line[200];
+-    snprintf(line, sizeof line, " kernels=%u renders=%u made=%u half=%u zeroed=%u linked=%u refused=%u skipped=%u ms=%llu waited=%llu", kernels, renders,
+-             made, halfMade, zeroed, linkedMade, refused, skipped, (unsigned long long)(nowMs() - began), (unsigned long long)waited);
++    char line[256];
++    snprintf(line, sizeof line, " kernels=%u renders=%u made=%u half=%u zeroed=%u linked=%u refused=%u skipped=%u ms=%llu waited=%llu"
++             " na=%u staged=%u colors=%u", kernels, renders, made, halfMade, zeroed, linkedMade, refused, skipped,
++             (unsigned long long)(nowMs() - began), (unsigned long long)waited, na, stagedMade, colorsMade);
+     return path + line + firstRefusal;
+ }
+ 
+@@ -583,13 +716,13 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
+     const std::set<std::string> bad = readLines(badPath);
+ #endif
+     std::set<std::string> done = readLines(donePath);
+-    const std::string functionsPath = root + "/prime-fn2", refusedPath = root + "/prime-refused2";
++    const std::string functionsPath = root + "/prime-fn2", refusedPath = root + "/prime-refused2", naPath = root + "/prime-na2";
+     const std::set<std::string> functionsDone = readLines(functionsPath);
+-#if TARGET_OS_OSX
+-    const std::set<std::string> refusedDone;
+-#else
++    // iceland SC3: macOS keeps its refusals too. A refusal's key ends in the runtime's and Turnip's builds and the input set
++    // (attemptKey), so it is tried again only when one of them changes; until SC3 every macOS pass retried all of them (837 functions
++    // of 47 libraries, 2 to 3 minutes of a core at every boot: final1, nxar40, nxaboost) and the pass never ended complete.
+     const std::set<std::string> refusedDone = readLines(refusedPath);
+-#endif
++    const std::set<std::string> naDone = readLines(naPath);
+     const uint64_t began = nowMs();
+     unsigned libs = 0, finished = 0, foreign = 0;
+     std::string note;
+@@ -654,7 +787,8 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
+         const std::string id = path + "\t" + std::to_string((long long)st.st_size) + "\t" + std::to_string((long long)st.st_mtimespec.tv_sec) + "\t" + build;
+         if (done.count(id)) continue;
+         bool complete = false;
+-        appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone, build, complete));
++        appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone, naPath, naDone, build,
++                                    complete));
+         if (stopping()) break;
+         native_prime_libraries_primed = native_prime_libraries_primed + 1;
+         if (complete) {
+@@ -670,9 +804,10 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
+     native_prime_pass_complete = eligible && finished == eligible && !native_prime_libraries_failed && !native_prime_inventory_failed ? 1 : 2;
+     report();
+     char line[512];
+-    snprintf(line, sizeof line, "pass boot=%s scope=%u build=%s inputs=3 libraries=%u eligible=%u finished=%u failed=%u refused=%u bad=%u missing=%u excluded=%u binary=%zu complete=%u ms=%llu",
++    snprintf(line, sizeof line, "pass boot=%s scope=%u build=%s inputs=3 libraries=%u eligible=%u finished=%u failed=%u refused=%u bad=%u missing=%u excluded=%u binary=%zu complete=%u ms=%llu na=%u",
+              boot.c_str(), scope, build.c_str(), libs, eligible, finished, native_prime_libraries_failed, native_prime_functions_refused, native_prime_functions_skipped,
+-             native_prime_inventory_failed, foreign, binaryArchives.size(), native_prime_pass_complete, (unsigned long long)(nowMs() - began));
++             native_prime_inventory_failed, foreign, binaryArchives.size(), native_prime_pass_complete, (unsigned long long)(nowMs() - began),
++             native_prime_functions_na);
+     appendLine(logPath, line);
+ }
+ }  // namespace prime
+diff --git a/ShaderCache/ShaderCacheWorker.mm b/ShaderCache/ShaderCacheWorker.mm
+index 79d0df3..bb725b1 100644
+--- a/ShaderCache/ShaderCacheWorker.mm
++++ b/ShaderCache/ShaderCacheWorker.mm
+@@ -7,8 +7,36 @@
+ #include "../PrimeShaders.h"
+ #include <signal.h>
+ #include <sys/resource.h>
++#include <sys/sysctl.h>
++#include <pthread.h>
++#include <IOKit/IOKitLib.h>
+ 
+ static void *pluginHandle;
++
++// iceland SC3: the OS build the pass ran on (kern.osversion). A pass that ran to its end is "settled" for this system and this GPU
++// build: its refusals are kept (prime-refused2, prime-na2) and the boot job does not start the worker again until either changes.
++static NSString *systemBuild() {
++    char text[64] = {};
++    size_t size = sizeof text - 1;
++    return sysctlbyname("kern.osversion", text, &size, nullptr, 0) == 0 ? @(text) : @"";
++}
++
++// iceland SC3: milliseconds since the last input event (IOHIDSystem's HIDIdleTime), UINT64_MAX when the system does not say. Priming
++// waits while it is under NATIVE_METAL_PRIME_IDLE_MS (default 3000, 0 = never wait): PrimeShaders.h waitForQuiet().
++static uint64_t idleMs() {
++    static const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
++    if (!service) return UINT64_MAX;
++    uint64_t ns = UINT64_MAX;
++    CFTypeRef value = IORegistryEntryCreateCFProperty(service, CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0);
++    if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
++        if (!CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &ns)) ns = UINT64_MAX;
++    } else if (value && CFGetTypeID(value) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)value) == (CFIndex)sizeof ns) {
++        memcpy(&ns, CFDataGetBytePtr((CFDataRef)value), sizeof ns);
++    }
++    if (value) CFRelease(value);
++    return ns == UINT64_MAX ? ns : ns / 1000000;
++}
++static uint64_t quietMs = 3000;
+ static volatile sig_atomic_t interrupted;
+ static void interruptWorker(int) {interrupted = 1;}
+ 
+@@ -21,13 +49,16 @@ extern "C" void native_bridge_metal_quiet_problems(bool quiet) {
+     if (set) set(quiet);
+ }
+ 
+-static void saveState(NSString *state, const std::string &library = {}, const std::string &function = {}, NSString *error = @"") {
++static void saveState(NSString *state, const std::string &library = {}, const std::string &function = {}, NSString *error = @"",
++                      bool settled = false) {
+     NSDictionary *value = @{
+         @"state":state, @"build":SCInstalledBuild(), @"updated":NSDate.date,
+         @"libraries":@(native_prime_libraries_done), @"total":@(native_prime_libraries_total),
+         @"functions":@(native_prime_made + native_prime_functions_resumed),
+         @"failedLibraries":@(native_prime_libraries_failed), @"failedFunctions":@(native_prime_functions_refused),
+-        @"missing":@(native_prime_inventory_failed), @"library":@(library.c_str()), @"function":@(function.c_str()), @"error":error
++        @"missing":@(native_prime_inventory_failed), @"library":@(library.c_str()), @"function":@(function.c_str()), @"error":error,
++        // iceland SC3
++        @"unprimable":@(native_prime_functions_na), @"settled":@(settled), @"system":systemBuild()
+     };
+     [value writeToFile:SCPath(@"shader-cache.plist") atomically:YES];
+ }
+@@ -67,7 +98,14 @@ int main(int argc, const char **argv) {
+         }
+         fprintf(stderr, "Shader Cache - preventing display and idle system sleep\n");
+         startState();
++        // iceland SC3: background QoS from the start, before the device exists, so the threads it starts inherit it (PrimeShaders.h
++        // run() lowered only its own thread, after the device was made); and priming waits while someone is using the machine.
++        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+         setpriority(PRIO_PROCESS, 0, 10);
++        if (const char *quiet = getenv("NATIVE_METAL_PRIME_IDLE_MS")) quietMs = strtoull(quiet, nullptr, 10);
++        if (quietMs) prime::userBusy = [] {return idleMs() < quietMs;};
++        fprintf(stderr, "Shader Cache - background QoS; waits while input is newer than %llu ms (HID idle time %s)\n",
++                (unsigned long long)quietMs, idleMs() == UINT64_MAX ? "unavailable: no wait" : "available");
+         setenv("NATIVE_METAL_PRIMER", "1", 1);
+         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+         NSString *executable = [SCPlugin stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+@@ -84,7 +122,14 @@ int main(int argc, const char **argv) {
+                    "/Library/GPUBundles/NativeAdrenoMetal.primelist", true);
+         activity.end();
+         fprintf(stderr, "Shader Cache - restored normal idle sleep policy\n");
+-        saveState(prime::stopping() ? @"stopped" : native_prime_pass_complete == 1 ? @"complete" : @"incomplete");
++        // iceland SC3: a pass that was not stopped has tried every function it could for this build and system: settled.
++        saveState(prime::stopping() ? @"stopped" : native_prime_pass_complete == 1 ? @"complete" : @"incomplete", {}, {}, @"",
++                  !prime::stopping());
++        fprintf(stderr, "Shader Cache - pass %s: libraries %u/%u, functions %u, refused %u in %u libraries, not primable %u\n",
++                prime::stopping() ? "stopped" : native_prime_pass_complete == 1 ? "complete" : "settled incomplete",
++                (unsigned)native_prime_libraries_done, (unsigned)native_prime_libraries_total,
++                (unsigned)(native_prime_made + native_prime_functions_resumed), (unsigned)native_prime_functions_refused,
++                (unsigned)native_prime_libraries_failed, (unsigned)native_prime_functions_na);
+         unlink(SCPath(@"shader-cache.stop").fileSystemRepresentation);
+         close(lock);
+         return native_prime_pass_complete == 1 ? 0 : prime::stopping() ? 130 : 1;

@@ -88,6 +88,11 @@
       "path": "patches/adrenometal-texture-transfer-block-rows.patch",
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "1a0ffd6301b32eee1638bdf12dff5b83a147c1070ee59b27dfc74d5b1a1042ab"
+    },
+    "shader_cache_settle": {
+      "path": "patches/adrenometal-shader-cache-settle.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "e9bd472475c5e47ef9859e31f7bece8b3dc437bb9e58de1bdb3b9a6f695f6de5"
     }
   },
   "mesa_patches": {
