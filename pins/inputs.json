@@ -72,7 +72,7 @@
     "gpu3_bundle": {
       "path": "patches/adrenometal-gpu3-bundle.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "132aa7ad976614db525c586fab7ceecfe32a757c7ce20dcee18340d907736099"
+      "sha256": "6fa0c08fcfe21ee0fc2a73acd0b70104e621e18d368e644fe45a184faef33a41"
     },
     "m2v_discard_uncommitted": {
       "path": "patches/adrenometal-m2v-discard-uncommitted.patch",
