@@ -93,6 +93,11 @@
       "path": "patches/adrenometal-shader-cache-settle.patch",
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "e9bd472475c5e47ef9859e31f7bece8b3dc437bb9e58de1bdb3b9a6f695f6de5"
+    },
+    "fail_signal": {
+      "path": "patches/adrenometal-fail-signal.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "8b2e71dc2da44254a8601a93598c217f44e852417deee897c09207b7a4dd173b"
     }
   },
   "mesa_patches": {

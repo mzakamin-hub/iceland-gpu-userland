@@ -1,0 +1,100 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 51faedf..833df26 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -694,6 +694,20 @@ static void discardUncommittedOf(NmbCommandBuffer *handle,bool enqueued,bool unc
+   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: m2v-discard-uncommitted=1: %llu enqueued command buffers released without a commit gave their queue place back",
+          (unsigned long long)n);
+ }
++// iceland NM1 (1 Dec 2026): one more switch, off when absent (not in agx-set).
++// - agx-failsignal=1 (NATIVE_METAL_FAILSIGNAL=1): a command buffer the frontend refuses (an encode refusal, a refused native
++//   presentation, a failed commit: -submit's failedLocally) still signals the events it encoded (encodeSignalEvent:value:). Its own
++//   runtime command buffer is discarded uncommitted, so until now those signals never came: a later encodeWaitForEvent: of that value
++//   held its queue for ever (the runtime's submit thread holds a waiting segment and its queue behind it), and another thread's
++//   waitUntilSignaledValue: or notifyListener: waited out its timeout. The signals go in a fresh runtime command buffer on the same
++//   queue, committed by -submit itself, so they take the refused one's place in the queue's order: each fires once the commands before
++//   it complete, and the runtime never lowers an event (a signal not above a value already submitted or set changes nothing). The
++//   refused command buffer still completes with its error; nothing it encoded runs. As Metal does for a failed command buffer, and
++//   after UniXNU/NativeMetal 0db20450 (PR #8, huanmeng; MIT by SPDX header) "signal encoded events when a command buffer fails",
++//   re-cut for this frontend (no code of it). Off: one line at the 1st, 64th and every 1024th refused command buffer that encoded
++//   signals, saying they stay unsignalled; on: the same counts for the signals sent.
++static bool failSignalOn() {static const bool on=gpuaddWord("NATIVE_METAL_FAILSIGNAL","1","agx-failsignal=1");return on;}
++static std::atomic<uint64_t> gFailSignalCommands{0},gFailSignalEvents{0},gFailSignalRefused{0};
+ // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
+ // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
+ // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
+@@ -3069,6 +3083,9 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
+ // agx-cbwait=1: entered at commit, left by the encoding thread once this command buffer's -submit ran (nil when off)
+ @property(nonatomic,strong) dispatch_group_t encodeSubmission;
+ @property(nonatomic) BOOL completionDelivered;   // agx-cbsched=1: -finish took the completed handlers (a later one runs at once)
++// agx-failsignal=1: the events this command buffer encoded a signal of, with the value (@[event, value]); counted whatever the word
++@property(nonatomic,strong) NSMutableArray *encodedSignals;
++@property(nonatomic) uint32_t encodedSignalCount;
+ // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
+ // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
+ @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
+@@ -4744,6 +4761,14 @@ static void cbSchedNote(std::atomic<uint64_t> &count,const char *what) {
+ - (void)event:(id<MTLEvent>)event value:(uint64_t)value signal:(bool)signal {
+  if(![(id)event isKindOfClass:[NBEvent class]]){[self refuse:@"foreign event"];return;}
+  if(self.committed){[self refuse:@"event encoded after commit"];return;}
++ if(signal) {
++  // agx-failsignal=1: kept for -signalAfterLocalFailure (the encoding thread reads it after this thread's commit)
++  self.encodedSignalCount++;
++  if(failSignalOn()) {
++   if(!self.encodedSignals)self.encodedSignals=[NSMutableArray new];
++   [self.encodedSignals addObject:@[event,@(value)]];
++  }
++ }
+  ENCODE(NmbEvent *handle=[(NBEvent *)event handle];
+         if(!(signal?nmb_command_buffer_signal_event(self->_handle,handle,value):nmb_command_buffer_wait_event(self->_handle,handle,value)))
+          [self refuse:[NSString stringWithFormat:@"%s: %@",signal?"encodeSignalEvent":"encodeWaitForEvent",lastError()]]);
+@@ -4974,6 +4999,7 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+    frontStage(traceNumber,self.commitIndex,7);
+    self.submitted=YES;
++   self.encodedSignals=nil;   // agx-failsignal=1: the runtime signals them itself
+    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
+    [self fireEarly];return;
+   }
+@@ -4981,9 +5007,41 @@ static std::atomic<uint64_t> gPresentSyncWaits{0},gPresentSyncLate{0};
+   [self refuse:[@"commit: " stringByAppendingString:lastError()]];
+  }
+  self.failedLocally=YES;gCommitFailures++;
++ [self signalAfterLocalFailure];
+  self.submitted=YES;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ }
++// agx-failsignal=1 (failSignalOn): the refused command buffer's encoded event signals, in a fresh runtime command buffer on its queue,
++// committed here in -submit, so in the place of the refused one among the queue's commits. Off, only counted.
++- (void)signalAfterLocalFailure {
++ const uint32_t encoded=self.encodedSignalCount;
++ if(!encoded)return;
++ if(!failSignalOn()) {
++  const uint64_t n=++gFailSignalCommands;
++  if(n==1 || n==64 || n%1024==0)
++   os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: %llu refused command buffers left their encoded event signals unsignalled "
++          "(this one %u; agx-failsignal=1 signals them)",(unsigned long long)n,encoded);
++  return;
++ }
++ NSArray *signals=self.encodedSignals;self.encodedSignals=nil;
++ NmbQueue *queue=self.queue.handle;
++ NmbCommandBuffer *carrier=queue?nmb_command_buffer_new(queue):nullptr;
++ uint32_t sent=0;
++ NSString *why=nil;
++ if(!carrier)why=queue?[@"command buffer: " stringByAppendingString:lastError()]:@"no queue";
++ for(NSArray *pair in carrier?signals:@[]) {
++  NBEvent *event=pair[0];
++  if(event.handle && nmb_command_buffer_signal_event(carrier,event.handle,[(NSNumber *)pair[1] unsignedLongLongValue]))sent++;
++  else if(!why)why=[@"signal: " stringByAppendingString:lastError()];
++ }
++ if(carrier && sent && !nmb_command_buffer_commit(carrier)){why=[@"commit: " stringByAppendingString:lastError()];sent=0;}
++ if(carrier)nmb_command_buffer_release(carrier);   // a committed runtime command buffer runs on without this handle
++ const uint64_t n=++gFailSignalCommands,events=gFailSignalEvents.fetch_add(sent)+sent,refused=why?++gFailSignalRefused:gFailSignalRefused.load();
++ if(n==1 || n==64 || n%1024==0 || (why && refused<=4))
++  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: agx-failsignal=1: %llu refused command buffers had their encoded event signals sent "
++         "(%llu signals in all; this one %u of %u%{public}s%{public}@); %llu could not",(unsigned long long)n,(unsigned long long)events,
++         sent,(unsigned)signals.count,why?", ":"",why?:@"",(unsigned long long)refused);
++}
+ - (void)fireEarly {
+  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
+  NSArray *handlers;
