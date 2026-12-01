@@ -1,0 +1,280 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 5cb154a..dc7d0ce 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -2911,16 +2911,183 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
+ @implementation NBEvent
+ - (void)dealloc {DetailSpan timing(14,(uintptr_t)_handle);nmb_event_release(_handle);}
+ @end
++// iceland NM2 (1 Dec 2026): one more switch, off when absent (not in agx-set).
++// - agx-xpevent=1 (NATIVE_METAL_XPEVENT=1): a shared event crosses processes. -newSharedEventHandle answered nil (a handle needs a
++//   kernel event) and the device had no -newSharedEventWithHandle: / -newSharedEventWithMachPort: (Core Animation sends both, and
++//   -eventPort, and makes IOSurfaceSharedEventListeners). With the word a shared event gets a mirror, an IOSurfaceSharedEvent (the
++//   kernel's event, MiniIOSurface's, which Core Animation and PosterKit already signal each other's frames with), made at its first
++//   handle (or -eventPort / -IOSurfaceSharedEvent), and the event a handle or a Mach port names is a new runtime shared event with
++//   that kernel event as its mirror. The runtime event stays the one command buffers signal and wait on; the mirror follows it both
++//   ways, as values only (an event's value never falls):
++//   . out: a host -setSignaledValue: raises the mirror at once; a command buffer's encodeSignalEvent:value: raises it when the
++//     runtime has reached that value (a runtime listener; the highest value encoded before the mirror was made is followed the same way);
++//   . in: a value this process waits for (encodeWaitForEvent:value:, waitUntilSignaledValue:timeoutMS:, notifyListener:atValue:block:)
++//     is raised on the runtime event once the mirror reaches it (one IOSurfaceSharedEventListener per process, a kernel listener per
++//     distinct value, at most 256 waiting per event), and -signaledValue answers the higher of the two.
++//   The device's two import methods and the two encode hooks are installed at the device's creation only with the word; -eventPort and
++//   -IOSurfaceSharedEvent are not claimed (respondsToSelector:) without it. Every kernel method is asked by name and checked first:
++//   a missing one refuses (counted), as before. After UniXNU/NativeMetal 87877edc NativeAdrenoMetalV2.mm (NMV2SharedEvent and its
++//   device's newSharedEventWithHandle: / newSharedEventWithMachPort:, MIT by SPDX header, NativeMetal contributors) and PR #27 93e1dec9
++//   (one IOSurfaceSharedEventListener reused, not one per notification), re-cut for this frontend: NativeMetal's event is its own value
++//   under a condition, ours is the runtime's timeline semaphore, so the kernel event is kept beside it as a mirror. One line per process
++//   at the first handle made, event imported and refusal, then every 1024th.
++static bool xpEventOn() {static const bool on=gpuaddWord("NATIVE_METAL_XPEVENT","1","agx-xpevent=1");return on;}
++// The private methods used, of IOSurface.framework's IOSurfaceSharedEvent / IOSurfaceSharedEventListener and Metal's MTLSharedEventHandle.
++@protocol NBKernelEvent <NSObject>
++- (instancetype)initWithMachPort:(mach_port_t)port;
++@property(readonly) mach_port_t eventPort;
++@property uint64_t signaledValue;
++- (void)notifyListener:(id)listener atValue:(uint64_t)value block:(void (^)(id event,uint64_t value))block;
++@end
++@protocol NBKernelEventListener <NSObject>
++- (instancetype)initWithDispatchQueue:(dispatch_queue_t)queue;
++@end
++@protocol NBEventHandleSPI <NSObject>
++- (instancetype)initWithSharedEvent:(id)event;
++@property(readonly) mach_port_t eventPort;
++@end
++static std::atomic<uint64_t> gXpHandles{0},gXpImports{0},gXpRefused{0};
++static void xpCount(std::atomic<uint64_t> &counter,const char *what) {
++ const uint64_t n=++counter;
++ if(n==1 || n%1024==0)
++  os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: agx-xpevent=1: %{public}s (%llu in this process)",what,(unsigned long long)n);
++}
++// IOSurfaceSharedEvent when it answers every method used here, else Nil (agx-xpevent=1 then refuses, as without it).
++static Class xpKernelClass() {
++ static Class kernel=Nil;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  Class found=NSClassFromString(@"IOSurfaceSharedEvent");
++  const SEL used[]={@selector(init),@selector(initWithMachPort:),@selector(eventPort),@selector(signaledValue),@selector(setSignaledValue:),
++                    @selector(notifyListener:atValue:block:)};
++  for(SEL selector:used)if(found && ![found instancesRespondToSelector:selector])found=Nil;
++  kernel=found;
++ });
++ return kernel;
++}
++// The one kernel listener of the process (PR #27's reuse), on its own serial queue: what it runs only raises a runtime event's value.
++static id xpListener() {
++ static id listener=nil;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{
++  Class found=NSClassFromString(@"IOSurfaceSharedEventListener");
++  if(found && [found instancesRespondToSelector:@selector(initWithDispatchQueue:)])
++   listener=[(id<NBKernelEventListener>)[found alloc] initWithDispatchQueue:dispatch_queue_create("NativeAdrenoMetal.xpevent",DISPATCH_QUEUE_SERIAL)];
++ });
++ return listener;
++}
++// A kernel event's value only rises from this process (a check and a set under one lock).
++static std::mutex gXpRaiseLock;
++static void xpRaise(id<NBKernelEvent> mirror,uint64_t value) {
++ if(!mirror)return;
++ std::lock_guard<std::mutex> lock(gXpRaiseLock);
++ if(value>mirror.signaledValue)mirror.signaledValue=value;
++}
++// A runtime listener of "out": the runtime event reached `value`; the context is the mirror, retained for it.
++static void xpReached(void *context,uint64_t value) {xpRaise((__bridge_transfer id<NBKernelEvent>)context,value);}
+ @interface NBSharedEvent : NBEvent
++- (void)xpAdopt:(id<NBKernelEvent>)mirror;
++- (void)xpSignalEncoded:(uint64_t)value;
++- (void)xpNeed:(uint64_t)value;
+ @end
+ static void notified(void *context,uint64_t value);
+-@implementation NBSharedEvent
+-- (uint64_t)signaledValue {return nmb_shared_event_value(self.handle);}
+-- (void)setSignaledValue:(uint64_t)value {nmb_shared_event_set_value(self.handle,value);}
+-- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {BOOL result=nmb_shared_event_wait(self.handle,value,milliseconds);return result;}
++@implementation NBSharedEvent {
++ std::mutex _xpLock;
++ id<NBKernelEvent> _xpMirror;     // agx-xpevent=1: the kernel event this one follows (made at the first handle, or imported)
++ std::set<uint64_t> _xpForwards;  // values a kernel listener will raise on the runtime event, not reached yet
++ uint64_t _xpEncodedMax;          // the highest value a command buffer encoded a signal of (followed when a mirror is made later)
++}
++// The mirror; made here at the first ask when `make` (a new kernel event at the runtime event's value), else nil while there is none.
++- (id<NBKernelEvent>)xpMirror:(bool)make {
++ id<NBKernelEvent> mirror=nil;
++ uint64_t follow=0;
++ {
++  std::lock_guard<std::mutex> lock(_xpLock);
++  if(_xpMirror || !make)return _xpMirror;
++  Class kernel=xpKernelClass();
++  if(!kernel)return nil;
++  mirror=[[kernel alloc] init];
++  if(!mirror || !MACH_PORT_VALID(mirror.eventPort))return nil;
++  _xpMirror=mirror;follow=_xpEncodedMax;
++ }
++ xpRaise(mirror,nmb_shared_event_value(self.handle));
++ if(follow)[self xpFollow:follow];
++ return mirror;
++}
++// An imported event: its mirror is the kernel event a handle or a port named, and the runtime event starts at its value.
++- (void)xpAdopt:(id<NBKernelEvent>)mirror {
++ {std::lock_guard<std::mutex> lock(_xpLock);_xpMirror=mirror;}
++ const uint64_t now=mirror.signaledValue;
++ if(now)nmb_shared_event_set_value(self.handle,now);
++}
++// out: once the runtime event reaches `value`, the mirror is raised to it.
++- (void)xpFollow:(uint64_t)value {
++ id<NBKernelEvent> mirror=nil;
++ {std::lock_guard<std::mutex> lock(_xpLock);mirror=_xpMirror;}
++ if(!mirror)return;
++ void *context=(__bridge_retained void *)mirror;
++ if(!nmb_shared_event_notify(self.handle,value,xpReached,context))(void)(__bridge_transfer id)context;
++}
++// A command buffer encoded a signal of `value` (the encode hook, agx-xpevent=1).
++- (void)xpSignalEncoded:(uint64_t)value {
++ bool mirrored=false;
++ {std::lock_guard<std::mutex> lock(_xpLock);_xpEncodedMax=std::max(_xpEncodedMax,value);mirrored=_xpMirror!=nil;}
++ if(mirrored)[self xpFollow:value];
++}
++// in: once the mirror reaches `value`, the runtime event is raised to it (a value this process waits for).
++- (void)xpNeed:(uint64_t)value {
++ id<NBKernelEvent> mirror=nil;
++ {std::lock_guard<std::mutex> lock(_xpLock);mirror=_xpMirror;}
++ if(!mirror || nmb_shared_event_value(self.handle)>=value)return;
++ const uint64_t now=mirror.signaledValue;
++ if(now>=value){nmb_shared_event_set_value(self.handle,now);return;}
++ id listener=xpListener();
++ {
++  std::lock_guard<std::mutex> lock(_xpLock);
++  if(!listener || _xpForwards.size()>=256){xpCount(gXpRefused,"a wait not followed (no kernel listener, or 256 waiting)");return;}
++  if(!_xpForwards.insert(value).second)return;   // already followed
++ }
++ __weak NBSharedEvent *weakSelf=self;
++ [mirror notifyListener:listener atValue:value block:^(id kernelEvent,uint64_t reached){
++  (void)kernelEvent;
++  NBSharedEvent *event=weakSelf;
++  if(!event)return;
++  nmb_shared_event_set_value(event.handle,reached);
++  std::lock_guard<std::mutex> lock(event->_xpLock);
++  event->_xpForwards.erase(value);
++ }];
++}
++// -eventPort and -IOSurfaceSharedEvent are claimed only with agx-xpevent=1 (without it as before: not answered).
++- (BOOL)respondsToSelector:(SEL)selector {
++ if(!xpEventOn() && (selector==@selector(eventPort) || selector==@selector(IOSurfaceSharedEvent)))return NO;
++ return [super respondsToSelector:selector];
++}
++- (mach_port_t)eventPort {
++ id<NBKernelEvent> mirror=xpEventOn()?[self xpMirror:true]:nil;
++ return mirror?mirror.eventPort:MACH_PORT_NULL;
++}
++- (id)IOSurfaceSharedEvent {return xpEventOn()?[self xpMirror:true]:nil;}
++- (uint64_t)signaledValue {
++ uint64_t value=nmb_shared_event_value(self.handle);
++ if(xpEventOn())
++  if(id<NBKernelEvent> mirror=[self xpMirror:false]) {
++   const uint64_t kernel=mirror.signaledValue;
++   if(kernel>value){nmb_shared_event_set_value(self.handle,kernel);value=kernel;}
++  }
++ return value;
++}
++- (void)setSignaledValue:(uint64_t)value {
++ nmb_shared_event_set_value(self.handle,value);
++ if(xpEventOn())xpRaise([self xpMirror:false],value);
++}
++- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds {
++ if(xpEventOn())[self xpNeed:value];
++ BOOL result=nmb_shared_event_wait(self.handle,value,milliseconds);return result;
++}
+ // The block runs on the listener's dispatch queue (Metal's contract); the bridge's listener thread only forwards it there.
+ - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block {
+  if(!block)return;
++ if(xpEventOn())[self xpNeed:value];
+  dispatch_queue_t queue=listener.dispatchQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
+  NSArray *job=@[self,queue,[block copy]];
+  if(!nmb_shared_event_notify(self.handle,value,notified,(__bridge_retained void *)job)) {
+@@ -2928,8 +3095,20 @@ static void notified(void *context,uint64_t value);
+   NBLOG(@"native-metal: notifyListener refused: %@",lastError());
+  }
+ }
+-// A handle for another process needs a kernel-backed event this bridge does not have yet: refused, never a handle that could not work.
++// A handle for another process needs a kernel event: with agx-xpevent=1 Metal's own handle class over this event (its initializer
++// reads -eventPort, the mirror's), checked to carry a port; otherwise refused, never a handle that could not work.
+ - (MTLSharedEventHandle *)newSharedEventHandle {
++ if(xpEventOn()) {
++  Class handleClass=NSClassFromString(@"MTLSharedEventHandle");
++  if(handleClass && [handleClass instancesRespondToSelector:@selector(initWithSharedEvent:)] && [self xpMirror:true]) {
++   id<NBEventHandleSPI> handle=[(id<NBEventHandleSPI>)[handleClass alloc] initWithSharedEvent:self];
++   if(handle && (![handle respondsToSelector:@selector(eventPort)] || MACH_PORT_VALID(handle.eventPort))) {
++    xpCount(gXpHandles,"a shared event handle made for another process");
++    return (MTLSharedEventHandle *)handle;
++   }
++  }
++  xpCount(gXpRefused,"a shared event handle refused (no kernel event or no port)");
++ }
+  if(gMissing)gMissing("NBSharedEvent","newSharedEventHandle (cross-process)");
+  return nil;
+ }
+@@ -2939,6 +3118,57 @@ static void notified(void *context,uint64_t value) {
+  id<MTLSharedEvent> event=job[0];MTLSharedEventNotificationBlock block=job[2];
+  dispatch_async(job[1],^{block(event,value);});
+ }
++// agx-xpevent=1: the event a kernel event's port names, for this process: a new runtime shared event with that kernel event as its mirror.
++static id<MTLSharedEvent> xpImport(mach_port_t port,NSString *label) {
++ Class kernel=xpKernelClass();
++ id<NBKernelEvent> mirror=kernel && MACH_PORT_VALID(port)?[(id<NBKernelEvent>)[kernel alloc] initWithMachPort:port]:nil;
++ if(!mirror){xpCount(gXpRefused,"a shared event import refused (no kernel event for the port)");return nil;}
++ NmbEvent *handle=nmb_event_new(gDevice,true);
++ if(!handle){NBLOG(@"native-metal: imported shared event refused: %@",lastError());return nil;}
++ NBSharedEvent *event=[NBSharedEvent new];event.handle=handle;
++ if(label)event.label=label;
++ [event xpAdopt:mirror];
++ xpCount(gXpImports,"a shared event imported from another process");
++ return (id<MTLSharedEvent>)event;
++}
++// The device's import methods, added to the device class only with agx-xpevent=1 (installXPEvent).
++@interface NBDeviceXPEventMethods : NSObject
++@end
++@implementation NBDeviceXPEventMethods
++- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)sharedEventHandle {
++ if(!sharedEventHandle || ![sharedEventHandle respondsToSelector:@selector(eventPort)]) {
++  xpCount(gXpRefused,"a shared event import refused (no port in the handle)");return nil;
++ }
++ return xpImport([(id<NBEventHandleSPI>)sharedEventHandle eventPort],sharedEventHandle.label);
++}
++- (id<MTLSharedEvent>)newSharedEventWithMachPort:(mach_port_t)machPort {return xpImport(machPort,nil);}
++@end
++// The two encode hooks: the event's mirror follows what a command buffer signals and waits for, then the frontend's own method runs.
++static IMP gXpEncodeSignal,gXpEncodeWait;
++static void xpEncodeSignal(id command,SEL selector,id<MTLEvent> event,uint64_t value) {
++ if(xpEventOn() && [(id)event isKindOfClass:[NBSharedEvent class]])[(NBSharedEvent *)event xpSignalEncoded:value];
++ ((void (*)(id,SEL,id<MTLEvent>,uint64_t))gXpEncodeSignal)(command,selector,event,value);
++}
++static void xpEncodeWait(id command,SEL selector,id<MTLEvent> event,uint64_t value) {
++ if(xpEventOn() && [(id)event isKindOfClass:[NBSharedEvent class]])[(NBSharedEvent *)event xpNeed:value];
++ ((void (*)(id,SEL,id<MTLEvent>,uint64_t))gXpEncodeWait)(command,selector,event,value);
++}
++// At the device's creation, with agx-xpevent=1 only: the import methods on the device class, the encode hooks on the command buffer.
++static void installXPEvent(Class device) {
++ if(!xpEventOn())return;
++ unsigned count=0;Method *methods=class_copyMethodList([NBDeviceXPEventMethods class],&count);
++ for(unsigned i=0;i<count;i++)class_addMethod(device,method_getName(methods[i]),method_getImplementation(methods[i]),method_getTypeEncoding(methods[i]));
++ free(methods);
++ Class command=objc_getClass("NBCommandBuffer");
++ Method signal=command?class_getInstanceMethod(command,@selector(encodeSignalEvent:value:)):nullptr;
++ Method wait=command?class_getInstanceMethod(command,@selector(encodeWaitForEvent:value:)):nullptr;
++ if(signal && wait && !gXpEncodeSignal) {
++  gXpEncodeSignal=method_setImplementation(signal,(IMP)xpEncodeSignal);
++  gXpEncodeWait=method_setImplementation(wait,(IMP)xpEncodeWait);
++ }
++ os_log(OS_LOG_DEFAULT,"NativeAdrenoMetal native-metal: agx-xpevent=1: shared events cross processes (kernel event class %{public}s, listener %{public}s, encode hooks %{public}s)",
++        xpKernelClass()?"present":"MISSING",xpListener()?"present":"MISSING",gXpEncodeSignal?"on":"MISSING");
++}
+ @interface NBFence : NBObject
+ @property(nonatomic) NmbFence *handle;
+ @end
+@@ -6815,6 +7045,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
+    {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
++ installXPEvent(cls);   // iceland NM2: agx-xpevent=1 only (shared events across processes)
+  objc_registerClassPair(cls);
+  gDeviceObject=[cls new];
+  if(gDeviceObject && iconMetalTrace()) {

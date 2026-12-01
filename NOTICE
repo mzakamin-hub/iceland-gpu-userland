@@ -1,0 +1,28 @@
+Third-party notices for this repository's own patches
+=====================================================
+
+UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal), MIT License
+  Copyright (c) NativeMetal contributors ("UniXNU/NativeMetal contributors")
+  Licence basis: each source file used carries `SPDX-License-Identifier: MIT`; the repository has no LICENSE file, and its
+  Cargo workspace declares `license = "MIT"`. The MIT terms apply to the derived parts below:
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+    documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+    rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+    persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+    WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+    COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+    OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+  Used in:
+  - patches/adrenometal-fail-signal.patch (NM1): behaviour of commit 0db20450 (PR #8), re-implemented, no code taken.
+  - patches/adrenometal-xp-shared-event.patch (NM2): design of feat/a740-bringup 87877edc
+    objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm (SPDX MIT): NMV2SharedEvent's IOSurfaceSharedEvent backing,
+    -newSharedEventHandle, the device's -newSharedEventWithHandle: / -newSharedEventWithMachPort:, and PR #27 head
+    93e1dec9 (one IOSurfaceSharedEventListener reused); re-cut for AdrenoMetal's frontend (a mirror beside the runtime's
+    event). AdrenoMetal's own file stays under its MIT licence and SPDX line.
