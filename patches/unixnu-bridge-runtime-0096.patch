@@ -1,0 +1,15 @@
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index 396b2fc..63fa828 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -36,6 +36,10 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+ ]]
+ 
+ 
++# iceland G-1 (UniXNU #346): AdrenoMetal #84's runtime worker-start patch, after 0090.
++PATCHES += [ROOT / 'drivers/AdrenoMetal/bridge/patches' / '0096-consumer-worker-start.patch']
++
++
+ def git_tree(*steps):
+     # The source tree a scratch index holds after HEAD and the given commands, without touching the source's own index.
+     index = ROOT / 'build/adreno-metal-bridge-index'

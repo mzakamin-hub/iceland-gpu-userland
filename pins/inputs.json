@@ -103,6 +103,16 @@
       "path": "patches/adrenometal-xp-shared-event.patch",
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "f9552e1488f2f86256a6b0fa7d2d8ebfe130b77cb880bdf7c759781d007fcdde"
+    },
+    "compositor_worker_qos": {
+      "path": "patches/adrenometal-compositor-worker-qos.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "b5d6e7c18d8e772d957c81898245dce9eb62a726664667d1f9fda482b3b3d833"
+    },
+    "unixnu_bridge_runtime_0096": {
+      "path": "patches/unixnu-bridge-runtime-0096.patch",
+      "applies_to": ".",
+      "sha256": "ac9c8ab2f1c1722af44a5d9849a591d23eabf514d8a9a92c0714060dd406887f"
     }
   },
   "mesa_patches": {
@@ -129,6 +139,10 @@
     "mesa_iceland_8": {
       "path": "patches/mesa-iceland-8-tileskip-switch.patch",
       "sha256": "f579d27d80fc469db68bb7a88b41214b70a1420ee4c3087fd20eb5e2eabb6624"
+    },
+    "mesa_iceland_13": {
+      "path": "patches/mesa-iceland-13-fence-watcher-qos.patch",
+      "sha256": "f5857a380db112ef9dcd4274e003478f613a98842ffb58f2db0820c3cc9cfd28"
     }
   },
   "shader_check": {

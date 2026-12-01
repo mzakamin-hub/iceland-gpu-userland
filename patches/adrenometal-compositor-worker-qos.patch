@@ -1,0 +1,426 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index 91815e4..446c708 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -51,6 +51,7 @@
+ #include "bridge/NativeMetalObjects.h"
+ #include "SharedShaderCache.h"
+ #include "QueuePriority.h"
++#include "RenderWorkerScheduling.h"
+ #include "NativeBridgeMetalFrontend.h"
+ #include "NativeGpuTrace.h"
+ #include "NativeGpuLatency.h"
+@@ -3523,6 +3524,53 @@ struct EncodeThread {
+ };
+ static thread_local bool tOnEncodeThread;
+ static thread_local EncodeBatch *tBatch;
++// G-1 (UniXNU/AdrenoMetal #84, Allenwdk, MIT): the render server's four runtime device workers (submit, completion, pool allocation,
++// retirement) take the encoding thread's scheduling policy once it adopted the reference's: Mach time-constraint, else its fixed
++// priority (extended + precedence). Their Mach thread rights are kept, at most four; a failed application is retried.
++struct RenderSchedulingHost {
++ using Thread=thread_t;
++ struct Policy {
++  bool realtime=false;
++  thread_time_constraint_policy_data_t time{};
++  thread_extended_policy_data_t extended{};
++  thread_precedence_policy_data_t precedence{};
++ };
++ static Thread current(){return mach_thread_self();}
++ static void release(Thread thread){mach_port_deallocate(mach_task_self(),thread);}
++ static bool alive(Thread thread){mach_port_type_t type=0;return mach_port_type(mach_task_self(),thread,&type)==KERN_SUCCESS && (type&MACH_PORT_TYPE_SEND);}
++ static bool capture(pthread_t reference,Policy &p) {
++  const thread_t thread=pthread_mach_thread_np(reference);
++  if(thread==MACH_PORT_NULL)return false;
++  boolean_t def=FALSE;mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
++  if(thread_policy_get(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,&count,&def)==KERN_SUCCESS && !def && p.time.period && p.time.computation){p.realtime=true;return true;}
++  int scheduling=SCHED_OTHER;sched_param param{};
++  if(pthread_getschedparam(reference,&scheduling,&param) || scheduling==SCHED_OTHER)return false;
++  count=THREAD_EXTENDED_POLICY_COUNT;def=FALSE;
++  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,&count,&def)!=KERN_SUCCESS)return false;
++  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
++  return thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,&count,&def)==KERN_SUCCESS;
++ }
++ static bool apply(Thread thread,const Policy &p) {
++  if(p.realtime)return thread_policy_set(thread,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&p.time,THREAD_TIME_CONSTRAINT_POLICY_COUNT)==KERN_SUCCESS;
++  thread_extended_policy_data_t oldExtended{};thread_precedence_policy_data_t oldPrecedence{};
++  mach_msg_type_number_t count=THREAD_EXTENDED_POLICY_COUNT;boolean_t def=FALSE;
++  if(thread_policy_get(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,&count,&def)!=KERN_SUCCESS)return false;
++  count=THREAD_PRECEDENCE_POLICY_COUNT;def=FALSE;
++  if(thread_policy_get(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,&count,&def)!=KERN_SUCCESS)return false;
++  if(thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&p.extended,THREAD_EXTENDED_POLICY_COUNT)!=KERN_SUCCESS)return false;
++  if(thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&p.precedence,THREAD_PRECEDENCE_POLICY_COUNT)==KERN_SUCCESS)return true;
++  (void)thread_policy_set(thread,THREAD_EXTENDED_POLICY,(thread_policy_t)&oldExtended,THREAD_EXTENDED_POLICY_COUNT);
++  (void)thread_policy_set(thread,THREAD_PRECEDENCE_POLICY,(thread_policy_t)&oldPrecedence,THREAD_PRECEDENCE_POLICY_COUNT);
++  return false;
++ }
++};
++static render_scheduling::Workers<RenderSchedulingHost> &renderWorkers() {
++ static auto *workers=new render_scheduling::Workers<RenderSchedulingHost>;
++ return *workers;
++}
++// Defined below, beside renderWorkerStart; the encoding thread calls it before each batch (kept clear of the
++// render-server-thread-policy patch's lines so that patch still reverse-applies alone).
++static void encodeAdoptRealtimeAndShare();
+ // The encoding thread does the render server's frame work for CoreAnimation's render thread, so it runs at that thread's scheduling
+ // policy and priority, as the work would on the render thread itself. Created at user-interactive QoS, it is a timeshare thread whose
+ // priority decayed under its own load (47 to 37 in untagged-102cb4a069) and then waited runnable behind other P-core work: 53 of 78
+@@ -3567,6 +3615,7 @@ static EncodeThread &encodeThread() {
+    std::unique_lock<std::mutex> lock(t.lock);
+    for(;;) {
+     t.work.wait(lock,[&]{return !t.batches.empty();});
++    encodeAdoptRealtimeAndShare();
+     EncodeBatch *batch=t.batches.front();t.batches.pop_front();
+     const uint32_t depth=(uint32_t)t.batches.size(),tasks=(uint32_t)batch->count;
+     lock.unlock();tEncodeBatchId=batch->serial;
+@@ -6958,6 +7007,34 @@ static void logClientMemory() {
+  dispatch_resume(timer);
+ }
+ 
++// G-1 (UniXNU/AdrenoMetal 5f806366 M4.7 Switch S1, the encoder policy #84 hands on): the encoding thread takes a real-time reference's
++// Mach THREAD_TIME_CONSTRAINT_POLICY (pthread_getschedparam answers SCHED_OTHER for such a thread, so adoptRenderServerThreadPolicy
++// left it as it was), once per reference; then the render server's runtime workers get the encoding thread's policy (#84).
++static void encodeAdoptRealtimeAndShare() {
++ static thread_local pthread_t tRealtimeRef=nullptr;
++ const pthread_t reference=gEncodeReference.load(std::memory_order_acquire);
++ if(!reference)return;
++ if(tRealtimeRef!=reference) {
++  tRealtimeRef=reference;
++  adoptRenderServerThreadPolicy();
++  const thread_t refMach=pthread_mach_thread_np(reference);
++  thread_time_constraint_policy_data_t tc{};
++  mach_msg_type_number_t count=THREAD_TIME_CONSTRAINT_POLICY_COUNT;
++  boolean_t getDefault=FALSE;
++  if(refMach!=MACH_PORT_NULL &&
++     thread_policy_get(refMach,THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,&count,&getDefault)==KERN_SUCCESS &&
++     !getDefault && tc.period>0 && tc.computation>0)
++   (void)thread_policy_set(pthread_mach_thread_np(pthread_self()),THREAD_TIME_CONSTRAINT_POLICY,(thread_policy_t)&tc,
++                           THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++ }
++ renderWorkers().adopt(pthread_self());
++}
++static void renderWorkerStart() {
++ // G-1 (UniXNU/AdrenoMetal #84): the display and encoder wait on these workers. A default-priority submit,
++ // completion or allocator worker can otherwise sit runnable behind app work.
++ (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
++ renderWorkers().add();
++}
+ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32_t *owners,unsigned count,bool writer) {
+  if(gDeviceObject)return false;
+  nmb_cache_readable_by_all(writer);
+@@ -6980,7 +7057,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
+   }
+  }
+- gDevice=nmb_device_open(loader,cache);
++ gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
+  if(loader)gLoaderPath=loader;
+  if(diagOn() && loader) {
+   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
+diff --git a/RenderWorkerScheduling.h b/RenderWorkerScheduling.h
+new file mode 100644
+index 0000000..f982dea
+--- /dev/null
++++ b/RenderWorkerScheduling.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <array>
++#include <atomic>
++#include <mutex>
++
++// Own the four device workers' thread rights until process exit. A failed device
++// open can leave dead rights, which the next registration replaces.
++namespace render_scheduling {
++template<class Host> class Workers {
++ using Thread=typename Host::Thread;
++ struct Slot {Thread thread{};bool applied=false;};
++ std::mutex lock;
++ std::array<Slot,4> slots{};
++ typename Host::Policy policy{};
++ bool captured=false;
++ std::atomic<bool> settled{false};
++ void apply() {
++  bool done=true;
++  for(auto &slot:slots)if(slot.thread && !slot.applied) {
++   if(!Host::alive(slot.thread)){Host::release(slot.thread);slot={};continue;}
++   slot.applied=Host::apply(slot.thread,policy);done=done&&slot.applied;
++  }
++  settled.store(done,std::memory_order_release);
++ }
++public:
++ void add() {
++  const Thread self=Host::current();
++  std::lock_guard<std::mutex> guard(lock);
++  for(auto &slot:slots) {
++   if(slot.thread && !Host::alive(slot.thread)){Host::release(slot.thread);slot={};}
++   if(slot.thread==self){Host::release(self);return;}
++  }
++  for(auto &slot:slots)if(!slot.thread) {
++   slot={self,false};settled.store(false,std::memory_order_release);
++   if(captured)apply();
++   return;
++  }
++  Host::release(self);
++ }
++ template<class Reference> void adopt(Reference reference) {
++  if(settled.load(std::memory_order_acquire))return;
++  std::lock_guard<std::mutex> guard(lock);
++  if(!captured){if(!Host::capture(reference,policy))return;captured=true;}
++  apply();
++ }
++};
++}
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index 4cb9537..748f8c8 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -140,6 +140,10 @@ fn finish(command_buffer: &CommandBuffer, queue: &metal2vulkan_runtime::CommandQ
+ }
+ 
+ pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Arc<crate::archive::Registry>), String> {
++    open_with_worker_start(loader, cache, None)
++}
++
++pub(crate) fn open_with_worker_start(loader: &CStr, cache: &CStr, worker_start: Option<extern "C" fn()>) -> Result<(Device, std::sync::Arc<crate::archive::Registry>), String> {
+     let loader = PathBuf::from(loader.to_str().map_err(|e| format!("loader path: {e}"))?);
+     // SAFETY: the frontend gives the bundled Turnip library, which exports the Vulkan
+     // instance entry points. Display submission is owned by the native display driver;
+@@ -155,6 +159,9 @@ pub(crate) fn open(loader: &CStr, cache: &CStr) -> Result<(Device, std::sync::Ar
+             continue;
+         }
+         let mut options = DeviceOptions::default();
++        options.worker_start = worker_start.map(|start| {
++            std::sync::Arc::new(move || start()) as std::sync::Arc<dyn Fn() + Send + Sync>
++        });
+         let runtime_cache = PathBuf::from(cache.to_str().map_err(|e| format!("cache path: {e}"))?).join(crate::archive::runtime_namespace());
+         let registry = crate::archive::Registry::new(runtime_cache.clone());
+         registry.seed_driver_blobs();
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 73e5577..bfe707d 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -28,6 +28,10 @@ typedef struct NmbEvent NmbEvent;
+ typedef struct NmbFence NmbFence;
+ 
+ const char *nmb_last_error(void);
++/* Device workers call this once before reporting ready. The callback must be
++ * thread-safe, return promptly and remain callable for the process lifetime.
++ * A null callback preserves the ordinary device-open scheduling. */
++NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
+ /* The bridge's embedded AIR fixtures: the runtime's own runtime_examples and kernel_function_constant_gate_fold. */
+ const void *nmb_fixture_air(size_t *length);
+ // The GPU scanout's half-float conversion kernel as AIR bitcode (GpuScanoutPresenter.h).
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index 7642464..6f2b6f9 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -178,6 +178,13 @@ pub struct NmbDevice(Device, std::sync::Arc<crate::archive::Registry>, std::sync
+ /// `loader` and `cache` are C strings.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
++    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
++    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
++}
++
++/// As `nmb_device_open`; `worker_start` is a process-lifetime, thread-safe callback.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_device_open_with_worker_start(loader: *const c_char, cache: *const c_char, worker_start: Option<extern "C" fn()>) -> *mut NmbDevice {
+     guard(std::ptr::null_mut(), || {
+         if loader.is_null() || cache.is_null() {
+             return Err("loader and cache are required".into());
+@@ -185,7 +192,7 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
+         // SAFETY: the caller's contract.
+         let (loader, cache) = unsafe { (CStr::from_ptr(loader), CStr::from_ptr(cache)) };
+         open_runtime_diagnostics(cache.to_string_lossy().as_ref());
+-        let (device, registry) = match crate::open(loader, cache) {
++        let (device, registry) = match crate::open_with_worker_start(loader, cache, worker_start) {
+             Ok(opened) => opened,
+             Err(error) => {
+                 if std::env::var("SHENG_DIAG").as_deref() == Ok("1") {
+@@ -3743,3 +3750,24 @@ pub extern "C" fn nmb_command_buffer_keep(command: *const NmbCommandBuffer, reso
+         Ok(true)
+     })
+ }
++
++#[cfg(test)]
++mod worker_start_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    static STARTED: AtomicUsize = AtomicUsize::new(0);
++    extern "C" fn worker_start() {
++        STARTED.fetch_add(1, Ordering::SeqCst);
++    }
++    #[test]
++    fn device_worker_callback_is_installed_before_open_returns() {
++        let root = std::env::temp_dir().join(format!("nmb-worker-start-{}", std::process::id()));
++        let cache = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
++        STARTED.store(0, Ordering::SeqCst);
++        let device = unsafe { nmb_device_open_with_worker_start(c"libvulkan.so.1".as_ptr(), cache.as_ptr(), Some(worker_start)) };
++        assert!(!device.is_null(), "{}", unsafe { std::ffi::CStr::from_ptr(nmb_last_error()) }.to_string_lossy());
++        assert_eq!(STARTED.load(Ordering::SeqCst), 4);
++        nmb_device_release(device);
++        std::fs::remove_dir_all(root).unwrap();
++    }
++}
+diff --git a/bridge/patches/0096-consumer-worker-start.patch b/bridge/patches/0096-consumer-worker-start.patch
+new file mode 100644
+index 0000000..981faf2
+--- /dev/null
++++ b/bridge/patches/0096-consumer-worker-start.patch
+@@ -0,0 +1,123 @@
++diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
++index 11cdfaff33d39dc279965b99b65d1f8b3378701a..9cbd2d7399130dfd0330c01040cc301b48cb53db 100644
++--- a/crates/metal2vulkan-runtime/src/device.rs
+++++ b/crates/metal2vulkan-runtime/src/device.rs
++@@ -241,6 +241,7 @@ fn role(core: &Arc<Core>) -> Role {
++ /// The device itself: what the runtime's threads, every block and every object a command buffer
++ /// keeps hold.
++ pub(crate) struct Core {
+++    worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
++     pub(crate) instance: Instance,
++     pub(crate) physical: vk::PhysicalDevice,
++     pub(crate) device: ash::Device,
++@@ -418,6 +419,12 @@ pub(crate) struct Queues {
++ #[non_exhaustive]
++ #[derive(Clone, Default)]
++ pub struct DeviceOptions {
+++    /// Runs once on each device worker before ready notification or work.
+++    /// The process-lifetime callback must be thread-safe, return promptly and
+++    /// avoid calling back into this device. `None` keeps host defaults.
+++    /// Compiler and cache helper threads retain their own scheduling policy.
+++    pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>,
+++
++     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
++     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
++     /// mapping of its own.
++@@ -796,6 +803,7 @@ impl Device {
++         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
++         let live = instance.teardowns().live();
++         let core = Arc::new(Core {
+++            worker_start: options.worker_start,
++             instance,
++             physical: raw,
++             device,
++@@ -1198,6 +1206,15 @@ pub(crate) fn start(
++     name: &str,
++     counters: &Counters,
++     body: impl FnOnce() + Send + 'static,
+++) -> std::io::Result<thread::JoinHandle<()>> {
+++    start_with_setup(name, counters, None, body)
+++}
+++
+++fn start_with_setup(
+++    name: &str,
+++    counters: &Counters,
+++    setup: Option<Arc<dyn Fn() + Send + Sync>>,
+++    body: impl FnOnce() + Send + 'static,
++ ) -> std::io::Result<thread::JoinHandle<()>> {
++     let counters = counters.clone();
++     // Nothing is sent: the thread drops `holding` once it holds its slot, or as it unwinds.
++@@ -1206,6 +1223,9 @@ pub(crate) fn start(
++         .name(name.to_string())
++         .spawn(move || {
++             let _slot = counters.thread_started();
+++            if let Some(setup) = setup {
+++                setup();
+++            }
++             drop(holding);
++             body();
++         })?;
++@@ -1219,7 +1239,8 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
++     let ending = Ending(Arc::clone(&ended));
++     let core = Arc::clone(core);
++     let counters = core.counters.clone();
++-    let handle = start(name, &counters, move || {
+++    let setup = core.worker_start.clone();
+++    let handle = start_with_setup(name, &counters, setup, move || {
++         let _ending = ending;
++         SERVES.set((Arc::as_ptr(&core) as usize, role));
++         body(core);
++@@ -1785,3 +1806,41 @@ impl Drop for Core {
++         }
++     }
++ }
+++
+++#[cfg(test)]
+++mod worker_start_tests {
+++    use super::*;
+++    use std::sync::atomic::{AtomicUsize, Ordering};
+++
+++    #[test]
+++    fn setup_runs_before_ready_and_body_once() {
+++        let calls = Arc::new(AtomicUsize::new(0));
+++        let setup_calls = Arc::clone(&calls);
+++        let body_calls = Arc::clone(&calls);
+++        let setup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+++            assert_eq!(setup_calls.fetch_add(1, Ordering::SeqCst), 0);
+++        });
+++        let counters = Counters::new();
+++        let thread = start_with_setup("worker-start-test", &counters, Some(setup), move || {
+++            assert_eq!(body_calls.fetch_add(1, Ordering::SeqCst), 1);
+++        })
+++        .unwrap();
+++        assert!(calls.load(Ordering::SeqCst) >= 1);
+++        thread.join().unwrap();
+++        assert_eq!(calls.load(Ordering::SeqCst), 2);
+++    }
+++
+++    #[test]
+++    fn default_start_keeps_existing_body_and_join() {
+++        let calls = Arc::new(AtomicUsize::new(0));
+++        let body_calls = Arc::clone(&calls);
+++        let counters = Counters::new();
+++        start("default-start-test", &counters, move || {
+++            body_calls.fetch_add(1, Ordering::SeqCst);
+++        })
+++        .unwrap()
+++        .join()
+++        .unwrap();
+++        assert_eq!(calls.load(Ordering::SeqCst), 1);
+++    }
+++}
++diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
++index 39d866106a654e5c34eb01733baf6bd279a5009c..efb20665aac752fda245303101bd6a08f675186b 100644
++--- a/crates/metal2vulkan/tests/api_signatures.tsv
+++++ b/crates/metal2vulkan/tests/api_signatures.tsv
++@@ -1286,6 +1286,7 @@ field	metal2vulkan-runtime::DeviceOptions.features	pub features: Vec<ConsumerFea
++ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_cap	pub pipeline_cache_cap: Option<u64>
++ field	metal2vulkan-runtime::DeviceOptions.pipeline_cache_dir	pub pipeline_cache_dir: Option<PathBuf>
++ field	metal2vulkan-runtime::DeviceOptions.stage_memory_ceiling	pub stage_memory_ceiling: u64
+++field	metal2vulkan-runtime::DeviceOptions.worker_start	pub worker_start: Option<Arc<dyn Fn() + Send + Sync>>
++ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::fd::OwnedFd
++ field	metal2vulkan-runtime::Export.handle	pub handle: std::os::windows::io::OwnedHandle
++ field	metal2vulkan-runtime::Export.memory_type	pub memory_type: u32
+diff --git a/bridge/render_worker_scheduling_host.cpp b/bridge/render_worker_scheduling_host.cpp
+new file mode 100644
+index 0000000..61e5b84
+--- /dev/null
++++ b/bridge/render_worker_scheduling_host.cpp
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: MIT
++#include "../RenderWorkerScheduling.h"
++#include <cassert>
++#include <set>
++struct Host {
++ using Thread=int;struct Policy{int priority=0;};
++ static inline int self=1,releases=0,applies=0,fail=0;static inline bool ready=false;
++ static inline std::set<int> dead;static inline int priorities[32]{};
++ static int current(){return self;}
++ static bool alive(int t){return !dead.count(t);}
++ static void release(int){++releases;}
++ static bool capture(int ref,Policy &p){if(!ready)return false;p.priority=ref;return true;}
++ static bool apply(int t,const Policy &p){++applies;if(fail==t)return false;priorities[t]=p.priority;return true;}
++};
++int main(){
++ render_scheduling::Workers<Host> workers;
++ for(int t=1;t<=4;++t){Host::self=t;workers.add();}
++ workers.adopt(54);assert(Host::applies==0);
++ Host::ready=true;Host::fail=3;workers.adopt(54);
++ assert(Host::priorities[1]==54 && Host::priorities[3]==0);
++ Host::fail=0;workers.adopt(54);assert(Host::priorities[3]==54);
++ int applied=Host::applies;workers.adopt(54);assert(Host::applies==applied);
++ Host::dead.insert(2);Host::self=5;workers.add();assert(Host::priorities[5]==54 && Host::releases==1);
++ Host::self=5;workers.add();assert(Host::releases==2);
++ Host::self=6;workers.add();assert(Host::releases==3 && Host::priorities[6]==0);
++ render_scheduling::Workers<Host> late;late.adopt(54);Host::self=7;late.add();assert(Host::priorities[7]==54);
++}
