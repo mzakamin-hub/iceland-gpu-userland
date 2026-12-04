@@ -1,0 +1,48 @@
+NOTICE for the NativeMetal-derived material in this repository
+
+Scope: the patch series under patches/nativemetal-nm/ and the files the `nm` job of
+.github/workflows/nm.yml builds from it (NMAdrenoMetal.bundle and its link record). The rest of this
+repository is not covered by this notice. The basis for each licence statement below is recorded in
+LICENSE-BASIS.md.
+
+1. UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal), commit
+   b17c4b77bed15a6de105e2e8712ad1bd095e19e8, fetched by the job at build time and changed by the
+   patch series.
+   Copyright (c) UniXNU/NativeMetal contributors. MIT licence (text below).
+
+2. UniXNU-Elden (https://github.com/Thxsry/unixnu-elden), commit
+   f1609a8417ad34aabbedb9244040832be232663d: the Adreno 830 (gen8) delta of
+   gpu-metal/native-metal-a830/ (patch 0001: a8xx register headers, Mesa patches 0002-0004,
+   air-to-nir A830 support, pm4-a830 descriptors / emitter / tests, chip profile) and Adreno 830
+   facts cited from drivers/adreno830/ (MIT files only).
+   Copyright (c) UniXNU-Elden contributors (LICENSES/MIT.txt there: "NativeAdreno contributors").
+   MIT licence (text below).
+
+3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d:
+   register headers generated from the freedreno register database, and patches against Mesa,
+   carried in items 1-2. Mesa's freedreno code and register database are MIT-licensed by their
+   respective copyright holders.
+
+Changes in patches 0001-0008 are by the iceland project and are offered under the same MIT terms.
+
+--------------------------------------------------------------------------------------------------
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

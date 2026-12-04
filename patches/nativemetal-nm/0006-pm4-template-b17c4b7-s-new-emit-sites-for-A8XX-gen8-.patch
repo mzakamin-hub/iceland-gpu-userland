@@ -1,0 +1,411 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:57:47 +0200
+Subject: [PATCH 6/8] pm4: template b17c4b7's new emit sites for A8XX; gen8
+ first-light switches in the emitter
+
+Rebase follow-up of NM0's templated emitter onto b17c4b77be:
+- upstream's new hard-coded A7XX pack builders (A2D fill, A2D clear contract regs, screen
+  scissors, sysmem LRZ, SP_CS_HYSTERESIS) now take NM_PM4_CHIP, so A740 fixes flow into A8XX;
+- A8XX twins of the new C ABI (emit_batch_inprocess_borrowed, release_borrowed,
+  take_last_failure, last_error_detail, pass-emit / MSAA stats, gmem_color_store_uses_cp_blit);
+- exact chip gate per instance: A7XX = 0x43050a01 / 0x43051401, A8XX = A830 / 0x44050a31
+  (the 2-slice 0x44050a21 and the Linux id 0x44050a01 are refused).
+Gen8 first light: LRZ off (no scratch / tracker, emit_sysmem_lrz_begin inert), no FS texture
+prefetch on A840 (a8xx_gen2 has_fs_tex_prefetch = False: a non-empty prefetch is refused),
+GMEM read as a texture at the chip's GMEM base (0x04000000 on gen8, was the A740 0x01000000),
+timestamps read CP_ALWAYS_ON_COUNTER at 0x08e7 on A8XX (0x0980 up to A7XX).
+A7XX streams stay byte-identical to b17c4b77be (7 example batches + .rd).
+sheng: NM is sheng's A740 driver; sheng has no gen8 code (Mesa a6xx.xml / freedreno_devices.py facts).
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 2186a80..cdd7a88 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -23,7 +23,7 @@ struct IbLimits {
+     uint32_t max_relocs_per_ib = 1024;
+     uint32_t max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+     bool emit_ib1_preamble = true;
+-    uint32_t chip_id = nm::kPm4Gen8 ? NM_ADRENO840_CHIP_ID : NM_ADRENO740_CHIP_ID;
++    uint32_t chip_id = nm::kPm4DefaultChipId;
+     bool enable_gmem_ib2 = false;
+     bool skip_reloc_tables = false;
+     uint64_t lrz_scratch_va = 0ULL;
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_chip.hpp b/cpp/pm4-a740/include/pm4_a740/pm4_chip.hpp
+index 6d56fdf..5f391c3 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_chip.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_chip.hpp
+@@ -36,6 +36,13 @@ inline constexpr enum chip kPm4Chip = NM_PM4_CHIP;
+ inline constexpr bool kPm4Gen8 = (kPm4Chip == A8XX);
+ static_assert(kPm4Gen8 == (NM_PM4_GEN8 != 0), "NM_PM4_GEN8 must match NM_PM4_CHIP");
+ 
++// Chip-profile values the emitter instance bakes in (rust backend chip.rs mirrors them):
++// the GPU VA of GMEM (A740 / A750 0x0100_0000; A830 / A840 0x0400_0000) used when GMEM is read as a
++// texture (fb fetch, MSAA A2D resolve), and the chip an instance plans for when none is given.
++inline constexpr uint64_t kPm4GmemBase = kPm4Gen8 ? NM_ADRENO840_GMEM_BASE : NM_ADRENO740_GMEM_BASE;
++inline constexpr uint32_t kPm4DefaultChipId = kPm4Gen8 ? NM_ADRENO840_CHIP_ID : NM_ADRENO740_CHIP_ID;
++static_assert(NM_ADRENO830_GMEM_BASE == NM_ADRENO840_GMEM_BASE, "one GMEM base per A8XX instance");
++
+ // Gen8 GMEM / CCU / VPC carve-out of one mode (Mesa 85fda3b fd6_gmem_cache.h __calc_gmem_cache_offsets
+ // for chip 8, freedreno_devices.py a8xx_gen1 / a8xx_gen2; mirrors rust backend chip.rs Gen8CcuLayout).
+ struct A8xxCcuConfig {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 4e287f9..71497fd 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -127,7 +127,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+                 g_pm4_last_tag = "fb_gmem_pitch";
+                 return false;
+             }
+-            tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
++            tp.gpu_va = nm::kPm4GmemBase + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
+             tp.width = rp.render_width;
+             tp.height = rp.render_height;
+             tp.depth_or_layers = 1u;
+@@ -4304,7 +4304,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     st = writer.emit_reg32(rb_blt);
+                     if (st != NM_EMIT_OK) return st;
+                     const auto gras_blt = GRAS_A2D_BLT_CNTL(
+-                        A7XX,
++                        NM_PM4_CHIP,
+                         .rotate = ROTATE_0,
+                         .solid_color = true,
+                         .color_format = FMT6_32_UINT,
+@@ -4318,10 +4318,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // TPL1_A2D_BLT_CNTL and SP_A2D_OUTPUT_INFO MUST be programmed on every CP_BLIT
+                     // including solid_color clears, otherwise TPL1/SP/VPC stall with RBBM 0x810d0206.
+                     st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+-                        A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
++                        NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+                     if (st != NM_EMIT_OK) return st;
+                     st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+-                        A7XX,
++                        NM_PM4_CHIP,
+                         .half_precision = false,
+                         .ifmt_type = OUTPUT_IFMT_2D_UINT,
+                         .color_format = map_a2d_sp_fmt(FMT6_32_UINT),
+@@ -4351,15 +4351,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const uint32_t zero_flags[3] = {0u, 0u, 0u};
+                     st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3);
+                     if (st != NM_EMIT_OK) return st;
+-                    const auto tl = GRAS_A2D_DEST_TL(A7XX, .x = 0, .y = 0);
+-                    const auto br = GRAS_A2D_DEST_BR(A7XX, .x = width - 1, .y = height - 1);
++                    const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++                    const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = width - 1, .y = height - 1);
+                     const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+                     st = writer.emit_pkt4(tl.reg, rect, 2);
+                     if (st != NM_EMIT_OK) return st;
+-                    const auto sx0 = GRAS_A2D_SRC_XMIN(A7XX, .gras_a2d_src_xmin = 0);
+-                    const auto sx1 = GRAS_A2D_SRC_XMAX(A7XX, .gras_a2d_src_xmax = static_cast<int32_t>(width - 1));
+-                    const auto sy0 = GRAS_A2D_SRC_YMIN(A7XX, .gras_a2d_src_ymin = 0);
+-                    const auto sy1 = GRAS_A2D_SRC_YMAX(A7XX, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1));
++                    const auto sx0 = GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0);
++                    const auto sx1 = GRAS_A2D_SRC_XMAX(NM_PM4_CHIP, .gras_a2d_src_xmax = static_cast<int32_t>(width - 1));
++                    const auto sy0 = GRAS_A2D_SRC_YMIN(NM_PM4_CHIP, .gras_a2d_src_ymin = 0);
++                    const auto sy1 = GRAS_A2D_SRC_YMAX(NM_PM4_CHIP, .gras_a2d_src_ymax = static_cast<int32_t>(height - 1));
+                     const uint32_t src_win[4] = {
+                         static_cast<uint32_t>(sx0.value),
+                         static_cast<uint32_t>(sx1.value),
+@@ -4368,8 +4368,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     };
+                     st = writer.emit_pkt4(sx0.reg, src_win, 4);
+                     if (st != NM_EMIT_OK) return st;
+-                    const auto sc_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-                    const auto sc_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = width - 1, .y = height - 1);
++                    const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++                    const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = width - 1, .y = height - 1);
+                     const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+                     st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+                     if (st != NM_EMIT_OK) return st;
+@@ -4612,11 +4612,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+-                    A7XX, .type = A6XX_TEX_2D, .start_offset_texels = 0));
++                    NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+-                    A7XX,
++                    NM_PM4_CHIP,
+                     .half_precision = map_a2d_is_half_precision(fmt),
+                     .ifmt_type = map_a2d_output_ifmt_type(fmt),
+                     .color_format = map_a2d_sp_fmt(hw_fmt),
+@@ -5445,8 +5445,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 st = attach_cmd_refs();
+                 if (st != NM_EMIT_OK) return st;
+ 
++                // CP_ALWAYS_ON_COUNTER moved on gen8: 0x0980 up to A7XX, 0x08e7 on A8XX (a6xx.xml).
+                 const auto r2m0 = CP_REG_TO_MEM_0(
+-                    .reg = REG_A6XX_CP_ALWAYS_ON_COUNTER,
++                    .reg = nm::kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
+                     .cnt = 2,
+                     ._64b = true,
+                 );
+@@ -5805,11 +5806,18 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+         const bool chip_gen8 = limits.chip_id == NM_ADRENO830_CHIP_ID ||
+                                limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL ||
+                                limits.chip_id == NM_ADRENO840_CHIP_ID;
+-        if (chip_gen8 != nm::kPm4Gen8) {
++        const bool chip_gen7 = limits.chip_id == NM_ADRENO740_CHIP_ID ||
++                               limits.chip_id == NM_ADRENO750_CHIP_ID;
++        // Exact ids only: never the 2-slice A840 (0x...a21) or the Linux-reported 0x44050a01.
++        if (nm::kPm4Gen8 ? !chip_gen8 : !chip_gen7) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+         if constexpr (nm::kPm4Gen8) {
+             nm::pm4::g_rd_chip_id.store(limits.chip_id, std::memory_order_relaxed);
++            // Gen8 first light: no LRZ (sysmem HW LRZ is A7XX-tuned; Turnip's gen8 LRZ not ported).
++            limits.lrz_scratch_va = 0u;
++            limits.lrz_scratch_bytes = 0u;
++            limits.lrz_tracker = nullptr;
+         }
+ 
+         nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 2c47497..d3e650c 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1168,7 +1168,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
+ 
+     bool dummy_dis = false;
+     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count, dummy_dis);
+-    const uint64_t gmem_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_offset);
++    const uint64_t gmem_va = nm::kPm4GmemBase + static_cast<uint64_t>(gmem_offset);
+ 
+     // 1. r2d_coords (full render area; clipped per-tile by GRAS_A2D_SCISSOR + TPL1_A2D_WINDOW_OFFSET).
+     const auto d_tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+@@ -1341,7 +1341,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
+                                          uint32_t resolve_mask,
+                                          NmA740GmemTilePlan *out_plan) {
+     return nm_a740_plan_gmem_tiles_mrt_for_chip(
+-        NM_ADRENO740_CHIP_ID, rp, resolve_colors, resolve_mask, out_plan);
++        nm::kPm4DefaultChipId, rp, resolve_colors, resolve_mask, out_plan);
+ }
+ 
+ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index afcbf40..97f71dc 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1447,7 +1447,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+     );
+     // Mesa tu_shader.cc:2225,2238 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
+     // always emit SP_PS_WAVE_CNTL = THREAD64 and SP_CS_HYSTERESIS(A7XX, 0) alongside compute pipeline state.
+-    const auto cs_hysteresis = SP_CS_HYSTERESIS(A7XX, .dword = 0);
++    const auto cs_hysteresis = SP_CS_HYSTERESIS(NM_PM4_CHIP, .dword = 0);
+     const auto ps_wave_cs = SP_PS_WAVE_CNTL(
+         NM_PM4_CHIP,
+         .threadsize = THREAD64,
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 9cf2862..0e759d6 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2895,8 +2895,8 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
+         const uint32_t sy0 = empty ? 1u : pl.scissor_y;
+         const uint32_t sx1 = empty ? 0u : (pl.scissor_x + pl.scissor_w - 1u);
+         const uint32_t sy1 = empty ? 0u : (pl.scissor_y + pl.scissor_h - 1u);
+-        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(A7XX, idx, .x = sx0, .y = sy0);
+-        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(A7XX, idx, .x = sx1, .y = sy1);
++        const auto sc_tl = GRAS_SC_SCREEN_SCISSOR_TL(NM_PM4_CHIP, idx, .x = sx0, .y = sy0);
++        const auto sc_br = GRAS_SC_SCREEN_SCISSOR_BR(NM_PM4_CHIP, idx, .x = sx1, .y = sy1);
+         out_reg = sc_tl.reg;
+         out_tl = static_cast<uint32_t>(sc_tl.value);
+         out_br = static_cast<uint32_t>(sc_br.value);
+@@ -3209,9 +3209,9 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
+     if (reset_mask == NM_DYN_RESET_ALL) {
+         // Ensure LRZ starts explicitly disabled at every render pass begin (both GMEM and Sysmem)
+         // since GRAS_LRZ_CNTL / RB_LRZ_CNTL are managed dynamically outside precompiled PSO SDS.
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = false));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .dword = 0u));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
+         if (st != NM_EMIT_OK) return st;
+@@ -3226,6 +3226,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    bool is_reuse,
+                                    uint32_t saved_clear_depth_bits) {
+     lrz_out = NmSysmemLrzState{};
++    if constexpr (nm::kPm4Gen8) {
++        return NM_EMIT_OK;  // gen8 first light: LRZ off (lrz_out stays inactive)
++    }
+     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+         return NM_EMIT_OK;
+     }
+@@ -3274,16 +3277,16 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+ 
+     const uint64_t lrz_va = lrz_scratch_va;
+     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;
+-    const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<A7XX>({.qword = lrz_va});
++    const auto lrz_base = __GRAS_LRZ_BUFFER_BASE<NM_PM4_CHIP>({.qword = lrz_va});
+     const auto lrz_pitch_reg = GRAS_LRZ_BUFFER_PITCH(
+-        A7XX,
++        NM_PM4_CHIP,
+         .pitch = lrz_pitch * 2u,
+         .array_pitch = static_cast<uint32_t>(lrz_layer_size),
+     );
+     const auto lrz_fc_base = pack_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE({.qword = lrz_fc_va});
+-    const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(A7XX, .depth_format = dfmt);
++    const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(NM_PM4_CHIP, .depth_format = dfmt);
+     const auto lrz_cb = GRAS_LRZ_CB_CNTL(
+-        A7XX, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
++        NM_PM4_CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
+ 
+     const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
+         {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
+@@ -3302,12 +3305,12 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+     if (st != NM_EMIT_OK) return st;
+ 
+     if (!is_reuse) {
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = true));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .disable_on_wrong_dir = true, .fc_enable = true));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
+-            A7XX, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
++            NM_PM4_CHIP, .gras_lrz_depth_clear = std::bit_cast<float>(ds.clear_value[0])));
+         if (st != NM_EMIT_OK) return st;
+ 
+         const auto ev_clr = CP_EVENT_WRITE7_0(
+@@ -3320,7 +3323,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+         // LRZ buffer + fast-clear metadata were flushed by the producer pass; re-program
+         // GRAS_LRZ_DEPTH_CLEAR for A7XX HW errata when lrz_write is disabled on LOAD draws.
+         st = writer.emit_reg32(GRAS_LRZ_DEPTH_CLEAR(
+-            A7XX, .gras_lrz_depth_clear = std::bit_cast<float>(saved_clear_depth_bits)));
++            NM_PM4_CHIP, .gras_lrz_depth_clear = std::bit_cast<float>(saved_clear_depth_bits)));
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+@@ -3463,7 +3466,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+             const bool lrz_write =
+                 z_write && !lrz.disable_write_for_rp && !lrz.pipe_alpha_to_coverage;
+             const auto g_cntl = GRAS_LRZ_CNTL(
+-                A7XX,
++                NM_PM4_CHIP,
+                 .enable = true,
+                 .lrz_write = lrz_write,
+                 .greater = greater,
+@@ -3473,7 +3476,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+                 .z_func = hw_zfunc,
+             );
+             const auto g_cntl2 = GRAS_LRZ_CNTL2(
+-                A7XX,
++                NM_PM4_CHIP,
+                 .disable_on_wrong_dir = true,
+                 .fc_enable = true,
+             );
+@@ -3498,9 +3501,9 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+     lrz.last_gras_lrz_cntl2 = cntl2_val;
+     lrz.last_rb_lrz_cntl = rb_val;
+ 
+-    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .dword = cntl_val));
++    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .dword = cntl_val));
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = cntl2_val));
++    st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .dword = cntl2_val));
+     if (st != NM_EMIT_OK) return st;
+     return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.dword = rb_val));
+ }
+@@ -3516,25 +3519,25 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
+     if (flush_for_reuse) {
+         // Exact Mesa tu_lrz_tiling_end (tu_lrz.cc:795-800): keep enable + fc_enable + disable_on_wrong_dir
+         // set during LRZ_FLUSH_INVALIDATE so HW writes out fast-clear + direction metadata to DDR!
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = true));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = true));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .disable_on_wrong_dir = true, .fc_enable = true));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .disable_on_wrong_dir = true, .fc_enable = true));
+         if (st != NM_EMIT_OK) return st;
+         const auto ev_flush = CP_EVENT_WRITE7_0(
+             .event = LRZ_FLUSH_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+         const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
+         st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_flush, 1);
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = false));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));
++        st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .dword = 0u));
+         if (st != NM_EMIT_OK) return st;
+         return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
+     }
+     lrz.valid = false;
+-    st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
++    st = writer.emit_reg32(GRAS_LRZ_CNTL(NM_PM4_CHIP, .enable = false));
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(GRAS_LRZ_CNTL2(A7XX, .dword = 0u));
++    st = writer.emit_reg32(GRAS_LRZ_CNTL2(NM_PM4_CHIP, .dword = 0u));
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
+     if (st != NM_EMIT_OK) return st;
+@@ -3665,6 +3668,13 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload
+     if (pl.count > 4u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++    if constexpr (nm::kPm4Gen8) {
++        // A840 (a8xx_gen2) has no FS texture prefetch (Mesa has_fs_tex_prefetch = False): ir3 never
++        // plans one for it, so a non-empty prefetch here is a front-end bug, not something to drop.
++        if (writer.is_a840() && pl.count != 0u) {
++            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        }
++    }
+     const auto cntl = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
+         .count = pl.count,
+         .ij_write_disable = (pl.ij_write_disable != 0),
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+index 979a9af..9a22a34 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+@@ -14,10 +14,18 @@
+ #define nm_pm4_a740_compile_pso_draw_state   nm_pm4_a8xx_compile_pso_draw_state
+ #define nm_pm4_a740_emit_batch               nm_pm4_a8xx_emit_batch
+ #define nm_pm4_a740_emit_batch_inprocess     nm_pm4_a8xx_emit_batch_inprocess
++#define nm_pm4_a740_emit_batch_inprocess_borrowed nm_pm4_a8xx_emit_batch_inprocess_borrowed
++#define nm_pm4_a740_release_borrowed         nm_pm4_a8xx_release_borrowed
++#define nm_pm4_a740_take_last_failure        nm_pm4_a8xx_take_last_failure
++#define nm_pm4_a740_last_error_detail        nm_pm4_a8xx_last_error_detail
+ #define nm_pm4_a740_get_fb_guard_stats       nm_pm4_a8xx_get_fb_guard_stats
++#define nm_pm4_a740_get_pass_emit_stats      nm_pm4_a8xx_get_pass_emit_stats
++#define nm_pm4_a740_get_msaa_gmem_emitted    nm_pm4_a8xx_get_msaa_gmem_emitted
++#define nm_pm4_a740_reset_pass_emit_stats    nm_pm4_a8xx_reset_pass_emit_stats
+ #define nm_pm4_a740_result_free              nm_pm4_a8xx_result_free
+ #define nm_pm4_a740_write_rd                 nm_pm4_a8xx_write_rd
+ #define nm_a740_gmem_blit_can_resolve        nm_a8xx_gmem_blit_can_resolve
++#define nm_a740_gmem_color_store_uses_cp_blit nm_a8xx_gmem_color_store_uses_cp_blit
+ #define nm_a740_plan_gmem_tiles              nm_a8xx_plan_gmem_tiles
+ #define nm_a740_plan_gmem_tiles_ex           nm_a8xx_plan_gmem_tiles_ex
+ #define nm_a740_plan_gmem_tiles_mrt          nm_a8xx_plan_gmem_tiles_mrt
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index ca0d5e8..cddb206 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -20,7 +20,15 @@ NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess(const uint8_t *batch_bytes, size_t
+                                               uint64_t expected_as_generation,
+                                               const NmPm4EmitConfig *config,
+                                               NmPm4SegmentedResult *out_result);
++NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
++                                                       uint64_t expected_as_generation,
++                                                       const NmPm4EmitConfig *config,
++                                                       NmPm4SegmentedResult *out_result);
++void nm_pm4_a8xx_release_borrowed(void);
+ void nm_pm4_a8xx_result_free(NmPm4SegmentedResult *result);
++int nm_pm4_a8xx_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
++                                  uint32_t *opcode_out);
++const char *nm_pm4_a8xx_last_error_detail(void);
+ /* The .rd carries RD_CHIP_ID = the chip of the last emit_batch call in this process (A840 by default). */
+ NmEmitStatus nm_pm4_a8xx_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
+                                   const char *out_path);
+@@ -33,6 +41,9 @@ NmEmitStatus nm_pm4_a8xx_compile_pso_draw_state(
+     uint32_t out_capacity_words,
+     uint32_t *out_word_count);
+ void nm_pm4_a8xx_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
++void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
++uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
++void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ 
+ #ifdef __cplusplus
+ }

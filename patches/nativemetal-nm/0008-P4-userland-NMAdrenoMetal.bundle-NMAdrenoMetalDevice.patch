@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 16:58:37 +0200
+Subject: [PATCH 8/8] P4 userland: NMAdrenoMetal.bundle / NMAdrenoMetalDevice,
+ own system cache root, A840 identity
+
+Coexistence with the AdrenoMetal plugin of the iceland GPU add-on (same bundle, class and cache
+root before this commit):
+- principal class NativeAdrenoMetalDevice -> NMAdrenoMetalDevice; bundle NMAdrenoMetal.bundle
+  (the path code is dladdr-relative, only comments named the bundle);
+- system shader cache root /private/var/tmp + /Library/GPUBundles NativeAdrenoMetal.cache ->
+  NMAdrenoMetal.cache (also the emit-fail dump and runtime-stderr paths): this bundle never reads
+  the other plugin's writer directory through the kernel cache view; with no view of the new
+  name the system cache is absent and the per-user .nmir3 cache + bundle seed are used;
+- the publish marker NativeAdrenoMetal.publish stays shared (either plugin may publish);
+- name / productName / familyName keyed on the chip id: Qualcomm Adreno 840 / Adreno840 for
+  0x44050a31 (A740 / A750 unchanged). featureProfile stays 10002 (reviewed, not changed here).
+sheng: nothing (naming only).
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 202221c..757bd97 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -420,14 +420,17 @@ static const char *nm_v2_air_cache_dir(void) {
+             return;
+         }
+ 
+-        // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
+-        // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
++        // _windowserver (uid 88) owns /private/var/tmp/NMAdrenoMetal.cache (mounted read-only
++        // at /Library/GPUBundles/NMAdrenoMetal.cache by an XNU gpucache-system-shader-cache-view).
++        // Renamed off NativeAdrenoMetal.cache so this bundle never reads another plugin's writer
++        // directory through that view; until a kernel view with these names exists the system
++        // cache is simply absent and the per-user .nmir3 cache + bundle seed are used.
+         // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
+         // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
+         const uid_t euid = geteuid();
+         if ((euid == 88u || euid == 0u) &&
+-            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
+-            NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
++            access("/private/var/tmp/NMAdrenoMetal.cache", W_OK | X_OK) == 0) {
++            NSString *sysWrite = @"/private/var/tmp/NMAdrenoMetal.cache/air-v3";
+             BOOL isD = NO;
+             BOOL okSys = NO;
+             if ([fm fileExistsAtPath:sysWrite isDirectory:&isD]) {
+@@ -505,19 +508,19 @@ static const char *nm_v2_air_cache_dir(void) {
+     return sCacheEnabled ? sCacheDir : nullptr;
+ }
+ 
+-// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3)
++// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NMAdrenoMetal.cache/air-v3)
+ // populated by _windowserver and readable inside every graphics sandbox (including WebKit.GPU & Safari).
+ static const char *nm_v2_system_air_cache_dir(void) {
+     static std::atomic<int> sState{0}; // 0=unchecked, 1=available, -1=disabled
+     const int cur = sState.load(std::memory_order_acquire);
+-    if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
++    if (cur == 1) return "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
+     if (cur == -1) return nullptr;
+     const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+     if (disableEnv && disableEnv[0] == '1') {
+         sState.store(-1, std::memory_order_release);
+         return nullptr;
+     }
+-    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
++    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
+     if (access(kSysCachePath, R_OK | X_OK) == 0) {
+         sState.store(1, std::memory_order_release);
+         return kSysCachePath;
+@@ -981,7 +984,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
+ }
+ 
+ // Bounded (<= 64 KiB) lock-safe runtime diagnostic log (#354) persisted to
+-// /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
++// /private/var/tmp/NMAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
+ static void nm_v2_diag_logf(const char *fmt, ...) {
+     static std::atomic<uint32_t> sBytesWritten{0};
+     static std::atomic<bool> sFileDenied{false};
+@@ -1014,7 +1017,7 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
+ 
+     const char *logPath = getenv("NATIVE_METAL_DIAG_LOG");
+     if (!logPath || logPath[0] == '\0') {
+-        // Never write /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log unconditionally:
++        // Never write /private/var/tmp/NMAdrenoMetal.cache/runtime-stderr.log unconditionally:
+         // sandboxed processes (Safari, Siri AI, mediaanalysisd, WallpaperAerialsExtension, iconservicesagent)
+         // trigger repeated file-write-data / file-write-mode sandbox violations on every log line.
+         return;
+@@ -1266,7 +1269,7 @@ static BOOL nm_check_publish_marker(void) {
+         return YES;
+     }
+     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
+-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
++    // .../GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal
+     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
+         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
+@@ -2473,6 +2476,22 @@ static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
+     return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID;
+ }
+ 
++// MTLDevice identity strings keyed on the chip id from GetDeviceInfo (A740 when unknown / host mock).
++struct NMV2ChipIdentity {
++    NSString *name;
++    NSString *productName;
++    NSString *familyName;
++};
++static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
++    if (chip_id == NM_ADRENO840_CHIP_ID) {
++        return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
++    }
++    if (chip_id == NM_ADRENO750_CHIP_ID) {
++        return {@"Qualcomm Adreno 750 (NativeMetal V2)", @"Qualcomm Adreno 750", @"Adreno750"};
++    }
++    return {@"Qualcomm Adreno 740 (NativeMetal V2)", @"Qualcomm Adreno 740", @"Adreno740"};
++}
++
+ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+ }
+@@ -9607,7 +9626,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
+ @end
+ 
+ // Principal discovery shell (`MetalPluginClassName` in Info.plist).
+-@interface NativeAdrenoMetalDevice : IOGPUMetalDevice
++@interface NMAdrenoMetalDevice : IOGPUMetalDevice
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+ @end
+ 
+@@ -14532,7 +14551,7 @@ static MTLDataType nm_v2_unmap_air_fc_type(uint32_t airType) {
+ }
+ 
+ #if NM_V2_HAS_AIR_CACHE
+-// Read-only pre-warmed seed cache shipped inside NativeAdrenoMetal.bundle/Contents/Resources/air-cache
++// Read-only pre-warmed seed cache shipped inside NMAdrenoMetal.bundle/Contents/Resources/air-cache
+ // (or optional NATIVE_METAL_SEED_CACHE_DIR override). Never written to; serves cold-boot hits cleanly.
+ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+     static char sSeedDir[1024] = {0};
+@@ -14570,7 +14589,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+     return sSeedEnabled ? sSeedDir : nullptr;
+ }
+ 
+-// Single-file read-only NMAIRPK1 seed pack shipped in NativeAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack
++// Single-file read-only NMAIRPK1 seed pack shipped in NMAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack
+ // (or optional NATIVE_METAL_SEED_CACHE_PACK override). Shared read-only mmap across all sandboxed processes.
+ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
+     static char sPackPath[1024] = {0};
+@@ -28188,9 +28207,7 @@ static inline Class nm_v2_device_superclass(void) {
+ 
+ - (NSString *)name {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+-        ? @"Qualcomm Adreno 750 (NativeMetal V2)"
+-        : @"Qualcomm Adreno 740 (NativeMetal V2)";
++    return nm_v2_chip_identity(st ? st->_devInfo.chip_id : 0u).name;
+ }
+ - (uint64_t)registryID {
+     NMV2DeviceState *st = nm_v2_state(self);
+@@ -28236,9 +28253,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (uint64_t)featureProfile { return 10002; }
+ - (NSString *)productName {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID)
+-        ? @"Qualcomm Adreno 750"
+-        : @"Qualcomm Adreno 740";
++    return nm_v2_chip_identity(st ? st->_devInfo.chip_id : 0u).productName;
+ }
+ - (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
+ - (id)newGLDrawable {
+@@ -28263,7 +28278,7 @@ static inline Class nm_v2_device_superclass(void) {
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ - (NSString *)familyName {
+     NMV2DeviceState *st = nm_v2_state(self);
+-    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @"Adreno750" : @"Adreno740";
++    return nm_v2_chip_identity(st ? st->_devInfo.chip_id : 0u).familyName;
+ }
+ - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
+     return (featureSet >= 10000 && featureSet <= 10005);
+@@ -33964,7 +33979,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+     return deviceObj;
+ }
+ 
+-@implementation NativeAdrenoMetalDevice
++@implementation NMAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
+@@ -33986,7 +34001,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+     if (!state) {
+         return nil;
+     }
+-    return (NativeAdrenoMetalDevice *)nm_v2_make_metal_device(state);
++    return (NMAdrenoMetalDevice *)nm_v2_make_metal_device(state);
+ }
+ 
+ @end
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b49effa..67de6b3 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -98,7 +98,7 @@ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTranspor
+ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
+ 
+ // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
+-// `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
++// `NMAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
+ #[allow(dead_code)]
+ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+ #[allow(dead_code)]
+@@ -217,7 +217,7 @@ fn emit_failure_detail(route: Pm4Route, rc: i32, batch: &[u8], as_gen: u64, cfg:
+     let n = DUMPS.fetch_add(1, Ordering::Relaxed);
+     if n < 3 && batch.len() <= (8 << 20) {
+         let path = format!(
+-            "/private/var/tmp/NativeAdrenoMetal.cache/emit-fail-{}-{}.bin",
++            "/private/var/tmp/NMAdrenoMetal.cache/emit-fail-{}-{}.bin",
+             std::process::id(),
+             n
+         );

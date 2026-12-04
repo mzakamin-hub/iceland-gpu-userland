@@ -118,10 +118,20 @@ objects are cached by the shaders' hash, and are never committed. The Linux job 
 `workflow_dispatch` only. With both caches warm the run is Linux only, about two minutes; a changed shader adds about
 one macOS minute; a changed pin or patch rebuilds Mesa and the translator on Linux, about twenty minutes.
 
+## NativeMetal A8XX (`nm.yml`, branch `nm-a840`)
+
+One macOS job, `nm`, separate from the workflows above: UniXNU/NativeMetal at a fixed public commit plus
+`patches/nativemetal-nm` (Elden's MIT A830 gen8 delta and our A840 work), Mesa's compiler libraries at the same Mesa
+pin as `gpu-userland.yml` (cached by commit, patches, options and Xcode), and the arm64e `NMAdrenoMetal.bundle` for
+macOS 27.0. Checks: UniXNU's PAC rewrite leaves 0 x30, the image has no Vulkan / Turnip / LLVM library or symbol,
+NativeMetal's cargo tests and its ObjC++ host runtime test (default mock and `NM_V2_MOCK_DEVICE=a840`). Artifact:
+the bundle (tar), the link map and the records. Licence basis: `NOTICE`, `LICENSE-BASIS.md`.
+
 ## Cost
 
 This repository is public, so its runs on GitHub's standard runners (macOS and Linux) are not billed. Every workflow is
-still `workflow_dispatch` only, one run at a time per workflow, with a cap on every job.
+still `workflow_dispatch` only (`nm.yml` also runs on a push to `nm-a840`), one run at a time per workflow, with a cap
+on every job.
 
 The account's free plan includes $12 of Actions usage a month for *private* repositories (macOS at $0.062 a minute,
 Linux at $0.006). The account-wide preflight and the ledger, which live with the project and not here, concern those

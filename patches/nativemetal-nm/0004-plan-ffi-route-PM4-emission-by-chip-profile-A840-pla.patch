@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 07:07:42 +0200
+Subject: [PATCH 4/8] plan/ffi: route PM4 emission by chip profile; A840
+ planner limits
+
+native-metal-v2-ffi: pm4_route_for_chip() picks the emitter instance
+from backend-xnu-adreno's chip.rs profile: A7XX chips (A750 has no
+profile but is A7XX) keep nm_pm4_a740_*; gen8 chips get
+nm_pm4_a8xx_* only when the profile is pm4_backend_ready, which A830 and
+A840 are not, so live A8XX submission is refused (NM_V2_ERR_UNSUPPORTED
+with a clear last_error) until a device run. Batch commit, result frees
+and PSO draw-state compile all follow the route with direct calls (the
+bundle's PAC-free bl boundary). Host test nm0_pm4_route_follows_chip_profile.
+
+metal-plan: gmem_usable_bytes_for_chip(A840) = ADRENO840_GMEM_USABLE_BYTES
+and tile_max_for_chip() (gen8 16416 x 16384), mirroring the C++ planner.
+The 7 examples plan for NM_PLAN_CHIP_ID when set (host chain only).
+
+cargo test: schema 4, backend 17, metal-plan 28, ffi 25 (all pass).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/rust/metal-plan/examples/emit_gmem_3d_batch.rs b/rust/metal-plan/examples/emit_gmem_3d_batch.rs
+index 81347a0..d3526ad 100644
+--- a/rust/metal-plan/examples/emit_gmem_3d_batch.rs
++++ b/rust/metal-plan/examples/emit_gmem_3d_batch.rs
+@@ -99,6 +99,12 @@ fn main() {
+         0,
+         batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+     );
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+ 
+     let pso = RenderPipelineState {
+         vs_shader: vs,
+diff --git a/rust/metal-plan/examples/emit_layer6_7_batch.rs b/rust/metal-plan/examples/emit_layer6_7_batch.rs
+index b1b8ae3..b53aaf7 100644
+--- a/rust/metal-plan/examples/emit_layer6_7_batch.rs
++++ b/rust/metal-plan/examples/emit_layer6_7_batch.rs
+@@ -178,6 +178,12 @@ fn main() {
+             | batch_flags::ALLOW_GMEM_BINNING
+             | batch_flags::ALLOW_UBWC,
+     );
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+ 
+     // 1. Indirect Compute (writes indirect args first -> auto barrier!)
+     plan.blit_fill_buffer(ind_buf, 0, 256, 1);
+diff --git a/rust/metal-plan/examples/emit_layer8a_batch.rs b/rust/metal-plan/examples/emit_layer8a_batch.rs
+index 97d2e88..e9d35ae 100644
+--- a/rust/metal-plan/examples/emit_layer8a_batch.rs
++++ b/rust/metal-plan/examples/emit_layer8a_batch.rs
+@@ -130,6 +130,12 @@ fn main() {
+ 
+     let flags_all = batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC;
+     let mut plan = CommandPlan::new(8801, BackendKind::XnuAdreno, 0, flags_all);
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+ 
+     // 1. Upload buffer -> UBWC4 RG16Float texture
+     plan.blit_copy_buffer_to_texture(staging, 0, 256, rt_rg16f, 0, 128, 128, ubwc_rg16f.pixel_pitch, 16, 16, 64, 32).unwrap();
+diff --git a/rust/metal-plan/examples/emit_msaa4x_vp16_batch.rs b/rust/metal-plan/examples/emit_msaa4x_vp16_batch.rs
+index e452686..5549737 100644
+--- a/rust/metal-plan/examples/emit_msaa4x_vp16_batch.rs
++++ b/rust/metal-plan/examples/emit_msaa4x_vp16_batch.rs
+@@ -261,6 +261,12 @@ fn main() {
+             | batch_flags::ALLOW_GMEM_BINNING
+             | batch_flags::ALLOW_UBWC,
+     );
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+ 
+     // 1. GMEM 4x MSAA + 4x Depth32F -> 1x UBWC 4.0 resolve + 16 Viewports / 16 Scissors!
+     plan.begin_render_pass_with_desc(
+diff --git a/rust/metal-plan/examples/emit_sample_batch.rs b/rust/metal-plan/examples/emit_sample_batch.rs
+index 287eaa5..b50a3dd 100644
+--- a/rust/metal-plan/examples/emit_sample_batch.rs
++++ b/rust/metal-plan/examples/emit_sample_batch.rs
+@@ -135,6 +135,12 @@ fn main() {
+         .unwrap();
+ 
+     let mut plan = CommandPlan::new(42, BackendKind::LinuxMsm, 0x1, batch_flags::RELEASE_NO_SAMPLING);
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+     plan.bind_compute_pipeline(shader, 0x80, 4, 8, 2, 1);
+     plan.dispatch_compute(
+         [8, 8, 1],
+diff --git a/rust/metal-plan/examples/emit_sysmem_3d_batch.rs b/rust/metal-plan/examples/emit_sysmem_3d_batch.rs
+index 3ecaf6b..52fdced 100644
+--- a/rust/metal-plan/examples/emit_sysmem_3d_batch.rs
++++ b/rust/metal-plan/examples/emit_sysmem_3d_batch.rs
+@@ -95,6 +95,12 @@ fn main() {
+         .unwrap();
+ 
+     let mut plan = CommandPlan::new(301, BackendKind::XnuAdreno, 0, 1);
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+     let _pid = plan.begin_render_pass_with_desc(RenderPassDescriptor {
+         color_attachments: vec![RenderPassAttachment {
+             texture: color,
+diff --git a/rust/metal-plan/examples/emit_ubwc4_batch.rs b/rust/metal-plan/examples/emit_ubwc4_batch.rs
+index 50c888a..4f464f3 100644
+--- a/rust/metal-plan/examples/emit_ubwc4_batch.rs
++++ b/rust/metal-plan/examples/emit_ubwc4_batch.rs
+@@ -186,6 +186,12 @@ fn main() {
+             | batch_flags::ALLOW_GMEM_BINNING
+             | batch_flags::ALLOW_UBWC,
+     );
++    // NM0: plan for the chip in NM_PLAN_CHIP_ID (hex), e.g. 0x44050a31 (A840); default A740.
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
+ 
+     // 1. Hardware A2D compress transition: LINEAR -> UBWC_4
+     plan.blit_copy_texture(lin_tex, ubwc_color, 1024, 768);
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 9f8da7e..ac85d2a 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -16,10 +16,25 @@ pub const ADRENO750_GMEM_USABLE_BYTES: u32 = 0x002A_C000; // 3 MiB - 6*48 KiB VP
+ pub const fn gmem_usable_bytes_for_chip(chip_id: u32) -> u32 {
+     if chip_id == ADRENO750_CHIP_ID {
+         ADRENO750_GMEM_USABLE_BYTES
++    } else if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
++        // NM0: A840 GMEM below the gen8 GMEM-mode carve-out (Mesa fd6_gmem_cache.h, chip 8),
++        // the value the A8XX pm4 instantiation plans tiles with (pm4_chip.hpp a8xx_ccu_config).
++        native_metal_schema::ADRENO840_GMEM_USABLE_BYTES
+     } else {
+         ADRENO740_GMEM_USABLE_BYTES
+     }
+ }
++
++/// NM0: GMEM tile maximum per chip (A740 2016 x 2032; gen8 A830 / A840 16416 x 16384, Mesa
++/// freedreno_devices.py), mirroring the C++ planner's chip-instantiated limits.
++#[inline]
++pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
++    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
++        (native_metal_schema::ADRENO840_TILE_MAX_W, native_metal_schema::ADRENO840_TILE_MAX_H)
++    } else {
++        (ADRENO740_TILE_MAX_W, ADRENO740_TILE_MAX_H)
++    }
++}
+ pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
+ pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
+ pub const ADRENO740_TILE_MAX_W: u32 = 2016;
+@@ -1042,10 +1057,9 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+         max_pixels = max_pixels.min((nblocks * gmem_align) / cpp);
+     }
+ 
+-    let max_w = (ADRENO740_TILE_MAX_W.min(align_up_u32(render_w, tile_align_w)) / tile_align_w)
+-        * tile_align_w;
+-    let max_h = (ADRENO740_TILE_MAX_H.min(align_up_u32(render_h, tile_align_h)) / tile_align_h)
+-        * tile_align_h;
++    let (tile_max_w, tile_max_h) = tile_max_for_chip(chip_id);
++    let max_w = (tile_max_w.min(align_up_u32(render_w, tile_align_w)) / tile_align_w) * tile_align_w;
++    let max_h = (tile_max_h.min(align_up_u32(render_h, tile_align_h)) / tile_align_h) * tile_align_h;
+     let mut best_w = 0u32;
+     let mut best_h = 0u32;
+     let mut best_tiles = u32::MAX;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 74b4827..d550384 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -192,14 +192,20 @@ struct NmPm4SegmentedResult {
+ /// chip id, flags) as u32, then the raw CommandBatch bytes. Sandboxed processes that cannot write
+ /// the cache directory simply skip the dump.
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-fn emit_failure_detail(rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig) -> String {
++fn emit_failure_detail(route: Pm4Route, rc: i32, batch: &[u8], as_gen: u64, cfg: &NmPm4EmitConfig) -> String {
+     use std::io::Write;
+     use std::sync::atomic::{AtomicU32, Ordering};
+     static DUMPS: AtomicU32 = AtomicU32::new(0);
+     let mut site = [0 as core::ffi::c_char; 96];
+     let mut ci = u32::MAX;
+     let mut op = 0u32;
+-    let got = unsafe { nm_pm4_a740_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op) };
++    let got = unsafe {
++        if route == Pm4Route::A8xx {
++            nm_pm4_a8xx_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op)
++        } else {
++            nm_pm4_a740_take_last_failure(site.as_mut_ptr(), site.len(), &mut ci, &mut op)
++        }
++    };
+     let site_str = if got == 1 {
+         unsafe { core::ffi::CStr::from_ptr(site.as_ptr()) }
+             .to_string_lossy()
+@@ -265,6 +271,63 @@ unsafe extern "C" {
+         out_capacity_words: u32,
+         out_word_count: *mut u32,
+     ) -> i32;
++    // NM0: the A8XX instantiation of the same emitter (cpp/pm4-a8xx, linked into libpm4_a740.a).
++    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed(
++        batch_bytes: *const u8,
++        batch_len: usize,
++        expected_as_generation: u64,
++        config: *const NmPm4EmitConfig,
++        out_result: *mut NmPm4SegmentedResult,
++    ) -> i32;
++    fn nm_pm4_a8xx_release_borrowed();
++    fn nm_pm4_a8xx_take_last_failure(
++        site_out: *mut core::ffi::c_char,
++        site_cap: usize,
++        cmd_index_out: *mut u32,
++        opcode_out: *mut u32,
++    ) -> i32;
++    fn nm_pm4_a8xx_last_error_detail() -> *const core::ffi::c_char;
++    fn nm_pm4_a8xx_compile_pso_draw_state(
++        pl: *const native_metal_schema::NmRenderPipelinePayload,
++        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
++        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
++        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
++        out_words: *mut u32,
++        out_capacity_words: u32,
++        out_word_count: *mut u32,
++    ) -> i32;
++}
++
++/// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
++/// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
++/// `pm4_backend_ready`; until a device run proves it they are refused (no live A8XX submission).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Pm4Route {
++    A7xx,
++    A8xx,
++    Refuse,
++}
++
++#[must_use]
++pub fn pm4_route_for_chip(chip_id: u32) -> Pm4Route {
++    use backend_xnu_adreno::chip::{lookup_chip_profile, AdrenoGeneration};
++    match lookup_chip_profile(chip_id) {
++        Some(p) if p.generation == AdrenoGeneration::Gen8 => {
++            if p.pm4_backend_ready {
++                Pm4Route::A8xx
++            } else {
++                Pm4Route::Refuse
++            }
++        }
++        Some(_) => Pm4Route::A7xx,
++        // A750 has no chip.rs profile; it is an A7XX chip the planner already supports.
++        None if native_metal_schema::is_supported_adreno_chip(chip_id)
++            && !native_metal_schema::is_gen8_adreno_chip(chip_id) =>
++        {
++            Pm4Route::A7xx
++        }
++        None => Pm4Route::Refuse,
++    }
+ }
+ 
+ pub const NM_V2_OK: i32 = 0;
+@@ -2678,20 +2741,26 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         let fs_va = fs_desc.gpu_addr.va;
+         let pso_pl = pso.to_payload(vs_va, fs_va);
+         let mrt_pl = ext.map(|e| e.to_payload());
++        let route = pm4_route_for_chip(g.backend.device_info().chip_id);
+         drop(g);
+ 
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         {
+-            let st = unsafe {
+-                nm_pm4_a740_compile_pso_draw_state(
+-                    &pso_pl,
+-                    mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _),
+-                    link.as_ref().map_or(core::ptr::null(), |l| l as *const _),
+-                    ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _),
+-                    out_dwords,
+-                    max_dwords,
+-                    out_written_dwords,
+-                )
++            let mrt_p = mrt_pl.as_ref().map_or(core::ptr::null(), |m| m as *const _);
++            let link_p = link.as_ref().map_or(core::ptr::null(), |l| l as *const _);
++            let ext2_p = ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _);
++            let st = match route {
++                Pm4Route::A7xx => unsafe {
++                    nm_pm4_a740_compile_pso_draw_state(
++                        &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
++                    )
++                },
++                Pm4Route::A8xx => unsafe {
++                    nm_pm4_a8xx_compile_pso_draw_state(
++                        &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
++                    )
++                },
++                Pm4Route::Refuse => return NM_V2_ERR_UNSUPPORTED,
+             };
+             if st == 0 {
+                 NM_V2_OK
+@@ -2701,7 +2770,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         }
+         #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
+         {
+-            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt);
++            let _ = (&pso_pl, &mrt_pl, &link, &ext2_opt, route);
+             // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
+             // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
+             if max_dwords < 4 {
+@@ -7444,22 +7513,42 @@ fn batch_commit_impl(
+         };
+ 
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-        struct BorrowedPm4Guard(NmPm4SegmentedResult);
++        struct BorrowedPm4Guard(NmPm4SegmentedResult, Pm4Route);
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         impl Drop for BorrowedPm4Guard {
+             fn drop(&mut self) {
++                // Direct calls (no function pointers: keeps the PAC-free `bl` boundary of the bundle).
+                 unsafe {
+-                    nm_pm4_a740_release_borrowed();
++                    if self.1 == Pm4Route::A8xx {
++                        nm_pm4_a8xx_release_borrowed();
++                    } else {
++                        nm_pm4_a740_release_borrowed();
++                    }
+                 }
+             }
+         }
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let borrowed_pm4 = {
++            // NM0: emitter instantiation per chip profile; gen8 stays refused until pm4_backend_ready.
++            let route = pm4_route_for_chip(d.chip_id);
++            if route == Pm4Route::Refuse {
++                if let Ok(mut g) = d.inner.lock() {
++                    g.last_error = format!(
++                        "pm4: no live emitter for chip 0x{:08x} (gen8 profile not pm4_backend_ready)",
++                        d.chip_id
++                    );
++                }
++                return NM_V2_ERR_UNSUPPORTED;
++            }
++            // Gen8 first light: no LRZ (the A8XX instance never emits it; no scratch, no tracker).
++            let lrz_on = route == Pm4Route::A7xx;
++            let (lrz_scratch_va, lrz_scratch_bytes) =
++                if lrz_on { (lrz_scratch_va, lrz_scratch_bytes) } else { (0, 0) };
+             static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let enable_ib2 = *GMEM_IB2_ENABLED.get_or_init(|| {
+                 std::env::var("NM_V2_DISABLE_GMEM_IB2").as_deref() != Ok("1")
+             });
+-            let mut lrz_guard = d.lrz_tracker.lock().ok();
++            let mut lrz_guard = if lrz_on { d.lrz_tracker.lock().ok() } else { None };
+             let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
+                 if lrz_reset_tracker {
+                     **tr = NmPm4LrzTracker::default();
+@@ -7525,18 +7614,32 @@ fn batch_commit_impl(
+                 _pad6: 0,
+             };
+             let rc = unsafe {
+-                nm_pm4_a740_emit_batch_inprocess_borrowed(
+-                    frozen.batch_bytes.as_ptr(),
+-                    frozen.batch_bytes.len(),
+-                    as_gen,
+-                    &cfg,
+-                    &mut seg_res,
+-                )
++                if route == Pm4Route::A8xx {
++                    nm_pm4_a8xx_emit_batch_inprocess_borrowed(
++                        frozen.batch_bytes.as_ptr(),
++                        frozen.batch_bytes.len(),
++                        as_gen,
++                        &cfg,
++                        &mut seg_res,
++                    )
++                } else {
++                    nm_pm4_a740_emit_batch_inprocess_borrowed(
++                        frozen.batch_bytes.as_ptr(),
++                        frozen.batch_bytes.len(),
++                        as_gen,
++                        &cfg,
++                        &mut seg_res,
++                    )
++                }
+             };
+             if rc != 0 {
+-                let fail_detail = emit_failure_detail(rc, &frozen.batch_bytes, as_gen, &cfg);
++                let fail_detail = emit_failure_detail(route, rc, &frozen.batch_bytes, as_gen, &cfg);
+                 let pm4_detail = unsafe {
+-                    let p = nm_pm4_a740_last_error_detail();
++                    let p = if route == Pm4Route::A8xx {
++                        nm_pm4_a8xx_last_error_detail()
++                    } else {
++                        nm_pm4_a740_last_error_detail()
++                    };
+                     if p.is_null() {
+                         ""
+                     } else {
+@@ -7545,7 +7648,8 @@ fn batch_commit_impl(
+                 };
+                 if let Ok(mut g) = d.inner.lock() {
+                     g.last_error = format!(
+-                        "nm_pm4_a740_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
++                        "nm_pm4_{}_emit_batch_inprocess status={} [{}] batch_bytes={} cmds={} leases={} gmem={} sysmem={}{}",
++                        if route == Pm4Route::A8xx { "a8xx" } else { "a740" },
+                         rc,
+                         pm4_detail,
+                         frozen.batch_bytes.len(),
+@@ -7558,7 +7662,7 @@ fn batch_commit_impl(
+                 }
+                 return NM_V2_ERR_EMIT;
+             }
+-            BorrowedPm4Guard(seg_res)
++            BorrowedPm4Guard(seg_res, route)
+         };
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+@@ -8583,6 +8687,21 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    #[test]
++    fn nm0_pm4_route_follows_chip_profile() {
++        // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
++        assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
++        assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);
++        // Gen8 (A830 / A840): refused until the profile is pm4_backend_ready (no live A8XX submit).
++        assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::Refuse);
++        assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::Refuse);
++        assert!(!backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
++        // Never the 2-slice A840 (0x...a21) or the Linux-reported id (0x44050a01).
++        assert_eq!(pm4_route_for_chip(0x4405_0A21), Pm4Route::Refuse);
++        assert_eq!(pm4_route_for_chip(0x4405_0A01), Pm4Route::Refuse);
++        assert_eq!(pm4_route_for_chip(0xDEAD_BEEF), Pm4Route::Refuse);
++    }
++
+     #[test]
+     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();

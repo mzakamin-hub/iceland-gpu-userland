@@ -1,0 +1,304 @@
+name: NativeMetal A8XX (nm, macOS 27, arm64e)
+
+# NMPREP P5 (4 Dec): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
+# (patches/nativemetal-nm: Elden's MIT A830 gen8 delta and our A840 work), built into NMAdrenoMetal.bundle for
+# arm64e-apple-macos27.0. Its own workflow file, job and concurrency group: the gpu-userland, userland and
+# shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
+# material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
+#
+# Cost: one job on a standard macos-26 runner (public repository: free), cap 60 min; a push to nm-a840 or a dispatch
+# starts it, a newer run cancels an older one.
+
+on:
+  push:
+    branches: [nm-a840]
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select: /Applications/Xcode_<version>.app (empty = newest installed)'
+        required: false
+        default: ''
+      reuse:
+        description: 'yes = reuse the cached Mesa compiler libraries when the key matches; no = rebuild them'
+        type: choice
+        options: ['yes', 'no']
+        default: 'yes'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nm-a840
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  nm:
+    name: nm NativeMetal A8XX bundle, host tests, hygiene
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      NM_REPO: https://github.com/UniXNU/NativeMetal.git
+      NM_COMMIT: b17c4b77bed15a6de105e2e8712ad1bd095e19e8
+      TARGET: arm64e-apple-macos27.0
+      RUST: 1.98.0
+      # Mesa: compiler / ISA / util static libraries only; no Vulkan, no Gallium, no LLVM.
+      MESA_OPTS: >-
+        -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled
+        -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled
+        -Dxmlconfig=disabled -Dshader-cache=enabled -Dtools=freedreno -Dbuild-tests=false -Dvideo-codecs=
+        -Dvulkan-layers= -Dzstd=disabled -Db_staticpic=true
+      MESA_LIBS: >-
+        src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a
+        src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a src/compiler/isaspec/libisaspec.a
+        src/compiler/libcompiler.a src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a
+        src/util/libmesa_util_simd.a src/util/blake3/libblake3.a
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Fetch NativeMetal (+ patch series), UniXNU's PAC rewriter and Mesa at their pins
+        run: |
+          set -euo pipefail
+          git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
+          git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
+          git -C nm log --oneline -9
+          ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
+          git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
+            && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
+          mesa_url=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['mesa']['mirror'])")
+          mesa=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['mesa']['commit'])")
+          # NativeMetal's generated registers and its Mesa patches are made against this same commit.
+          grep -q "$mesa" nm/cpp/pm4-a740/README.md || { echo "::error::Mesa pin $mesa is not NativeMetal's"; exit 1; }
+          echo "MESA_COMMIT=$mesa" >> "$GITHUB_ENV"
+          git init -q mesa && git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa" && git -C mesa checkout -q FETCH_HEAD
+          for p in nm/patches/000*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
+
+      - name: Mesa cache key
+        id: mesa-key
+        run: |
+          set -euo pipefail
+          sum=$(cat nm/patches/000*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET") | shasum -a 256 | cut -c1-16)
+          xc=$(xcodebuild -version | tr -d '\n ' )
+          echo "key=nm-mesa-static-${MESA_COMMIT:0:12}-$sum-$xc-${SDK_VERSION// /}" | tr -d '()' >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Mesa compiler libraries
+        id: mesa-cache
+        if: inputs.reuse != 'no'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.mesa-key.outputs.key }}
+          path: ${{ runner.temp }}/mesa-static
+
+      - name: Host tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST" --profile minimal --component rust-src
+          rustup run "$RUST" rustc --version
+          [ "${{ steps.mesa-cache.outputs.cache-hit }}" = true ] && { echo "Mesa cached: no meson / bison / flex needed"; exit 0; }
+          python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
+          # bison >= 3 (Mesa passes -Wcounterexamples; Xcode's bison 2.3 rejects it) and flex 2.6.4 from its checked tarball.
+          brew install ninja bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          flex_dir="$RUNNER_TEMP/flex-2.6.4"
+          curl -fsSL -o "$RUNNER_TEMP/flex-2.6.4.tar.gz" https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz
+          echo "e87aae032bf07c26f85ac0ed3250998c37621d95f8bd748b31f15b33c45ee995  $RUNNER_TEMP/flex-2.6.4.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/flex-2.6.4.tar.gz" -C "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP/flex-2.6.4" && ./configure --prefix="$flex_dir/install" --disable-nls --disable-shared > "$RUNNER_TEMP/flex-configure.log" 2>&1 \
+            && make -j"$(sysctl -n hw.ncpu)" > "$RUNNER_TEMP/flex-make.log" 2>&1 && make install > /dev/null 2>&1) \
+            || { tail -n 40 "$RUNNER_TEMP"/flex-*.log; exit 1; }
+          echo "$flex_dir/install/bin" >> "$GITHUB_PATH"
+
+      - name: Mesa static compiler libraries for arm64e
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          bison --version | head -n 1; flex --version
+          cat > cross.ini <<EOF
+          [binaries]
+          c = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          cpp = ['xcrun', 'clang++', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          objc = ['xcrun', 'clang', '-target', '$TARGET', '-isysroot', '$SDK_PATH']
+          ar = ['xcrun', 'ar']
+          strip = ['xcrun', 'strip']
+          [host_machine]
+          system = 'darwin'
+          cpu_family = 'aarch64'
+          cpu = 'arm64e'
+          endian = 'little'
+          EOF
+          # shellcheck disable=SC2086
+          meson setup build-mesa mesa --cross-file cross.ini $MESA_OPTS
+          # shellcheck disable=SC2086
+          ninja -C build-mesa $MESA_LIBS
+          # the cache holds the libraries and the generated headers the C++ includes, at their build-tree paths
+          mkdir -p "$RUNNER_TEMP/mesa-static"
+          (cd build-mesa && { echo $MESA_LIBS | tr ' ' '\n'; find src -name '*.h'; } | tar -cf "$RUNNER_TEMP/mesa-static/build-mesa.tar" -T -)
+          ls -la "$RUNNER_TEMP/mesa-static"
+
+      - name: Save the Mesa compiler libraries
+        if: inputs.reuse != 'no' && steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.mesa-key.outputs.key }}
+          path: ${{ runner.temp }}/mesa-static
+
+      - name: Use the cached Mesa libraries
+        if: steps.mesa-cache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p build-mesa && tar -xf "$RUNNER_TEMP/mesa-static/build-mesa.tar" -C build-mesa
+          for l in $MESA_LIBS; do test -s "build-mesa/$l"; done
+
+      - name: Rust FFI staticlib for arm64e (build-std)
+        run: |
+          set -euo pipefail
+          export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0
+          # --print native-static-libs: the system libraries the staticlib needs at the bundle link
+          RUSTFLAGS="--print native-static-libs" cargo "+$RUST" build --manifest-path nm/Cargo.toml -p native-metal-v2-ffi \
+            --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind 2>&1 | tee rust-build.log
+          sed -n 's/.*native-static-libs: //p' rust-build.log | tail -n 1 > rust-native-libs.txt
+          echo "rust native libs: $(cat rust-native-libs.txt)"
+          ls -la nm/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
+
+      - name: C++ for arm64e (pm4 A7XX + A8XX instances, compiler shim, air-to-nir)
+        run: |
+          set -euo pipefail
+          N=nm; M=mesa; B=build-mesa; o=objs; mkdir -p $o
+          # warnings are reported, not fatal, in the bundle build (the host test step below builds with -Werror)
+          cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -DNDEBUG -Wall -Wno-unused-function -fexceptions"
+          inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include"
+          for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
+          for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
+          $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
+          air="-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1
+               -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
+               -I$N/cpp/air-to-nir/include -I$N/cpp/air-to-nir/src -isystem $M/include -isystem $M/src -isystem $M/src/compiler
+               -isystem $M/src/compiler/nir -isystem $M/src/freedreno -isystem $M/src/freedreno/common -isystem $M/src/freedreno/ir3
+               -isystem $B/src -isystem $B/src/compiler -isystem $B/src/compiler/nir -isystem $B/src/freedreno/ir3 -isystem $B/src/freedreno/isa"
+          for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
+            $cxx $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
+          xcrun ar rcs libpm4_a740.a $o/pm4_*.o $o/pm4a8_*.o $o/shim_*.o
+          xcrun ar rcs libair_to_nir.a $o/air_*.o
+
+      - name: Link NMAdrenoMetal.bundle, PAC rewrite, hygiene
+        run: |
+          set -euo pipefail
+          N=nm; B=build-mesa; out=artifacts/nm; mkdir -p $out
+          xcrun clang -target $TARGET -isysroot $SDK_PATH -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o objs/pac.o
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -fobjc-arc -fexceptions -Wno-deprecated-declarations \
+            -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
+            -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include \
+            -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o 2>&1 | tee $out/objc-compile.txt
+          libs="libpm4_a740.a libair_to_nir.a $N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
+          for l in $MESA_LIBS; do libs="$libs $B/$l"; done
+          bin=$out/NMAdrenoMetal
+          # shellcheck disable=SC2046
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -bundle -Wl,-undefined,error -Wl,-map,$out/link.map \
+            -F$SDK_PATH/System/Library/PrivateFrameworks -framework IOGPU -framework Metal -framework IOSurface \
+            -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs $(cat rust-native-libs.txt) \
+            -o $bin
+          python3 ux/scripts/rust-pac-rewrite.py $bin $out/link.map libnative_metal_v2_ffi.a | tee $out/pac-rewrite.txt
+          grep -q ', 0 x30 left' $out/pac-rewrite.txt || { echo "::error::PAC rewrite did not report 0 x30 left"; exit 1; }
+          xcrun lipo -archs $bin | tee $out/archs.txt; grep -qx 'arm64e' $out/archs.txt
+          xcrun vtool -show-build $bin | tee $out/build-version.txt; grep -q 'minos 27.0' $out/build-version.txt
+          xcrun otool -L $bin | tee $out/otool-L.txt
+          xcrun nm -m $bin > $out/nm-all.txt
+          bad=0
+          grep -i -E 'vulkan|libvk|turnip|llvm' $out/otool-L.txt > $out/forbidden-libs.txt && bad=1
+          grep -E '(^|[ _])(vk[A-Z]|tu_|_tu_|LLVM)' $out/nm-all.txt > $out/forbidden-syms.txt && bad=1
+          echo "forbidden libraries: $(wc -l < $out/forbidden-libs.txt), forbidden symbols: $(wc -l < $out/forbidden-syms.txt)" | tee $out/hygiene.txt
+          [ $bad = 0 ] || { head -n 40 $out/forbidden-*.txt; echo "::error::Vulkan / Turnip / LLVM in the image"; exit 1; }
+          echo "A8XX entry points: $(grep -c 'nm_pm4_a8xx_' $out/nm-all.txt || true)" | tee -a $out/hygiene.txt
+          bundle=$out/NMAdrenoMetal.bundle
+          mkdir -p $bundle/Contents/MacOS && mv $bin $bundle/Contents/MacOS/NMAdrenoMetal
+          cat > $bundle/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleExecutable</key><string>NMAdrenoMetal</string>
+            <key>CFBundleIdentifier</key><string>org.iceland.NMAdrenoMetal</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>NMAdrenoMetal</string>
+            <key>CFBundlePackageType</key><string>BNDL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER}</string>
+            <key>LSMinimumSystemVersion</key><string>27.0</string>
+            <key>MetalPluginClassName</key><string>NMAdrenoMetalDevice</string>
+            <key>MetalPluginName</key><string>NMAdrenoMetal</string>
+            <key>NSPrincipalClass</key><string>NMAdrenoMetalDevice</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint $bundle/Contents/Info.plist
+          codesign --force --sign - --pagesize 4096 $bundle
+          codesign --verify --strict $bundle
+          shasum -a 256 $bundle/Contents/MacOS/NMAdrenoMetal | tee $out/sha256.txt
+          tar -czf $out/NMAdrenoMetal.bundle.tar.gz -C $out NMAdrenoMetal.bundle
+          echo "NM-LINK-PASS"
+
+      - name: Cargo tests on the host (NativeMetal's own)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/nm
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-host"
+          cargo "+$RUST" test --manifest-path nm/Cargo.toml -p native-metal-schema -p metal-plan -p backend-xnu-adreno \
+            2>&1 | tee artifacts/nm/cargo-test.txt
+          cargo "+$RUST" test --manifest-path nm/Cargo.toml -p native-metal-v2-ffi --features host-mock \
+            2>&1 | tee -a artifacts/nm/cargo-test.txt
+          grep -E '^test result' artifacts/nm/cargo-test.txt
+
+      - name: ObjC host runtime tests, build
+        id: objc-build
+        if: ${{ !cancelled() }}
+        run: bash scripts/nm-objc-tests.sh build
+
+      - name: ObjC host runtime tests, default mock (A740)
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: bash scripts/nm-objc-tests.sh run a740
+
+      - name: ObjC host runtime tests, NM_V2_MOCK_DEVICE=a840
+        # Diagnostic: upstream's runtime test asserts A740 behaviour in places (device name, UBWC 4 layouts), so the
+        # first A740-only assertion is reported here without failing the job; the A740 run above is the gate.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          NM_V2_MOCK_DEVICE: a840
+        run: bash scripts/nm-objc-tests.sh run a840
+
+      - name: Upload the bundle and the link record
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nm-a840-bundle
+          path: |
+            artifacts/nm/NMAdrenoMetal.bundle.tar.gz
+            artifacts/nm/link.map
+            artifacts/nm/*.txt
+          retention-days: 7
+          if-no-files-found: warn
