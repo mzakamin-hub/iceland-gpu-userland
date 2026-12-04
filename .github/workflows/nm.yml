@@ -260,6 +260,60 @@ jobs:
           tar -czf $out/NMAdrenoMetal.bundle.tar.gz -C $out NMAdrenoMetal.bundle
           echo "NM-LINK-PASS"
 
+      # M5 test clients for the tablet: two small Metal programs, each ad hoc signed with 4 KiB code pages (as the bundle),
+      # arm64e, minos 27.0:
+      #   nmm5  userland/nm-m5/nmm5.m (MIT): device / buffer / blit / compute / queue steps, optional CAMetalLayer window
+      #   nmgb  NativeMetal's tools/nm-gpubench at the pin (MIT), installed under the short name nmgb (the process name is
+      #         the file name; the kernel line's agx-nmv2 list names the processes that get the NativeMetal plug-in)
+      # clients.json records name, sha256, CDHash and identifier of each. A failing nmgb compile does not stop nmm5 (it is
+      # reported in clients.json and as a warning).
+      - name: M5 test clients (nmm5, nmgb), ad hoc signed, 4 KiB pages
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          out=artifacts/nm/clients; mkdir -p "$out"
+          xcrun clang -target "$TARGET" -isysroot "$SDK_PATH" -std=c11 -O2 -fobjc-arc -Wall -Werror -Wno-deprecated-declarations \
+            -framework Foundation -framework Metal -framework QuartzCore -framework AppKit -framework IOSurface \
+            -framework CoreGraphics userland/nm-m5/nmm5.m -o "$out/nmm5" 2>&1 | tee "$out/nmm5-compile.txt"
+          test -s "$out/nmm5"
+          if xcrun clang++ -target "$TARGET" -isysroot "$SDK_PATH" -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Werror \
+               -Wno-deprecated-declarations -framework Foundation -framework Metal nm/tools/nm-gpubench/nm_gpubench.mm \
+               -o "$out/nmgb" > "$out/nmgb-compile.txt" 2>&1; then
+            echo "nmgb built"
+          else
+            cat "$out/nmgb-compile.txt"; rm -f "$out/nmgb"; echo "::warning::nm-gpubench did not compile for $TARGET"
+          fi
+          for b in nmm5 nmgb; do
+            [ -f "$out/$b" ] || continue
+            id=org.iceland.nmm5; [ "$b" = nmgb ] && id=org.unixnu.nmgpubench
+            codesign --force --sign - --pagesize 4096 --identifier "$id" "$out/$b"
+            codesign --verify --strict "$out/$b"
+            [ "$(xcrun lipo -archs "$out/$b")" = arm64e ] || { echo "::error::$b is not arm64e"; exit 1; }
+            xcrun vtool -show-build "$out/$b" | tee "$out/$b-build-version.txt" | grep -q 'minos 27.0'
+            codesign -dvvv "$out/$b" > "$out/$b-codesign.txt" 2>&1
+          done
+          python3 - "$out" "$NM_COMMIT" <<'PY'
+          import hashlib, json, os, re, sys
+          out, nm = sys.argv[1], sys.argv[2]
+          src = {'nmm5': 'userland/nm-m5/nmm5.m (this repository, MIT)',
+                 'nmgb': 'UniXNU/NativeMetal %s tools/nm-gpubench/nm_gpubench.mm (MIT)' % nm}
+          rows = []
+          for b in ('nmm5', 'nmgb'):
+              p = os.path.join(out, b)
+              if not os.path.exists(p):
+                  rows.append({'name': b, 'built': False, 'source': src[b]})
+                  continue
+              sig = open(p + '-codesign.txt').read()
+              cd = re.search(r'^CDHash=([0-9a-f]{40})$', sig, re.M).group(1)
+              ident = re.search(r'^Identifier=(.*)$', sig, re.M).group(1)
+              rows.append({'name': b, 'built': True, 'install': 'bin/' + b, 'sha256': hashlib.sha256(open(p, 'rb').read()).hexdigest(),
+                           'cdhash': cd, 'identifier': ident, 'source': src[b]})
+          json.dump({'clients': rows}, open(os.path.join(out, 'clients.json'), 'w'), indent=1)
+          print(json.dumps(rows, indent=1))
+          PY
+          tar -czf artifacts/nm/nm-m5-clients.tar.gz -C artifacts/nm clients
+          echo "NM-CLIENTS-PASS"
+
       - name: Cargo tests on the host (NativeMetal's own)
         if: ${{ !cancelled() }}
         timeout-minutes: 15
@@ -306,6 +360,7 @@ jobs:
           name: nm-a840-bundle
           path: |
             artifacts/nm/NMAdrenoMetal.bundle.tar.gz
+            artifacts/nm/nm-m5-clients.tar.gz
             artifacts/nm/link.map
             artifacts/nm/*.txt
           retention-days: 7
