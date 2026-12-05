@@ -59,6 +59,18 @@ GPL-2.0-or-later OR LGPL-3.0-or-later, line 30-31), and Elden's patch `0001-free
 | `rust/native-metal-v2-ffi/src/lib.rs` | crate `native-metal-v2-ffi`, Cargo MIT |
 | `schema/rust/src/resource.rs` | crate `native-metal-schema`, Cargo `license = "MIT"` |
 
+## ChangeWord (from ios-on-switch-lmao, in NativeMetal b17c4b77be)
+
+- NativeMetal's `ChangeWord` (`objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, used by `RealtimeExecutor`) says it is
+  adapted from `drivers/TegraGM20BMetal/word_wait.h` of brunostjohn/ios-on-switch-lmao, commit `2f29f78ff`.
+- That file's first line is `// SPDX-License-Identifier: MIT` (at `2f29f78ff` and at the default branch).
+- The repository's root `LICENSE` is GPL-2.0, and its `NOTICE` says the project's own code is GPL-2.0-only and that
+  other files keep the licences their file headers state.
+- Basis taken (owner decision, 5 Dec 2026): the file's own SPDX MIT line, the per-file statement of its author. The
+  code is built from upstream NativeMetal at the pin; this repository carries none of its text. Credit: `NOTICE` item 4.
+- If the author states otherwise, the bundle is rebuilt without the executors (an off switch as in the withdrawn
+  patch 0012) until the owner decides.
+
 ## Left out of the series (present on the source branch, not published)
 
 | File | Why |

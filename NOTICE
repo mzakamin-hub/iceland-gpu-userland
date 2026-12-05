@@ -23,6 +23,12 @@ LICENSE-BASIS.md.
    carried in items 1-2. Mesa's freedreno code and register database are MIT-licensed by their
    respective copyright holders.
 
+4. ios-on-switch-lmao (https://github.com/brunostjohn/ios-on-switch-lmao), commit 2f29f78ff:
+   drivers/TegraGM20BMetal/word_wait.h, which NativeMetal's ChangeWord (RealtimeExecutor wait, in
+   objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm of item 1) is adapted from. That file carries
+   "SPDX-License-Identifier: MIT"; it is used here under the MIT licence (text below).
+   Copyright (C) 2026 Bruno St John.
+
 Changes in patches 0001-0011 are by the iceland project and are offered under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------
