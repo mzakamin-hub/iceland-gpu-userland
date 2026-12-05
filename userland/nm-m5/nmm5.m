@@ -70,7 +70,11 @@ static void finish(int code)
 {
     say("summary: %d PASS, %d FAIL; exit %d", gPasses, gFails, code);
     write_json(code);
-    exit(code);
+    fflush(stdout);
+    fflush(stderr);
+    // m5b: exit() ran the atexit / C++ static destructors and the process died with a PAC violation
+    // (blraaz x8, "nmm5 exit 137") after the summary; _exit skips them so the exit code is ours.
+    _exit(code);
 }
 
 static void arm(const char *name, double seconds)
@@ -349,33 +353,86 @@ static void step_compute(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer>
                                              @"pipe_ms", @(tpipe), @"wall_ms", @(wall), @"gpu_ms", gpu_ms(cb)]);
 }
 
+// m5c: what the bad words hold. For each bad word: its round r if it equals pat(i)*3+r+i for some r < rounds
+// (stale data of an earlier round), zero, or other. Index range, first bad index / value, 64-B lines touched.
+static NSArray *bad_detail(const uint32_t *c, NSUInteger n, uint32_t want_round, uint32_t rounds)
+{
+    NSUInteger bad = 0, zero = 0, other = 0, lines = 0;
+    long first = -1, last = -1, lastLine = -1;
+    uint32_t firstVal = 0;
+    NSUInteger byRound[64] = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t want = pat(i) * 3u + want_round + i;
+        if (c[i] == want) continue;
+        bad++;
+        if (first < 0) { first = i; firstVal = c[i]; }
+        last = i;
+        if ((long)(i / 16) != lastLine) { lines++; lastLine = i / 16; }
+        const uint32_t r = c[i] - (pat(i) * 3u + i);   // the k the word was written with
+        if (c[i] == 0) zero++;
+        else if (r < rounds && r < 64) byRound[r]++;
+        else other++;
+    }
+    NSMutableString *rs = [NSMutableString string];
+    for (uint32_t r = 0; r < rounds && r < 64; r++) {
+        if (byRound[r]) [rs appendFormat:@"%s%u:%lu", rs.length ? "," : "", r, (unsigned long)byRound[r]];
+    }
+    return @[@"bad_words", @(bad), @"first_bad", @(first), @"last_bad", @(last), @"first_bad_value", hex64(firstVal),
+             @"bad_lines64", @(lines), @"bad_zero", @(zero), @"bad_other", @(other),
+             @"bad_rounds", rs.length ? rs : @"none"];
+}
+
+// m5c variants of the queue step (same shader, same buffers):
+//   mode 0 "queue"        32 CBs back to back, compute then blit copy in each (m5b's step)
+//   mode 1 "queue-one"    1 CB: compute (k = 31) then blit copy  -> the in-CB compute -> CP_MEMCPY hazard alone
+//   mode 2 "queue-split"  32 rounds, compute and copy in separate CBs  -> no in-CB hazard, cross-submission only
+//   mode 3 "queue-serial" mode 0 but waitUntilCompleted after every CB  -> no CPU-side overlap between CBs
+static void step_queue_mode(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> in, int mode);
 static void step_queue(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> in)
 {
+    step_queue_mode(dev, q, in, 0);
+    step_queue_mode(dev, q, in, 1);
+    step_queue_mode(dev, q, in, 2);
+    step_queue_mode(dev, q, in, 3);
+}
+
+static void step_queue_mode(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> in, int mode)
+{
+    static const char *names[] = {"queue", "queue-one", "queue-split", "queue-serial"};
+    const char *name = names[mode];
     if (!gPipe) {
-        step("queue", "SKIP", @[@"why", @"no compute pipeline"]);
+        step(name, "SKIP", @[@"why", @"no compute pipeline"]);
         return;
     }
-    arm("queue", 2 * gTimeout);
-    const NSUInteger tg = MIN((NSUInteger)64, gPipe.maxTotalThreadsPerThreadgroup), n = (65536 / tg) * tg, rounds = 32;
+    arm(name, 2 * gTimeout);
+    const NSUInteger tg = MIN((NSUInteger)64, gPipe.maxTotalThreadsPerThreadgroup), n = (65536 / tg) * tg;
+    const NSUInteger rounds = (mode == 1) ? 1 : 32;
     id<MTLBuffer> out = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> copy = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
     memset(copy.contents, 0, n * 4);
     NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
     double t0 = now_s();
     for (uint32_t r = 0; r < rounds; r++) {
+        const uint32_t k = (mode == 1) ? 31u : r;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce setComputePipelineState:gPipe];
         [ce setBuffer:in offset:0 atIndex:0];
         [ce setBuffer:out offset:0 atIndex:1];
-        [ce setBytes:&r length:sizeof(r) atIndex:2];
+        [ce setBytes:&k length:sizeof(k) atIndex:2];
         [ce dispatchThreadgroups:MTLSizeMake(n / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         [ce endEncoding];
+        if (mode == 2) {   // the copy in its own command buffer, after the compute one on the same queue
+            [cb commit];
+            [cbs addObject:cb];
+            cb = [q commandBuffer];
+        }
         id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
         [be copyFromBuffer:out sourceOffset:0 toBuffer:copy destinationOffset:0 size:n * 4];
         [be endEncoding];
         [cb commit];
         [cbs addObject:cb];
+        if (mode == 3) [cb waitUntilCompleted];
     }
     [cbs.lastObject waitUntilCompleted];
     double wall = (now_s() - t0) * 1000.0;
@@ -390,12 +447,23 @@ static void step_queue(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> i
             errs++;
         }
     }
-    const uint32_t *c = (const uint32_t *)copy.contents, last = (uint32_t)rounds - 1;
-    NSUInteger bad = 0;
-    for (uint32_t i = 0; i < n; i++) bad += c[i] != pat(i) * 3u + last + i;
-    BOOL ok = done == rounds && !errs && !bad;
-    step("queue", ok ? "PASS" : "FAIL", @[@"command_buffers", @(rounds), @"completed", @(done), @"errors", @(errs),
-                                           @"first_error", firstErr, @"last_bad_words", @(bad), @"wall_ms", @(wall)]);
+    const uint32_t want_round = (mode == 1) ? 31u : (uint32_t)rounds - 1;
+    // the copy, and `out` itself (the GPU wrote it last in the final compute: tells a stale copy from bad compute)
+    NSArray *dc = bad_detail((const uint32_t *)copy.contents, n, want_round, 32);
+    NSArray *dout = bad_detail((const uint32_t *)out.contents, n, want_round, 32);
+    const NSUInteger bad = [dc[1] unsignedIntegerValue];
+    BOOL ok = done == cbs.count && !errs && !bad;
+    NSMutableArray *kv = [@[@"command_buffers", @(cbs.count), @"completed", @(done), @"errors", @(errs),
+                            @"first_error", firstErr, @"last_bad_words", @(bad), @"wall_ms", @(wall)] mutableCopy];
+    for (NSUInteger i = 2; i + 1 < dc.count; i += 2) {   // copy_* keys (bad_words is last_bad_words above)
+        [kv addObject:[@"copy_" stringByAppendingString:dc[i]]];
+        [kv addObject:dc[i + 1]];
+    }
+    [kv addObject:@"out_bad_words"];
+    [kv addObject:dout[1]];
+    [kv addObject:@"out_bad_rounds"];
+    [kv addObject:dout[dout.count - 1]];
+    step(name, ok ? "PASS" : "FAIL", kv);
 }
 
 // ---- window: a CAMetalLayer that WindowServer composes
@@ -409,7 +477,10 @@ static void step_queue(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuffer> i
 @property(nonatomic, strong) NSString *surface;
 @end
 
-static _Atomic NSUInteger gCompleted, gPresented, gErrors;
+// m5c: presented handler calls and presentedTime > 0 counted apart (m5b counted only the latter: 0), plus a
+// pixel check of the drawable's IOSurface after the GPU completed (every 15th frame, centre pixel vs the clear).
+static _Atomic NSUInteger gCompleted, gPresented, gPresentCalls, gErrors, gPixChecked, gPixOk;
+static _Atomic uint32_t gLastPixel, gLastWant;
 
 @implementation M5Window
 - (void)start
@@ -467,12 +538,37 @@ static _Atomic NSUInteger gCompleted, gPresented, gErrors;
     id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
     [re endEncoding];
     [d addPresentedHandler:^(id<MTLDrawable> dd) {
+        atomic_fetch_add(&gPresentCalls, 1);
         if (dd.presentedTime > 0) atomic_fetch_add(&gPresented, 1);
     }];
     [cb presentDrawable:d];
+    // expected BGRA8 bytes of the clear colour (B = 1 - ph, G = 0.35, R = ph, A = 1), +-2 per channel
+    const uint32_t wb = (uint32_t)lround((1.0 - ph) * 255.0), wg = (uint32_t)lround(0.35 * 255.0),
+                   wr = (uint32_t)lround(ph * 255.0);
+    const uint32_t want = wb | (wg << 8) | (wr << 16) | (0xffu << 24);
+    IOSurfaceRef surf = (self.frames % 15 == 0) ? d.texture.iosurface : NULL;
+    if (surf) CFRetain(surf);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         atomic_fetch_add(&gCompleted, 1);
         if (c.error) atomic_fetch_add(&gErrors, 1);
+        if (!surf) return;
+        if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
+            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+            const size_t w = IOSurfaceGetWidth(surf), h = IOSurfaceGetHeight(surf), bpr = IOSurfaceGetBytesPerRow(surf);
+            uint32_t px = 0;
+            if (base && w && h) memcpy(&px, base + (h / 2) * bpr + (w / 2) * 4, 4);
+            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+            BOOL okp = YES;
+            for (int s = 0; s < 32; s += 8) {
+                const int a = (int)((px >> s) & 0xff), b = (int)((want >> s) & 0xff);
+                if (a - b > 2 || b - a > 2) okp = NO;
+            }
+            atomic_fetch_add(&gPixChecked, 1);
+            if (okp) atomic_fetch_add(&gPixOk, 1);
+            atomic_store(&gLastPixel, px);
+            atomic_store(&gLastWant, want);
+        }
+        CFRelease(surf);
     }];
     [cb commit];
 }
@@ -488,10 +584,17 @@ static _Atomic NSUInteger gCompleted, gPresented, gErrors;
     }
     if (info) CFRelease(info);
     NSUInteger done = atomic_load(&gCompleted), shown = atomic_load(&gPresented), errs = atomic_load(&gErrors);
-    BOOL ok = done >= (NSUInteger)(self.seconds * 10) && !errs && shown > 0;
+    NSUInteger calls = atomic_load(&gPresentCalls), pixN = atomic_load(&gPixChecked), pixOk = atomic_load(&gPixOk);
+    // PASS: frames complete, no errors, CoreAnimation called the presented handlers, and the IOSurface holds the
+    // clear colour. presentedTime > 0 ("presented") is reported but not required (m5b: 0 while the display
+    // driver's accepted swaps rose about one per frame).
+    BOOL ok = done >= (NSUInteger)(self.seconds * 10) && !errs && calls > 0 && pixN > 0 && pixOk == pixN;
     step("window", ok ? "PASS" : "FAIL", @[@"seconds", @(self.seconds), @"frames", @(self.frames),
                                             @"nil_drawables", @(self.nilDrawables), @"completed", @(done),
-                                            @"presented", @(shown), @"errors", @(errs), @"surface", self.surface,
+                                            @"presented", @(shown), @"presented_calls", @(calls), @"errors", @(errs),
+                                            @"pixel_checked", @(pixN), @"pixel_ok", @(pixOk),
+                                            @"last_pixel", hex64(atomic_load(&gLastPixel)),
+                                            @"last_want", hex64(atomic_load(&gLastWant)), @"surface", self.surface,
                                             @"windowNumber", @(self.win.windowNumber), @"onscreen", onscreen]);
     disarm();
     finish(gFails ? 1 : 0);
