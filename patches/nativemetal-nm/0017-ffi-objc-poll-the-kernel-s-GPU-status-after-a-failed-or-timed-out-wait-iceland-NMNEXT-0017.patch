@@ -1,0 +1,352 @@
+From 2a77f8edcb159cb46984b6846a3743ffaa047c57 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:26:53 +0200
+Subject: [PATCH] ffi, objc: poll the kernel's GPU status after a failed or
+ timed-out wait (iceland NMNEXT 0017)
+
+The backend already notices a GPU restart: XnuAdrenoBackend::poll_status
+reads the shared status page (GET_STATUS only when it moved); a failed
+restart (faults) moves the address-space generation and returns GpuFault,
+a restart that worked (suspends) only purges the ring and the IB pool. The
+only caller was nm_v2_wait_fence, after a wait the kernel answered. A wait
+that timed out returned NM_V2_ERR_TIMEOUT without asking, so the command
+buffer failed with no word on why, and the registry kept the old
+generation until some later wait met the fault.
+
+- ffi: nm_v2_device_poll_status(dev, &status) asks outside a fence wait.
+  A failed restart is reported once (NM_V2_ERR_FAULT, state LOST) after
+  the reset the fence wait runs: sync_registry_generation ->
+  lifecycle.on_device_reset (the registry follows the new generation,
+  in-flight batches are abandoned, pending descriptor slots recycled).
+  A restart that worked returns NM_V2_OK with suspends moved and resets
+  nothing. No answer from the kernel: NM_V2_ERR_BACKEND, state NO_ANSWER.
+- objc: the command buffer's completion calls it when its wait ended in
+  NM_V2_ERR_FAULT or NM_V2_ERR_TIMEOUT and logs one unified-log line,
+  "nmv2-lost fault|timeout|no-answer: wait rc, poll rc, faults, suspends,
+  generation, in flight" (at most 32 a process). The command buffer's
+  error status is unchanged.
+- host mock: nm_v2_host_mock_set_status sets what the mock kernel
+  answers (host-mock builds only); the ObjC host test reaches both through
+  nm_v2_host_test_poll_device_status / _set_kernel_status.
+
+Tests: a Rust unit test (a batch in flight; a restart keeps the
+generation and the batch; a failed restart is reported once, the
+generation moves, the registry follows, the batch is abandoned) and ObjC
+runtime test r16 (the same through the device, with a command buffer
+completing after a restart). r16 runs last: it moves the generation.
+
+Not in this change: a kernel return code that tells "withdrawn" from
+"slow", and stopping CPU access to buffers the kernel has taken back.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    |  32 ++++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  18 +++
+ .../tests/nmv2_objc_runtime_test.mm           |  35 +++++
+ rust/native-metal-v2-ffi/src/lib.rs           | 137 ++++++++++++++++++
+ 4 files changed, 222 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d81409c..477b757 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1082,6 +1082,24 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+ }
+ 
++// iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
++// once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
++// registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
++// starts clean instead of meeting a stale generation.
++static void nm_v2_note_device_status(NmV2Device *dev, int32_t waitRc) {
++    if (!dev || (waitRc != NM_V2_ERR_FAULT && waitRc != NM_V2_ERR_TIMEOUT)) return;
++    static std::atomic<uint32_t> sLines{0};
++    NmV2DeviceStatus st = {};
++    const int32_t pollRc = nm_v2_device_poll_status(dev, &st);
++    const char *what = (waitRc == NM_V2_ERR_FAULT || pollRc == NM_V2_ERR_FAULT) ? "fault"
++                     : (pollRc != NM_V2_OK) ? "no-answer" : "timeout";
++    if (sLines.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
++    os_log(nm_v2_os_log(),
++           "nmv2-lost %{public}s: wait rc %d, poll rc %d, faults %llu, suspends %llu, generation %llu, in flight %u",
++           what, (int)waitRc, (int)pollRc, (unsigned long long)st.faults, (unsigned long long)st.suspends,
++           (unsigned long long)st.address_space_generation, (unsigned)st.inflight_batches);
++}
++
+ // Log each distinct (code, message) error once per process, so a refusal is visible even when the
+ // client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
+ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
+@@ -19396,6 +19414,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     toQuarantine = nil;
+     droppedRetained = nil;
+     if (wrc != NM_V2_OK && recycleSt) {
++        nm_v2_note_device_status(recycleSt->_dev, wrc);
+         const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
+         const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
+         // Only purge device-wide pools / shared 1 MiB descriptor arenas on actual GPU/backend/
+@@ -34430,6 +34449,19 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
+ #endif
+ }
+ 
++#if defined(NM_V2_HOST_TEST)
++// iceland NMNEXT 0017 (host mock only): the status poll and the mock kernel's status, for the runtime test.
++extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    return (st && st->_dev) ? nm_v2_device_poll_status(st->_dev, outStatus) : (int32_t)NM_V2_ERR_INVALID_ARG;
++}
++
++extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    return (st && st->_dev) ? nm_v2_host_mock_set_status(st->_dev, faults, suspends) : (int32_t)NM_V2_ERR_INVALID_ARG;
++}
++#endif
++
+ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device) {
+     NMV2DeviceState *st = nm_v2_state(device);
+     if (!st) return 0ULL;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index b46a408..3b132fd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -100,6 +100,24 @@ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+ int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ 
++/* iceland NMNEXT 0017: the kernel's GPU status, asked outside a fence wait. A failed restart is reported once
++ * (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST) after the reset the fence wait runs; a restart that worked only moves
++ * `suspends`. nm_v2_host_mock_set_status exists in host-mock builds of the FFI only. */
++enum {
++    NM_V2_DEVICE_STATE_OK        = 0,
++    NM_V2_DEVICE_STATE_LOST      = 1,
++    NM_V2_DEVICE_STATE_NO_ANSWER = 2,
++};
++typedef struct NmV2DeviceStatus {
++    uint64_t faults;
++    uint64_t suspends;
++    uint64_t address_space_generation;
++    uint32_t inflight_batches;
++    uint32_t state;
++} NmV2DeviceStatus;
++int32_t nm_v2_device_poll_status(NmV2Device *dev, NmV2DeviceStatus *out_status);
++int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
++
+ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
+                              uint32_t height, uint32_t stride_bytes, uint64_t host_import_addr,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 1bf5fee..805c9d5 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -115,6 +115,8 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
+ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
+ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
++extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
++extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+                                                     uint32_t *outWords,
+                                                     uint32_t maxWords,
+@@ -4311,6 +4313,38 @@ static void test_r15_64b_bindless_local_arena_and_compute_bundle(id<MTLDevice> d
+     }
+ }
+ 
++// iceland NMNEXT 0017: the kernel's GPU status polled outside a fence wait. A restart that worked moves `suspends`
++// only and command buffers go on; a restart that failed is reported once, with the address-space generation moved.
++// Runs last: it moves the device's generation.
++static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
++    NmV2DeviceStatus s0 = {}, s1 = {}, s2 = {}, s3 = {};
++    assert(nm_v2_host_test_poll_device_status(dev, &s0) == NM_V2_OK);
++    assert(s0.state == NM_V2_DEVICE_STATE_OK);
++
++    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults, s0.suspends + 1u) == NM_V2_OK);
++    assert(nm_v2_host_test_poll_device_status(dev, &s1) == NM_V2_OK);
++    assert(s1.state == NM_V2_DEVICE_STATE_OK && s1.faults == s0.faults && s1.suspends == s0.suspends + 1u);
++    assert(s1.address_space_generation == s0.address_space_generation);
++    {
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted);
++    }
++
++    assert(nm_v2_host_test_set_kernel_status(dev, s0.faults + 1u, s1.suspends) == NM_V2_OK);
++    assert(nm_v2_host_test_poll_device_status(dev, &s2) == NM_V2_ERR_FAULT);
++    assert(s2.state == NM_V2_DEVICE_STATE_LOST && s2.faults == s0.faults + 1u);
++    assert(s2.address_space_generation == s1.address_space_generation + 1u);
++    assert(s2.inflight_batches == 0u);
++
++    assert(nm_v2_host_test_poll_device_status(dev, &s3) == NM_V2_OK);
++    assert(s3.state == NM_V2_DEVICE_STATE_OK && s3.faults == s2.faults);
++    assert(s3.address_space_generation == s2.address_space_generation);
++    printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
++}
++
+ int main() {
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
+@@ -4365,6 +4399,7 @@ int main() {
+         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
+         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
++        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
+     return 0;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 2f69d2b..7c8182b 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1217,6 +1217,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
+     })
+ }
+ 
++/// What the kernel says about the GPU, asked outside a fence wait (iceland NMNEXT 0017).
++pub const NM_V2_DEVICE_STATE_OK: u32 = 0;
++/// A GPU restart failed since the last poll: the address-space generation moved and in-flight batches were abandoned.
++pub const NM_V2_DEVICE_STATE_LOST: u32 = 1;
++/// The kernel did not answer the status call (the accelerator is gone or the call failed).
++pub const NM_V2_DEVICE_STATE_NO_ANSWER: u32 = 2;
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct NmV2DeviceStatus {
++    /// GPU restarts that failed (the kernel's `faults`).
++    pub faults: u64,
++    /// GPU restarts that worked (the kernel's `suspends`): every client goes on, nothing is reset here.
++    pub suspends: u64,
++    pub address_space_generation: u64,
++    pub inflight_batches: u32,
++    pub state: u32,
++}
++
++/// Polls the kernel's GPU status (`XnuAdrenoBackend::poll_status`: no trap while the shared status page is
++/// unchanged) for a caller that is not inside `nm_v2_wait_fence`, e.g. after a wait that timed out.
++/// A failed restart is reported once as `NM_V2_ERR_FAULT` / `NM_V2_DEVICE_STATE_LOST`, after the same reset the
++/// fence wait runs: the registry follows the backend's new generation and in-flight batches are abandoned
++/// (`sync_registry_generation` -> `on_device_reset`). A restart that worked returns `NM_V2_OK` with `suspends` moved.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_poll_status(
++    dev: *mut NmV2Device,
++    out_status: *mut NmV2DeviceStatus,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_status.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let (rc, state, faults, suspends) = match g.backend.poll_status() {
++            Ok(st) => (NM_V2_OK, NM_V2_DEVICE_STATE_OK, st.faults, st.suspends),
++            Err(backend_xnu_adreno::XnuAdrenoError::GpuFault { faults_after, .. }) => {
++                g.sync_registry_generation();
++                d.retired_fence.store(0, Ordering::Release);
++                let suspends = g.backend.poll_status().map(|s| s.suspends).unwrap_or(0);
++                (NM_V2_ERR_FAULT, NM_V2_DEVICE_STATE_LOST, faults_after, suspends)
++            }
++            Err(_) => (NM_V2_ERR_BACKEND, NM_V2_DEVICE_STATE_NO_ANSWER, 0, 0),
++        };
++        let status = NmV2DeviceStatus {
++            faults,
++            suspends,
++            address_space_generation: g.backend.address_space_generation(),
++            inflight_batches: g.lifecycle.inflight_count() as u32,
++            state,
++        };
++        unsafe { *out_status = status };
++        rc
++    })
++}
++
++/// Host mock only: sets the status the mock kernel answers (iceland NMNEXT 0017; the ObjC host test's way in).
++#[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_host_mock_set_status(dev: *mut NmV2Device, faults: u64, suspends: u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let t = g.backend.transport_mut();
++        t.faults = faults;
++        t.suspends = suspends;
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
+     guard_ffi(|| {
+@@ -11827,6 +11905,65 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    /// iceland NMNEXT 0017: the status poll outside a fence wait.
++    #[test]
++    fn device_poll_status_reports_restart_and_fault_once() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(1, &mut dev), NM_V2_OK);
++        let mut st = NmV2DeviceStatus::default();
++        assert_eq!(nm_v2_device_poll_status(core::ptr::null_mut(), &mut st), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_device_poll_status(dev, core::ptr::null_mut()), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
++        assert_eq!((st.state, st.faults, st.suspends, st.inflight_batches), (NM_V2_DEVICE_STATE_OK, 0, 0, 0));
++        let gen0 = st.address_space_generation;
++
++        // A batch in flight, so the reset has something to abandon.
++        let mut src = NmV2ResourceInfo::default();
++        let mut dst = NmV2ResourceInfo::default();
++        for r in [&mut src, &mut dst] {
++            assert_eq!(
++                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16, 4096, 1, 4096, 0, r),
++                NM_V2_OK
++            );
++        }
++        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_blit_copy_buffer(
++                b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0,
++                dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags, 0, 128,
++            ),
++            NM_V2_OK
++        );
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++        nm_v2_batch_destroy(b);
++
++        // A restart that worked: suspends moves, nothing is reset, the batch stays in flight.
++        assert_eq!(nm_v2_host_mock_set_status(dev, 0, 1), NM_V2_OK);
++        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
++        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_OK, 0, 1));
++        assert_eq!(st.address_space_generation, gen0);
++        let inflight = st.inflight_batches;
++        assert!(inflight >= 1, "the committed batch is in flight");
++
++        // A restart that failed: reported once, the generation moves, the registry follows, in-flight batches are abandoned.
++        assert_eq!(nm_v2_host_mock_set_status(dev, 1, 1), NM_V2_OK);
++        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_ERR_FAULT);
++        assert_eq!((st.state, st.faults, st.suspends), (NM_V2_DEVICE_STATE_LOST, 1, 1));
++        assert_eq!(st.address_space_generation, gen0 + 1);
++        assert_eq!(st.inflight_batches, 0);
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert_eq!(g.registry.address_space_generation(), g.backend.address_space_generation());
++            assert_eq!(g.lifecycle.discarded_on_reset_count(), inflight as u64);
++        }
++        assert_eq!(nm_v2_device_poll_status(dev, &mut st), NM_V2_OK);
++        assert_eq!((st.state, st.faults, st.address_space_generation), (NM_V2_DEVICE_STATE_OK, 1, gen0 + 1));
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn phase5_resource_destroy_ex_tracks_freed_pending_and_retry() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+
