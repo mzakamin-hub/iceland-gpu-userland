@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:08:53 +0200
+Subject: [PATCH 10/11] M3b live route: A840 submits through the A8XX emitter
+ instance (pm4_backend_ready after M4-lite)
+
+- backend-xnu-adreno: ADRENO840_PROFILE.pm4_backend_ready = true. The A8XX emitter's output passed
+  its first device run (M4-lite on the tablet under Arch / drm-msm: fence, A2D clear / fill,
+  CP_MEMCPY, CP_BLIT bit-exact vs CPU and Turnip, 0 faults / protect errors / hangs). A830 (never
+  run here) stays refused; the 2-slice A840 (0x44050a21) and the Linux id (0x44050a01) stay
+  unsupported.
+- ffi: pm4_route_for_chip(0x44050a31) = A8xx, so batch_commit_impl and compile_pso_draw_state use
+  nm_pm4_a8xx_* (borrowed in-process emit, no LRZ on gen8) on macOS.
+- tests: nm0_pm4_route_follows_chip_profile (A840 -> A8xx, A830 refused);
+  nm0c_live_route_follows_the_device_chip (mock device chip -> route, gen8 batch flags without
+  UBWC); cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp runs the live call on the host (borrowed ==
+  owned in-process == validating emit, live limits, with / without GMEM_IB2, release twice) for
+  A740- and A840-planned batches, and checks 0x44050a21 / 0x44050a01 refused by the A8XX instance
+  and the A840 refused by the A7XX instance.
+Host results: cargo schema 4, metal-plan 38, backend-xnu-adreno 21, ffi 35 (+ host-mock 35) pass;
+live-route test g++ / clang++ (ASan / UBSan) PASS for 8 + 8 batches; the A840 live-flag streams
+decode with 0 unknown regs / packets / undecoded bits and pass the CP-protect check.
+sheng: nothing (sheng's NativeMetal has no gen8 route).
+
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index cddb206..0f728c3 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -1,8 +1,9 @@
+ /* SPDX-License-Identifier: MIT */
+ /* NM0: C ABI of the A8XX instantiation of the templated PM4 emitter (Adreno 830 / 840).
+  * Same contract and structs as pm4_a740_cabi.h; NmPm4EmitConfig.chip_id selects A830 vs A840
+- * (0 defaults to NM_ADRENO840_CHIP_ID). Host / cffdump verified only: no live submission on gen8
+- * until a device run (AdrenoChipProfile::pm4_backend_ready). */
++ * (0 defaults to NM_ADRENO840_CHIP_ID). Live submission only where the chip profile says
++ * pm4_backend_ready (A840 after its first device run, M4-lite; A830 stays refused by the ffi route);
++ * tests/a8xx_live_route_test.cpp checks the live call (borrowed in-process emit, live config) on the host. */
+ #ifndef NATIVE_METAL_PM4_A8XX_CABI_H
+ #define NATIVE_METAL_PM4_A8XX_CABI_H
+ 
+diff --git a/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+new file mode 100644
+index 0000000..4538bcb
+--- /dev/null
++++ b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: MIT
++// M3b: host test of the live PM4 route the ffi takes on macOS (native-metal-v2-ffi batch_commit_impl):
++// pm4_route_for_chip -> A7XX or A8XX instance, nm_pm4_*_emit_batch_inprocess_borrowed with the live config
++// (desktop limits, GMEM_IB2 | NO_RELOC_TABLES, no LRZ on gen8), then nm_pm4_*_release_borrowed.
++//
++// usage: a8xx_live_route_test <out_dir> <chip_id> <batch.bin>...
++// For every batch: the borrowed emit must succeed and equal the owned in-process emit and the validating
++// emit_batch (same config), with and without GMEM_IB2 (NM_V2_DISABLE_GMEM_IB2=1 path); the A8XX streams are
++// written to <out_dir>/a840-<name>.rd (live flags) for cffdump / the protect check. Gen8 chips other than
++// the A840 (2-slice 0x44050a21, Linux id 0x44050a01) are refused by the A8XX instance, and the A7XX instance
++// refuses the A840.
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <vector>
++
++#include "native_metal/resource_contract.h"
++#include "pm4_a740/pm4_a740_cabi.h"
++#include "pm4_a8xx/descriptors_a8xx.h"
++#include "pm4_a8xx/pm4_a8xx_cabi.h"
++
++// Defined by the A7XX instance (emitter.cpp) and declared by the ffi; pm4_a740_cabi.h does not declare it.
++extern "C" const char *nm_pm4_a740_last_error_detail(void);
++
++namespace {
++
++// rust/native-metal-v2-ffi/src/lib.rs DESKTOP_MAX_* (the live config).
++constexpr uint32_t kLiveMaxDwords = 1000000u;
++constexpr uint32_t kLiveMaxBoRefs = 65536u;
++constexpr uint32_t kLiveMaxRelocs = 1048576u;
++constexpr uint32_t kLiveMaxSegments = 128u;
++
++struct Copy {
++    std::vector<uint32_t> words, ib2;
++    std::vector<NmIbSegmentDesc> segs;
++    std::vector<NmPm4Ib2Patch> patches;
++};
++
++Copy copy_of(const NmPm4SegmentedResult &r) {
++    Copy c;
++    if (r.words) c.words.assign(r.words, r.words + r.word_count);
++    if (r.ib2_words) c.ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++    if (r.segments) c.segs.assign(r.segments, r.segments + r.segment_count);
++    if (r.ib2_patches) c.patches.assign(r.ib2_patches, r.ib2_patches + r.ib2_patch_count);
++    return c;
++}
++
++bool same(const Copy &a, const Copy &b) {
++    return a.words == b.words && a.ib2 == b.ib2 && a.segs.size() == b.segs.size() &&
++           (a.segs.empty() || std::memcmp(a.segs.data(), b.segs.data(), a.segs.size() * sizeof(NmIbSegmentDesc)) == 0) &&
++           a.patches.size() == b.patches.size() &&
++           (a.patches.empty() ||
++            std::memcmp(a.patches.data(), b.patches.data(), a.patches.size() * sizeof(NmPm4Ib2Patch)) == 0);
++}
++
++NmPm4EmitConfig live_cfg(uint32_t chip, bool ib2) {
++    NmPm4EmitConfig cfg{};
++    cfg.max_dwords_per_ib = kLiveMaxDwords;
++    cfg.max_bo_refs_per_ib = kLiveMaxBoRefs;
++    cfg.max_relocs_per_ib = kLiveMaxRelocs;
++    cfg.max_segments = kLiveMaxSegments;
++    cfg.chip_id = chip;
++    cfg.flags = (ib2 ? NM_PM4_EMIT_FLAG_GMEM_IB2 : 0u) | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
++    // Gen8 first light: no LRZ scratch / tracker (ffi: lrz_on = route == A7xx; the host batches carry none).
++    return cfg;
++}
++
++int g_fail = 0;
++#define CHECK(cond, ...)                                  \
++    do {                                                  \
++        if (!(cond)) {                                    \
++            std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
++            std::fprintf(stderr, __VA_ARGS__);            \
++            std::fprintf(stderr, "\n");                   \
++            ++g_fail;                                     \
++        }                                                 \
++    } while (0)
++
++} // namespace
++
++int main(int argc, char **argv) {
++    if (argc < 4) {
++        std::fprintf(stderr, "usage: %s <out_dir> <chip_id> <batch.bin>...\n", argv[0]);
++        return 2;
++    }
++    const std::string out_dir = argv[1];
++    const uint32_t chip = static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 0));
++    const bool gen8 = nm_chip_is_gen8(chip) != 0;
++    unsigned batches = 0, ib2_batches = 0;
++    unsigned long long words_total = 0;
++
++    for (int ai = 3; ai < argc; ++ai) {
++        std::ifstream ifs(argv[ai], std::ios::binary);
++        CHECK(static_cast<bool>(ifs), "open %s", argv[ai]);
++        if (!ifs) continue;
++        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
++        std::string name = argv[ai];
++        name = name.substr(name.find_last_of('/') + 1);
++        name = name.substr(0, name.rfind(".batch"));
++        const uint64_t as_gen = 7;
++
++        for (const bool ib2 : {true, false}) {
++            const NmPm4EmitConfig cfg = live_cfg(chip, ib2);
++            // 1. borrowed (the live call), copied out before release.
++            NmPm4SegmentedResult br{};
++            const NmEmitStatus bst = gen8 ? nm_pm4_a8xx_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), as_gen, &cfg, &br)
++                                          : nm_pm4_a740_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), as_gen, &cfg, &br);
++            CHECK(bst == NM_EMIT_OK, "%s ib2=%d borrowed emit rc=%d [%s]", name.c_str(), ib2, static_cast<int>(bst),
++                  gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++            const Copy bc = copy_of(br);
++            CHECK(br.bo_refs == nullptr && br.relocs == nullptr && br.fences == nullptr,
++                  "%s NO_RELOC_TABLES leaves reloc tables empty", name.c_str());
++            if (gen8) nm_pm4_a8xx_release_borrowed(); else nm_pm4_a740_release_borrowed();
++            // A second release is a no-op (the ffi guard drops once; the CLI may call it again).
++            if (gen8) nm_pm4_a8xx_release_borrowed(); else nm_pm4_a740_release_borrowed();
++            if (bst != NM_EMIT_OK) continue;
++            CHECK(!bc.words.empty() && !bc.segs.empty(), "%s ib2=%d no words / segments", name.c_str(), ib2);
++
++            // 2. owned in-process emit (what the ObjC host test helper uses) and the validating emit: same stream.
++            NmPm4SegmentedResult orr{};
++            const NmEmitStatus ost = gen8 ? nm_pm4_a8xx_emit_batch_inprocess(bytes.data(), bytes.size(), as_gen, &cfg, &orr)
++                                          : nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), as_gen, &cfg, &orr);
++            CHECK(ost == NM_EMIT_OK && same(copy_of(orr), bc), "%s ib2=%d owned in-process emit differs (rc=%d)",
++                  name.c_str(), ib2, static_cast<int>(ost));
++            NmPm4SegmentedResult vr{};
++            const NmEmitStatus vst = gen8 ? nm_pm4_a8xx_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &vr)
++                                          : nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &vr);
++            CHECK(vst == NM_EMIT_OK && same(copy_of(vr), bc), "%s ib2=%d validating emit differs (rc=%d)",
++                  name.c_str(), ib2, static_cast<int>(vst));
++            if (gen8) nm_pm4_a8xx_result_free(&vr); else nm_pm4_a740_result_free(&vr);
++
++            if (ib2) {
++                ++batches;
++                words_total += bc.words.size() + bc.ib2.size();
++                if (!bc.ib2.empty()) ++ib2_batches;
++                const std::string rd = out_dir + "/" + (gen8 ? "a840-" : "a740-") + name + ".rd";
++                const NmEmitStatus wst = gen8 ? nm_pm4_a8xx_write_rd(&orr, 0x0000000105000000ULL, rd.c_str())
++                                              : nm_pm4_a740_write_rd(&orr, 0x0000000105000000ULL, rd.c_str());
++                CHECK(wst == NM_EMIT_OK, "%s write_rd rc=%d", name.c_str(), static_cast<int>(wst));
++                std::printf("%-26s words=%u ib2_words=%u segments=%u ib2_patches=%u -> %s\n", name.c_str(),
++                            static_cast<unsigned>(bc.words.size()),
++                            static_cast<unsigned>(bc.ib2.size()), static_cast<unsigned>(bc.segs.size()),
++                            static_cast<unsigned>(bc.patches.size()), rd.c_str());
++            }
++            if (gen8) nm_pm4_a8xx_result_free(&orr); else nm_pm4_a740_result_free(&orr);
++        }
++
++        // 3. Refusals on every batch.
++        if (gen8) {
++            for (const uint32_t bad : {0x44050a21u, 0x44050a01u}) {
++                const NmPm4EmitConfig cfg = live_cfg(bad, true);
++                NmPm4SegmentedResult r{};
++                const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), as_gen, &cfg, &r);
++                nm_pm4_a8xx_release_borrowed();
++                CHECK(st != NM_EMIT_OK, "%s: A8XX instance accepted chip 0x%08x", name.c_str(), bad);
++            }
++            const NmPm4EmitConfig cfg = live_cfg(chip, true);
++            NmPm4SegmentedResult r{};
++            const NmEmitStatus st = nm_pm4_a740_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), as_gen, &cfg, &r);
++            nm_pm4_a740_release_borrowed();
++            CHECK(st != NM_EMIT_OK, "%s: A7XX instance accepted gen8 chip 0x%08x", name.c_str(), chip);
++        }
++    }
++
++    if (g_fail) {
++        std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++        return 1;
++    }
++    std::printf("PASS: live route chip 0x%08x (%s instance): %u batches borrowed == owned == validating emit, with and "
++                "without GMEM_IB2 (%u used IB2), %llu words%s\n",
++                chip, gen8 ? "A8XX" : "A7XX", batches, ib2_batches, words_total,
++                gen8 ? "; 0x44050a21 / 0x44050a01 refused by A8XX, A840 refused by A7XX" : "");
++    return 0;
++}
+diff --git a/rust/backend-xnu-adreno/src/chip.rs b/rust/backend-xnu-adreno/src/chip.rs
+index 503246a..75c21c0 100644
+--- a/rust/backend-xnu-adreno/src/chip.rs
++++ b/rust/backend-xnu-adreno/src/chip.rs
+@@ -6,9 +6,10 @@
+ //! A830, and our kernel's GetDeviceInfo answer for A840 (kit2-all1 642f4b87 `AGXAccelerator.cpp`
+ //! :1506-1516, `hakios_iceland_gpu.c` `hakios_iceland_gpu_agx_facts`).
+ //!
+-//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740 today. On Gen8 the
+-//! A8XX emitter path is host-verified (cffdump) only; `pm4_backend_ready` stays false until a
+-//! device run (T1 on Arch / drm-msm, then T2 on macOS) proves it.
++//! Live PM4 submission is allowed only where `pm4_backend_ready` is true: A740 and A840. A840's
++//! A8XX emitter output passed its first device run (M4-lite on Arch / drm-msm: fence, A2D clear /
++//! fill, CP_MEMCPY, CP_BLIT on the tablet), so the macOS front end submits it live (M5 is the macOS
++//! run); A830 (Elden's chip, never run here) stays refused.
+ 
+ use native_metal_schema::{
+     ADRENO740_CHIP_ID, ADRENO740_GMEM_BASE, ADRENO740_GMEM_BYTES, ADRENO740_HIGHEST_BANK_BIT,
+@@ -259,7 +260,8 @@ pub const ADRENO840_PROFILE: AdrenoChipProfile = AdrenoChipProfile {
+         gmem: A8XX_GMEM_MODE,
+         has_fs_tex_prefetch: false,
+     }),
+-    pm4_backend_ready: false,
++    // M4-lite (device run of the A8XX emitter's CP packet set on the tablet) passed.
++    pm4_backend_ready: true,
+ };
+ 
+ #[inline]
+@@ -373,7 +375,7 @@ mod tests {
+         assert_eq!((p.tile_align_w, p.tile_align_h, p.tile_max_w, p.tile_max_h), (96, 32, 16416, 16384));
+         assert!(!p.qctdd10982019_double_pvtmem_size, "QCTDD10982019 is a8xx_gen1 only");
+         assert!(!p.supports_double_threadsize);
+-        assert!(!p.pm4_backend_ready, "no live A8XX submission before a device run");
++        assert!(p.pm4_backend_ready, "A840 live A8XX submission after M4-lite");
+         let g = p.gen8.expect("gen8 props");
+         assert_eq!(g.sub_gen, 2);
+         assert!(!g.has_fs_tex_prefetch);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 67de6b3..2f69d2b 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -300,7 +300,7 @@ unsafe extern "C" {
+ 
+ /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
+ /// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
+-/// `pm4_backend_ready`; until a device run proves it they are refused (no live A8XX submission).
++/// `pm4_backend_ready` (A840 after M4-lite); other gen8 chips (A830) are refused.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Pm4Route {
+     A7xx,
+@@ -7556,7 +7556,7 @@ fn batch_commit_impl(
+         }
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let borrowed_pm4 = {
+-            // NM0: emitter instantiation per chip profile; gen8 stays refused until pm4_backend_ready.
++            // NM0: emitter instantiation per chip profile (A840 -> A8XX; gen8 chips not pm4_backend_ready refused).
+             let route = pm4_route_for_chip(d.chip_id);
+             if route == Pm4Route::Refuse {
+                 if let Ok(mut g) = d.inner.lock() {
+@@ -8770,16 +8770,43 @@ mod tests {
+         // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
+         assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
+         assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);
+-        // Gen8 (A830 / A840): refused until the profile is pm4_backend_ready (no live A8XX submit).
+-        assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::Refuse);
++        // Gen8: A840 (pm4_backend_ready after M4-lite) gets the A8XX instance; A830 stays refused.
++        assert_eq!(pm4_route_for_chip(0x4405_0A31), Pm4Route::A8xx);
+         assert_eq!(pm4_route_for_chip(0x4405_0000), Pm4Route::Refuse);
+-        assert!(!backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
++        assert!(backend_xnu_adreno::chip::ADRENO840_PROFILE.pm4_backend_ready);
++        assert!(!backend_xnu_adreno::chip::ADRENO830_PROFILE.pm4_backend_ready);
+         // Never the 2-slice A840 (0x...a21) or the Linux-reported id (0x44050a01).
+         assert_eq!(pm4_route_for_chip(0x4405_0A21), Pm4Route::Refuse);
+         assert_eq!(pm4_route_for_chip(0x4405_0A01), Pm4Route::Refuse);
+         assert_eq!(pm4_route_for_chip(0xDEAD_BEEF), Pm4Route::Refuse);
+     }
+ 
++    #[test]
++    fn nm0c_live_route_follows_the_device_chip() {
++        // batch_commit_impl / compile_pso_draw_state pick the emitter from the chip the device was opened
++        // with (GetDeviceInfo): the A840 kernel answer -> A8XX instance, the default (A740) -> A7XX.
++        use backend_xnu_adreno::transport::MockXnuTransport;
++        for (mock, chip, route) in [
++            (Some("a840"), 0x4405_0A31u32, Pm4Route::A8xx),
++            (Some("0x44050a31"), 0x4405_0A31u32, Pm4Route::A8xx),
++            (None, ADRENO740_CHIP_ID, Pm4Route::A7xx),
++            (Some("a740"), ADRENO740_CHIP_ID, Pm4Route::A7xx),
++        ] {
++            let backend = XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
++            let dev = device_create_with_backend(backend);
++            let d = unsafe { &*dev };
++            assert_eq!(d.chip_id, chip, "{mock:?}");
++            let mut info = NmV2DeviceInfo::default();
++            assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
++            assert_eq!(info.chip_id, chip, "{mock:?}");
++            assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
++            // Gen8 plans without UBWC; the A8XX live config never carries LRZ (lrz_on = route == A7xx).
++            let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;
++            assert_eq!(ubwc == 0, route == Pm4Route::A8xx, "{mock:?}");
++            nm_v2_device_destroy(dev);
++        }
++    }
++
+     #[test]
+     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index edb7f1e..c446e3c 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -7,7 +7,7 @@ pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
+ pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
+ 
+ /// Chips the planner and the XNU backend accept. A840 is accepted for planning, compiling and
+-/// host decode; live PM4 submission on it stays behind `AdrenoChipProfile::pm4_backend_ready`.
++/// host decode; live PM4 submission on it is gated by `AdrenoChipProfile::pm4_backend_ready`.
+ #[inline]
+ pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
+     chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID

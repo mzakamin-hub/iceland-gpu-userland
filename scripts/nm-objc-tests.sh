@@ -27,11 +27,17 @@ build)
     cxx=(xcrun clang++ -std=c++20 -isysroot "$SDK_PATH" -Wall -Wextra -Wno-missing-field-initializers -Werror
          -DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1
          -I"$N/schema/include" -I"$pm4/include" -I"$pm4/third_party/mesa-registers/generated" -I"$objc"
-         -I"$N/cpp/pm4-a8xx/include")
+         -I"$N/cpp/pm4-a8xx/include" -I"$N/cpp/pm4-a830/include")
     objs=()
     for f in ib_writer emitter sysmem_3d gmem_a740 ubwc_a740 descriptors_a740; do
         "${cxx[@]}" -c "$pm4/src/$f.cpp" -o "$W/$f.o" 2>&1 | tee -a "$logs/objc-test-build.txt"
         objs+=("$W/$f.o")
+    done
+    # The A8XX emitter instance + gen8 descriptors: the front end routes gen8 chips (NM_V2_MOCK_DEVICE=a840) there.
+    for src in "$N"/cpp/pm4-a8xx/src/*.cpp "$N/cpp/pm4-a830/src/descriptors_a830.cpp"; do
+        o="$W/a8_$(basename "$src" .cpp).o"
+        "${cxx[@]}" -c "$src" -o "$o" 2>&1 | tee -a "$logs/objc-test-build.txt"
+        objs+=("$o")
     done
     for src in "$objc/NativeAdrenoMetalV2.mm" "$objc/tests/nmv2_objc_runtime_test.mm"; do
         o="$W/$(basename "$src" .mm).o"

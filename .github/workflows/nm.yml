@@ -1,6 +1,6 @@
 name: NativeMetal A8XX (nm, macOS 27, arm64e)
 
-# NMPREP P5 (4 Dec): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
+# NMPREP P5 (4 Dec), M3b (5 Dec: patches 0009-0011, A8XX host tests): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
 # (patches/nativemetal-nm: Elden's MIT A830 gen8 delta and our A840 work), built into NMAdrenoMetal.bundle for
 # arm64e-apple-macos27.0. Its own workflow file, job and concurrency group: the gpu-userland, userland and
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
@@ -186,9 +186,11 @@ jobs:
           N=nm; M=mesa; B=build-mesa; o=objs; mkdir -p $o
           # warnings are reported, not fatal, in the bundle build (the host test step below builds with -Werror)
           cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -DNDEBUG -Wall -Wno-unused-function -fexceptions"
-          inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include"
+          inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include -I$N/cpp/pm4-a830/include"
           for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
           for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
+          # gen8 sampler / UBO / SSBO descriptors (descriptors_a8xx.cpp uses Elden's MIT pm4-a830 packers)
+          $cxx $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
           $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
           air="-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1
                -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
@@ -271,6 +273,11 @@ jobs:
             2>&1 | tee -a artifacts/nm/cargo-test.txt
           grep -E '^test result' artifacts/nm/cargo-test.txt
 
+      - name: A8XX host tests (gen8 descriptors, live emit route; ASan / UBSan)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: bash scripts/nm-a8xx-host-tests.sh
+
       - name: ObjC host runtime tests, build
         id: objc-build
         if: ${{ !cancelled() }}
@@ -282,8 +289,9 @@ jobs:
         run: bash scripts/nm-objc-tests.sh run a740
 
       - name: ObjC host runtime tests, NM_V2_MOCK_DEVICE=a840
-        # Diagnostic: upstream's runtime test asserts A740 behaviour in places (device name, UBWC 4 layouts), so the
-        # first A740-only assertion is reported here without failing the job; the A740 run above is the gate.
+        # Diagnostic: the series makes the identity / UBWC asserts chip-aware and routes the A840 through the A8XX
+        # emitter; any remaining A740-only assertion is reported here without failing the job (the A740 run above
+        # is the gate) until this run has passed once.
         if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10

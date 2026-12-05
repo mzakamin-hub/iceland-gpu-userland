@@ -6,9 +6,12 @@ This note records why the patch series under `patches/nativemetal-nm/` and the `
 ## Why a patch series and not a vendored tree
 
 The job fetches UniXNU/NativeMetal at its public commit `b17c4b77bed15a6de105e2e8712ad1bd095e19e8` and applies
-`patches/nativemetal-nm/0001-0008` with `git am`, as this repository already does for Mesa and AdrenoMetal
-(fixed public commits plus patches). This repository therefore carries only the changes (8 patches), not the 194
-upstream files, and none of the upstream files that have no licence marking.
+`patches/nativemetal-nm/0001-0011` with `git am`, as this repository already does for Mesa and AdrenoMetal
+(fixed public commits plus patches). This repository therefore carries only the changes (11 patches), not the 194
+upstream files, and none of the upstream files that have no licence marking. Patches 0009-0011 (gen8 descriptors and
+emitter fixes, the A840 live route, the ObjC A840 path) add only files with an SPDX MIT line and change files already
+in the series or carrying an SPDX MIT line / an MIT crate licence; register and packet facts in them are cited from
+Mesa / Turnip (MIT), and they reuse Elden's MIT `pm4-a830` packers already carried by patch 0001.
 
 ## UniXNU/NativeMetal at b17c4b77be
 

@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 02:09:23 +0200
+Subject: [PATCH 11/11] M3b ObjC: A840 command path in the front end; host test
+ follows the mock chip
+
+- NativeAdrenoMetalV2.mm: nm_v2_host_test_emit_last_batch_pm4 emits with the instance the live
+  route uses (gen8 -> nm_pm4_a8xx_emit_batch_inprocess); the periodic pass-emit log reads the
+  A8XX instance's counters on gen8. Before this, the A840 mock's compute dispatch test stopped at
+  nmv2_objc_runtime_test.mm:2179 because the A7XX instance refuses chip 0x44050a31.
+  SP_CS_NDRANGE_0..7 keep their A7XX offsets on A8XX and are written as PKT4, so the test's
+  NDRANGE checks hold for both.
+- a7xx_gen3 rules on gen8: Mesa builds A830 / A840 from [a7xx_base, a7xx_gen3, a8xx_base, ...]
+  (freedreno_devices.py), so load_inline_uniforms_via_preamble_ldgk and early preambles apply as
+  on A750: the front end re-uploads constants when the bindless base changes (upstream's A750
+  branch, M3B-SITES D 24687 / 26558) and air-to-nir keeps has_early_preamble off for gen8.
+- nmv2_objc_runtime_test.mm (NM_V2_MOCK_DEVICE=a840 aware): the capability test checks and prints
+  the chip's names (name / productName / familyName: Qualcomm Adreno 840 / Adreno840) instead of a
+  fixed "Adreno 740"; the GL vendor test expects the mock chip's name; the UBWC 4 layout asserts
+  expect UBWC off on gen8 (layout kept across purge / restore; MSAA 1x backing = resolve layout).
+  The default (A740) run is unchanged.
+Not run here: the ObjC++ code compiles only on macOS (CI); the A840 corpus precompile with this
+air-to-nir is in nm0c's STATUS.md.
+sheng: nothing (sheng's NativeMetal is A740 only).
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index d3afe90..9183e98 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -221,10 +221,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     // while keeping all other FD750 ISA/hardware properties intact.
+     ctx->dev_info.props.load_shader_consts_via_preamble = false;
+     ctx->dev_info.props.has_alias_rt = false;
+-    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
++    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a8xx) {
+         // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
+         // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
+         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
++        // M3b: A830 / A840 inherit a7xx_gen3 (freedreno_devices.py: [a7xx_base, a7xx_gen3, a8xx_base, ...]).
+         ctx->dev_info.props.has_early_preamble = false;
+     }
+     struct ir3_compiler_options opts{};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3a885a6..faa7552 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2503,6 +2503,13 @@ struct NMV2ChipIdentity {
+     NSString *productName;
+     NSString *familyName;
+ };
++// Chips whose ir3 props include a7xx_gen3 (load_inline_uniforms_via_preamble_ldgk): A750, and the gen8 chips,
++// which Mesa builds from [a7xx_base, a7xx_gen3, a8xx_base, ...] (freedreno_devices.py). Their constants are
++// re-uploaded when the bindless base changes, as upstream does for A750.
++static inline BOOL nm_v2_chip_has_a7xx_gen3_consts(uint32_t chip_id) {
++    return chip_id == NM_ADRENO750_CHIP_ID || nm_chip_is_gen8(chip_id) != 0;
++}
++
+ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
+     if (chip_id == NM_ADRENO840_CHIP_ID) {
+         return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
+@@ -6672,8 +6679,16 @@ nmv2_ios_root_unlocked:
+         if (n == 16u || n == 64u || (n & 255u) == 0u) {
+             NmPm4PassEmitStats ps{};
+             NmPm4FbGuardStats fb{};
+-            nm_pm4_a740_get_pass_emit_stats(&ps);
+-            nm_pm4_a740_get_fb_guard_stats(&fb);
++            // M3b: the counters live in the emitter instance that served this chip (gen8 -> A8XX).
++            const bool statsGen8 = nm_chip_is_gen8(self->_devInfo.chip_id) != 0;
++            if (statsGen8) {
++                nm_pm4_a8xx_get_pass_emit_stats(&ps);
++                nm_pm4_a8xx_get_fb_guard_stats(&fb);
++            } else {
++                nm_pm4_a740_get_pass_emit_stats(&ps);
++                nm_pm4_a740_get_fb_guard_stats(&fb);
++            }
++            const uint64_t msaaGmem = statsGen8 ? nm_pm4_a8xx_get_msaa_gmem_emitted() : nm_pm4_a740_get_msaa_gmem_emitted();
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+@@ -6704,7 +6719,7 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+                    (unsigned long long)ps.a740_high_tile_demoted,
+-                   (unsigned long long)nm_pm4_a740_get_msaa_gmem_emitted(),
++                   (unsigned long long)msaaGmem,
+                    (unsigned long long)fb.gmem_kept,
+                    (unsigned long long)fb.sysmem_demoted,
+                    (unsigned long long)poolH,
+@@ -24706,7 +24721,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ 
+     NMV2DeviceState *constDevSt = needCsBindless
+         ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
+-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
++    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
+     const BOOL needConstsUpload = pipelineJustChanged || (isA750 && needCsBindless);
+ 
+     uint32_t dpWords[16] = {};
+@@ -26577,7 +26592,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ 
+     const BOOL emittedBindless = needVsBindless || needFsBindless;
+     NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
+-    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
++    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
+     if (pipelineJustChanged || (isA750 && emittedBindless)) {
+         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
+             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
+@@ -34210,8 +34225,12 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+     cfg.max_segments = 128u;
+     cfg.chip_id = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+     cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
++    // M3b: the emitter instance the live route (ffi pm4_route_for_chip) uses for this chip: gen8 -> A8XX.
++    const bool gen8 = nm_chip_is_gen8(cfg.chip_id) != 0;
+     NmPm4SegmentedResult res{};
+-    if (nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), asGen, &cfg, &res) != NM_EMIT_OK) {
++    const NmEmitStatus est = gen8 ? nm_pm4_a8xx_emit_batch_inprocess(bytes.data(), bytes.size(), asGen, &cfg, &res)
++                                  : nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), asGen, &cfg, &res);
++    if (est != NM_EMIT_OK) {
+         return NO;
+     }
+     const BOOL ok = (res.word_count > 0u && res.word_count <= maxWords && res.words != nullptr);
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index db5df5f..c0f3544 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -48,6 +48,19 @@
+ #error "nmv2_objc_runtime_test relies on assert(); build without -DNDEBUG"
+ #endif
+ 
++// M3b: the host mock answers the A840 kernel's DeviceInfo when NM_V2_MOCK_DEVICE=a840 (ffi host-mock);
++// identity checks expect that chip's names, every other run the upstream A740 ones.
++static bool nmv2_mock_is_a840(void) {
++    const char *m = getenv("NM_V2_MOCK_DEVICE");
++    return m != nullptr && strcmp(m, "a840") == 0;
++}
++static const char *nmv2_expected_product_name(void) {
++    return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
++}
++static const char *nmv2_expected_family_name(void) {
++    return nmv2_mock_is_a840() ? "Adreno840" : "Adreno740";
++}
++
+ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+ extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
+ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
+@@ -319,12 +332,26 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
+                                                     sampleCount:1];
+     NMV2_CAP_CHECK(sparseSz.width == 0 && sparseSz.height == 0 && sparseSz.depth == 0);
++    // Identity getters name the chip the (mock) kernel reports.
++    NSString *expProduct = [NSString stringWithUTF8String:nmv2_expected_product_name()];
++    NMV2_CAP_CHECK([dev.name rangeOfString:expProduct].location != NSNotFound);
++    auto getString = [&](const char *name) -> NSString * {
++        SEL sel = sel_registerName(name);
++        if (![dev respondsToSelector:sel]) {
++            fprintf(stderr, "FAIL: device does not answer -%s\n", name);
++            ++failures;
++            return nil;
++        }
++        return ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel);
++    };
++    NMV2_CAP_CHECK([getString("productName") isEqualToString:expProduct]);
++    NMV2_CAP_CHECK([getString("familyName") isEqualToString:[NSString stringWithUTF8String:nmv2_expected_family_name()]]);
+ #undef NMV2_CAP_CHECK
+     if (failures != 0) {
+         fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
+         std::abort();
+     }
+-    printf("PASS: device capability getters report Adreno 740 behaviour\n");
++    printf("PASS: device capability getters report %s behaviour\n", nmv2_expected_product_name());
+ }
+ 
+ static void test_residency_set_roundtrip(id<MTLDevice> dev) {
+@@ -2539,7 +2566,9 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
+         assert(uTex != nil && uTex.allocatedSize > 0);
+-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
++        // M3b: gen8 (A840 mock) runs with UBWC off (UBWC 6 not ported): the layout must survive purge / restore.
++        const uint16_t uLayout = nm_v2_host_test_texture_layout(uTex);
++        assert(nmv2_mock_is_a840() ? uLayout != NM_LAYOUT_UBWC_4 : uLayout == NM_LAYOUT_UBWC_4);
+         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+         SEL gaSel = sel_registerName("gpuAddress");
+@@ -2547,7 +2576,7 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+         assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+         assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+-        assert(nm_v2_host_test_texture_layout(uTex) == NM_LAYOUT_UBWC_4);
++        assert(nm_v2_host_test_texture_layout(uTex) == uLayout);
+     }
+ 
+     // 9. r4-fix1 MUST-FIX #6: Buffer child-texture pin blocks purge until child texture deallocates, then re-tracks Volatile.
+@@ -2935,7 +2964,13 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     assert(msTex.sampleCount == 4);
+     assert(msTex.textureType == MTLTextureType2DMultisample);
+     assert(nm_v2_host_test_texture_hw_sample_count(msTex) == 1u);
+-    assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
++    // M3b: gen8 (A840 mock) runs with UBWC off; the 1x backing then has the resolve texture's layout.
++    if (nmv2_mock_is_a840()) {
++        assert(nm_v2_host_test_texture_layout(msTex) != NM_LAYOUT_UBWC_4);
++        assert(nm_v2_host_test_texture_layout(msTex) == nm_v2_host_test_texture_layout(resTex));
++    } else {
++        assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
++    }
+     assert(msTex.allocatedSize == resTex.allocatedSize);
+     // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
+     uint32_t msDw[16]{}, resDw[16]{};
+@@ -3371,7 +3406,7 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
+         NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
+         assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
+         assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
+-        assert([dev.name rangeOfString:@"Qualcomm Adreno 740"].location != NSNotFound);
++        assert([dev.name rangeOfString:[NSString stringWithUTF8String:nmv2_expected_product_name()]].location != NSNotFound);
+         assert(![dev supportsFamily:MTLGPUFamilyApple5]);
+         assert(![dev supportsFamily:MTLGPUFamilyApple7]);
+ 
