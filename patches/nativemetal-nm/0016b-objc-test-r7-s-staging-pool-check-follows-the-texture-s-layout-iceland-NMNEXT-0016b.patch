@@ -1,0 +1,82 @@
+From a7af46d6933e44a9e2ab5ebacd733dcaae62a152 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:34:19 +0200
+Subject: [PATCH] objc test: r7's staging pool check follows the texture's
+ layout (iceland NMNEXT 0016b)
+
+With NM_V2_MOCK_DEVICE=a840 the ObjC runtime test ended in test_r7_single_sample_and_staging_pool at
+"idleBuf0 >= 2" (CI run 47541294351, after patch 0016 let the descriptor check pass). Part C expects two
+pooled staging BOs from one warm-up command buffer: one for an unaligned buffer upload, one for a sub-rect
+texture copy. Both staging paths exist only for UBWC / TILED_6_3 textures. On gen8 the driver allocates without
+UBWC (nm_v2_chip_uses_ubwc4: A7XX only, the A840's UBWC 6 layout math is not ported), so the test's Private 1x
+single-level BGRA8 target is LINEAR there: copyFromBuffer:toTexture: takes the deferred CPU row copy and
+copyFromTexture: one direct blit. No staging BO is made, so none can be idle. The driver is right; the count
+of 2 was an A740 assumption of the test.
+
+The test now reads the textures' layout through the accessor it already uses. A7XX: unchanged (UBWC_4, two
+idle BOs, two pool hits on the second command buffer). Gen8: the layout must be LINEAR and the warm-up must
+make no staging BO. On both, the second command buffer must make no new staging BO, and the shared-texture
+zeroing check that follows runs as before. No driver change.
+
+Not compiled here (the ObjC tests need the macOS SDK): the nm workflow's two ObjC runtime steps are its check.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../tests/nmv2_objc_runtime_test.mm           | 20 +++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index dcd4887..1bf5fee 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3156,6 +3156,10 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     restoreEnv();
+ 
+     // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
++    // The staging BOs belong to tiled / UBWC textures: an unaligned upload is packed into a 64B-pitch staging
++    // BO and A2D-blitted in, a sub-rect copy goes detile -> staging BO -> tile. On gen8 (A840 mock) UBWC is off
++    // (nm_v2_chip_uses_ubwc4), so this Private 1x single-level color target is LINEAR: the upload is a deferred
++    // CPU row copy and the sub-rect copy one direct blit, with no staging BO at all. Both are checked below.
+     MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:256
+                                                                                      height:256
+@@ -3169,6 +3173,12 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
+     assert(uploadBuf != nil);
+ 
++    const uint16_t srcLayout = nm_v2_host_test_texture_layout(srcUbwc);
++    assert(srcLayout == nm_v2_host_test_texture_layout(dstUbwc));
++    assert(nmv2_mock_is_a840() ? srcLayout == NM_LAYOUT_LINEAR : srcLayout == NM_LAYOUT_UBWC_4);
++    uint64_t stageAWarm = 0;
++    nm_v2_host_test_owned_pool_stats(dev, nullptr, nullptr, &stageAWarm, nullptr);
++
+     // Warm-up CB allocates staging BOs (unaligned buffer->UBWC + UBWC sub-rect) and recycles them on drain.
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = [q commandBuffer];
+@@ -3186,7 +3196,11 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     }
+     uint64_t hits0 = 0, misses0 = 0, stageA0 = 0, idleBuf0 = 0;
+     nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &stageA0, &idleBuf0);
+-    assert(idleBuf0 >= 2);
++    if (srcLayout == NM_LAYOUT_LINEAR) {
++        assert(stageA0 == stageAWarm); // linear target: no staging BO was made
++    } else {
++        assert(idleBuf0 >= 2);
++    }
+ 
+     // Second CB with identical staging dimensions MUST reuse both pooled BOs (zero new cold stage allocs!).
+     @autoreleasepool {
+@@ -3205,7 +3219,9 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     }
+     uint64_t hits1 = 0, misses1 = 0, stageA1 = 0, idleBuf1 = 0;
+     nm_v2_host_test_owned_pool_stats(dev, &hits1, &misses1, &stageA1, &idleBuf1);
+-    assert(hits1 >= hits0 + 2);
++    if (srcLayout != NM_LAYOUT_LINEAR) {
++        assert(hits1 >= hits0 + 2);
++    }
+     assert(stageA1 == stageA0);
+ 
+     // Shared linear texture pool hit MUST still zero previous owner's pixels!
+-- 
+2.43.0
+
