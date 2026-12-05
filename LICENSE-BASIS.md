@@ -6,8 +6,8 @@ This note records why the patch series under `patches/nativemetal-nm/` and the `
 ## Why a patch series and not a vendored tree
 
 The job fetches UniXNU/NativeMetal at its public commit `b17c4b77bed15a6de105e2e8712ad1bd095e19e8` and applies
-`patches/nativemetal-nm/0001-0016` with `git am`, as this repository already does for Mesa and AdrenoMetal
-(fixed public commits plus patches). This repository therefore carries only the changes (17 patches: 0001-0016 and 0016b), not the 194
+`patches/nativemetal-nm/0001-0017` with `git am`, as this repository already does for Mesa and AdrenoMetal
+(fixed public commits plus patches). This repository therefore carries only the changes (18 patches: 0001-0017 and 0016b), not the 194
 upstream files, and none of the upstream files that have no licence marking. Patches 0009-0011 (gen8 descriptors and
 emitter fixes, the A840 live route, the ObjC A840 path) add only files with an SPDX MIT line and change files already
 in the series or carrying an SPDX MIT line / an MIT crate licence; register and packet facts in them are cited from
@@ -28,6 +28,12 @@ Patch 0016b (r7's staging pool check follows the texture's layout) changes one f
 `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT line). It is applied after 0016 and before
 0017; it and 0016 change different places of that file, so either order of the two applies. It follows no Mesa /
 Turnip fact: it states what our own driver does on gen8 (no UBWC, so no staging BO for a linear target).
+
+Patch 0017 (the GPU status poll after a failed or timed-out wait, with its tests) changes four files and adds none:
+`objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `NativeMetalV2FFI.h` and `tests/nmv2_objc_runtime_test.mm` (each
+with an SPDX MIT line) and `rust/native-metal-v2-ffi/src/lib.rs` (no SPDX line; its crate declares
+`license.workspace = true`, MIT). It follows no Mesa / Turnip fact: it reads the status record our own kernel
+answers. The table of files without an SPDX line below is unchanged.
 
 The number 0012 was first used on 5 Dec 2026 for a patch that built the bundle without the real-time executors. That
 patch was withdrawn the same day (see ChangeWord below); the number now names the UCHE clean patch.
