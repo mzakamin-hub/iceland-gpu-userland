@@ -20,8 +20,11 @@ LICENSE-BASIS.md.
 
 3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d:
    register headers generated from the freedreno register database, and patches against Mesa,
-   carried in items 1-2. Mesa's freedreno code and register database are MIT-licensed by their
-   respective copyright holders.
+   carried in items 1-2. Patches 0012-0016 follow what Mesa's ir3 compiler and its Turnip driver do
+   on gen8 (cache clean before a CP read, the const-file trim, the branch-stack limit, the A8XX
+   descriptor word layout); they name the Mesa function or file in comments and copy no Mesa text.
+   Mesa's freedreno code and register database are MIT-licensed by their respective copyright
+   holders.
 
 4. ios-on-switch-lmao (https://github.com/brunostjohn/ios-on-switch-lmao), commit 2f29f78ff:
    drivers/TegraGM20BMetal/word_wait.h, which NativeMetal's ChangeWord (RealtimeExecutor wait, in
@@ -29,7 +32,8 @@ LICENSE-BASIS.md.
    "SPDX-License-Identifier: MIT"; it is used here under the MIT licence (text below).
    Copyright (C) 2026 Bruno St John.
 
-Changes in patches 0001-0011 are by the iceland project and are offered under the same MIT terms.
+Changes in patches 0001-0016 are by the iceland project (patch 0001 imports item 2) and are offered
+under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------
 

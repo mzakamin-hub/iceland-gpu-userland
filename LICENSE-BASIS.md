@@ -6,12 +6,26 @@ This note records why the patch series under `patches/nativemetal-nm/` and the `
 ## Why a patch series and not a vendored tree
 
 The job fetches UniXNU/NativeMetal at its public commit `b17c4b77bed15a6de105e2e8712ad1bd095e19e8` and applies
-`patches/nativemetal-nm/0001-0011` with `git am`, as this repository already does for Mesa and AdrenoMetal
-(fixed public commits plus patches). This repository therefore carries only the changes (11 patches), not the 194
+`patches/nativemetal-nm/0001-0016` with `git am`, as this repository already does for Mesa and AdrenoMetal
+(fixed public commits plus patches). This repository therefore carries only the changes (16 patches), not the 194
 upstream files, and none of the upstream files that have no licence marking. Patches 0009-0011 (gen8 descriptors and
 emitter fixes, the A840 live route, the ObjC A840 path) add only files with an SPDX MIT line and change files already
 in the series or carrying an SPDX MIT line / an MIT crate licence; register and packet facts in them are cited from
 Mesa / Turnip (MIT), and they reuse Elden's MIT `pm4-a830` packers already carried by patch 0001.
+
+Patches 0012-0016 change 12 files and add 1; every one of the 13 carries an SPDX MIT line, so the table of files
+without an SPDX line below is unchanged:
+
+| Patch | What | Files | Mesa / Turnip fact it follows (named in comments, no text copied) |
+|---|---|---|---|
+| 0012 | gen8 cleans UCHE with CACHE_CLEAN, and before a CP read | `cpp/pm4-a740/src/emitter.cpp`, `ib_writer.cpp` | the event Turnip emits for the same barrier on this chip |
+| 0013 | CP_WAIT_FOR_ME before CP_MEMCPY | `cpp/pm4-a740/src/emitter.cpp` | packet ordering, measured on the device |
+| 0014 | trim the shared VS + FS const file | `cpp/air-to-nir/` (5 files), `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | `ir3_trim_constlen`, `key.safe_constlen` |
+| 0015 | accept ir3 branchstack 64, name the refusing check | `cpp/pm4-a740/` (5 files), `cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp` (new) | `ir3_shader_branchstack_hw` (maximum 64, 7-bit field) |
+| 0016 | the host test compares the gen8 texture descriptor at its own words (test only) | `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` | `a8xx_descriptors.xml`: the VA is words 0 / 1 of `A8XX_TEX_MEMOBJ` |
+
+The number 0012 was first used on 5 Dec 2026 for a patch that built the bundle without the real-time executors. That
+patch was withdrawn the same day (see ChangeWord below); the number now names the UCHE clean patch.
 
 ## UniXNU/NativeMetal at b17c4b77be
 
@@ -68,8 +82,8 @@ GPL-2.0-or-later OR LGPL-3.0-or-later, line 30-31), and Elden's patch `0001-free
   other files keep the licences their file headers state.
 - Basis taken (owner decision, 5 Dec 2026): the file's own SPDX MIT line, the per-file statement of its author. The
   code is built from upstream NativeMetal at the pin; this repository carries none of its text. Credit: `NOTICE` item 4.
-- If the author states otherwise, the bundle is rebuilt without the executors (an off switch as in the withdrawn
-  patch 0012) until the owner decides.
+- If the author states otherwise, the bundle is rebuilt without the executors (an off switch as in the first,
+  withdrawn patch 0012) until the owner decides.
 
 ## Left out of the series (present on the source branch, not published)
 
