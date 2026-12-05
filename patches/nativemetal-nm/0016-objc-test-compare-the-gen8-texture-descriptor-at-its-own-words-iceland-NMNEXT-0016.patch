@@ -1,0 +1,51 @@
+From 51ae92dee480328424c847948d1f491c94ab177e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:52:52 +0200
+Subject: [PATCH] objc test: compare the gen8 texture descriptor at its own
+ words in r7 (iceland NMNEXT 0016)
+
+test_r7_single_sample_and_staging_pool checks that a 4x-declared, 1x-backed
+texture packs the same descriptor as its resolve texture "aside from the VA"
+by comparing words 0..2. That is the A6XX_TEX_MEMOBJ layout (format, size,
+type in words 0..2, the VA in words 4 / 5). In the A8XX_TEX_MEMOBJ layout
+(Mesa a8xx_descriptors.xml, fd6_view.cc for CHIP >= A8XX) the VA comes
+first: BASE_LO is word 0 and BASE_HI is bits 0..16 of word 1. Two textures
+never share a VA, so with NM_V2_MOCK_DEVICE=a840 the assertion failed and
+aborted the run before the tests that follow it.
+
+The packer is right (host probe: words 2..7 of the two descriptors are
+identical for the A840, only the two VA words differ). The test now
+compares, for the A840 mock, TYPE + DEPTH (word 1 without BASE_HI),
+WIDTH / HEIGHT / SAMPLES (word 2, SAMPLES = MSAA_ONE) and FMT / SWAP /
+swizzle (word 3). The A740 comparison is unchanged.
+
+Test only: no driver code changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../tests/nmv2_objc_runtime_test.mm                  | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index c0f3544..dcd4887 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2976,7 +2976,17 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     uint32_t msDw[16]{}, resDw[16]{};
+     assert(nm_v2_host_test_texture_pack_a740_desc(msTex, msDw));
+     assert(nm_v2_host_test_texture_pack_a740_desc(resTex, resDw));
+-    assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
++    if (nmv2_mock_is_a840()) {
++        // gen8 (A8XX_TEX_MEMOBJ, Mesa a8xx_descriptors.xml): the VA is in words 0 / 1 (BASE_LO, then BASE_HI in
++        // bits 0..16 of word 1), where the A6XX layout has format / size / type; two textures never share those.
++        // Compare what the A6XX check compares, at its gen8 place: TYPE + DEPTH (word 1 without BASE_HI),
++        // WIDTH / HEIGHT / SAMPLES (word 2, SAMPLES in bits 30..31 = MSAA_ONE), FMT / SWAP / swizzle (word 3).
++        assert((msDw[1] & ~0x0001ffffu) == (resDw[1] & ~0x0001ffffu));
++        assert(msDw[2] == resDw[2] && msDw[3] == resDw[3]);
++        assert((msDw[2] >> 30) == 0u);
++    } else {
++        assert(msDw[0] == resDw[0] && msDw[1] == resDw[1] && msDw[2] == resDw[2]);
++    }
+ 
+     // Guardrail 2a: Direct-render Clear + MultisampleResolve (no deferred blit needed, 0 msaa_gmem).
+     {

@@ -345,7 +345,9 @@ jobs:
       - name: ObjC host runtime tests, NM_V2_MOCK_DEVICE=a840
         # Diagnostic: the series makes the identity / UBWC asserts chip-aware and routes the A840 through the A8XX
         # emitter; any remaining A740-only assertion is reported here without failing the job (the A740 run above
-        # is the gate) until this run has passed once.
+        # is the gate) until this run has passed once. Up to patch 0015 it stopped in test_r7 (exit 134): the
+        # test compared descriptor words 0..2, which hold the VA in the gen8 layout. Patch 0016 compares the gen8
+        # words; when a run of this step ends "exit 0", delete the continue-on-error line below.
         if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10
