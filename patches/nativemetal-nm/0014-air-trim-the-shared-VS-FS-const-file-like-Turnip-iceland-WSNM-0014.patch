@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:00:01 +0200
+Subject: [PATCH] air: trim the shared VS+FS const file like Turnip (iceland
+ WSNM 0014)
+
+On the A840 every WindowServer render pipeline failed with
+"VS/FS AIR linkage failed (status=-13, vs=<CoreAnimation VS>,
+fs=<CoreAnimation FS>)" and CoreAnimation aborted. -13 is not a varying
+mismatch: nm_air_link_vs_fs() returns NM_AIR_ERR_IR3_COMPILE_FAILED only
+when the VS and FS const files together exceed max_const_pipeline (512
+vec4s). Each stage is compiled alone, and ir3 lets UBO push and the
+preamble fill up to 512 vec4s in either stage; that fragment shader alone
+uses 508..512, its vertex shader 20 (host compile, chip 0x44050a31).
+
+Mesa solves this per pipeline: ir3_trim_constlen() picks the stages to
+trim and Turnip rebuilds them with key.safe_constlen, which caps the
+stage at max_const_safe (100). Do the same:
+
+- NM_AIR_FLAG_SAFE_CONSTLEN sets ir3_shader_key.safe_constlen; it is a
+  semantic flag, so it is part of the AIR cache key
+- nm_air_link_trim_constlen() returns the stages to trim, chosen as
+  trim_constlens() does (largest first, a tie trims the FS)
+- newRenderPipelineStateWithDescriptor: recompiles the trimmed stage(s)
+  with the flag before the pipeline key is hashed and logs
+  nmv2-constlen-trim (at most 16 times)
+- a link failure now names both const lengths
+
+Host check: the fragment shader with the flag compiles to 100 vec4s and
+the pair links (status 0, stride 27, 7 VS outputs).
+
+Source: method from Mesa 85fda3b ir3_shader.c ir3_trim_constlen(),
+ir3_compiler.c const limits, Turnip tu_pipeline.cc / tu_shader.cc (MIT).
+Licence: MIT (this patch); NativeMetal MIT.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir.hpp         |  1 +
+ .../include/air_to_nir/air_to_nir_cabi.h      | 15 +++++
+ cpp/air-to-nir/src/air_cache.cpp              |  2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 38 +++++++++--
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  3 +
+ .../NativeAdrenoMetalV2.mm                    | 64 +++++++++++++++++--
+ 6 files changed, 112 insertions(+), 11 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index d549d64..77d548e 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -51,6 +51,7 @@ struct LoweringOptions {
+     bool tier2_argbuf = false;
+     bool capture_nir = false;
+     bool capture_disasm = false;
++    bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
+     uint32_t raster_sample_count = 1u;
+     uint32_t local_size_override[3] = {0, 0, 0};
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index bd1ac92..984e23e 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -61,6 +61,13 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
++    NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
++};
++
++/* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
++enum NmAirTrimStages {
++    NM_AIR_TRIM_VS = 1u << 0,
++    NM_AIR_TRIM_FS = 1u << 1,
+ };
+ 
+ enum NmAirReflectionFlags {
+@@ -549,6 +556,14 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+                               NmAirVsFsLinkage *out_link);
+ 
++/* VS + FS share one const file of max_const_pipeline (512) vec4s, but each stage is compiled alone and may fill
++ * up to 512 by itself, so nm_air_link_vs_fs() returns NM_AIR_ERR_IR3_COMPILE_FAILED when the sum is too big.
++ * Returns the NmAirTrimStages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN, chosen the way Mesa ir3_trim_constlen()
++ * / trim_constlens() does (largest stage first, a tie trims the FS), or 0 if the pair already fits.
++ * fs may be NULL (no fragment stage). */
++uint32_t    nm_air_link_trim_constlen(const NmAirReflection *vs,
++                                      const NmAirReflection *fs);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index e46c179..d7d9884 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -32,7 +32,7 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 9183e98..4b4af36 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -63,7 +63,7 @@ uint32_t last_bit_u32(uint32_t mask) {
+ constexpr uint32_t kHarvestSemanticFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
+ 
+ std::mutex g_fc_harvest_mu;
+ std::unordered_set<std::string> g_fc_harvest_seen;
+@@ -1151,6 +1151,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
++    lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+         ? 1u
+         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
+@@ -1752,6 +1753,34 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
+     std::memset(shader, 0, sizeof(*shader));
+ }
+ 
++// Mesa ir3_compiler.c (gen >= 6, every A7XX / A8XX incl. A840): VS and FS share max_const_pipeline vec4s,
++// and a stage compiled with key.safe_constlen stays within max_const_safe.
++static constexpr uint32_t kNmAirMaxConstPipeline = 512u;
++static constexpr uint32_t kNmAirMaxConstSafe = 100u;
++
++// Effective per-stage CONSTLEN as programmed (4-vec4 aligned; VS >= 8, FS >= 4 vec4s).
++static uint32_t nm_air_eff_constlen(const NmAirReflection *r, bool is_vs) {
++    if (!r) return 0u;
++    return std::max<uint32_t>(is_vs ? 8u : 4u, (r->constlen_vec4s + 3u) & ~3u);
++}
++
++uint32_t nm_air_link_trim_constlen(const NmAirReflection *vs, const NmAirReflection *fs) {
++    if (!vs) return 0u;
++    // Mesa ir3_shader.c trim_constlens(VERTEX..FRAGMENT, max_const_pipeline, max_const_safe), as Turnip
++    // tu_pipeline.cc runs it through ir3_trim_constlen() before choosing key.safe_constlen per stage.
++    uint32_t cl[2] = {nm_air_eff_constlen(vs, true), nm_air_eff_constlen(fs, false)};
++    uint32_t total = cl[0] + cl[1];
++    uint32_t trimmed = 0u;
++    while (total > kNmAirMaxConstPipeline) {
++        const uint32_t s = (cl[1] >= cl[0]) ? 1u : 0u; // ">=" over VS then FS: a tie trims the FS
++        if (cl[s] <= kNmAirMaxConstSafe) break;         // nothing left to trim (Mesa asserts here)
++        trimmed |= (s == 0u) ? NM_AIR_TRIM_VS : NM_AIR_TRIM_FS;
++        total = total - cl[s] + kNmAirMaxConstSafe;
++        cl[s] = kNmAirMaxConstSafe;
++    }
++    return trimmed;
++}
++
+ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+                               NmAirVsFsLinkage *out_link) {
+@@ -1772,10 +1801,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+     out_link->num_nonpos_var = fs ? fs->total_in : 0u;
+ 
+     // A740 combined VS+FS constant file budget check (max_const_pipeline = 512 vec4s, 4-vec4 aligned).
++    // Callers recompile the stages nm_air_link_trim_constlen() names with NM_AIR_FLAG_SAFE_CONSTLEN first.
+     {
+-        const uint32_t eff_vs_cl = std::max<uint32_t>(8u, (vs->constlen_vec4s + 3u) & ~3u);
+-        const uint32_t eff_fs_cl = fs ? std::max<uint32_t>(4u, (fs->constlen_vec4s + 3u) & ~3u) : 0u;
+-        if (eff_vs_cl + eff_fs_cl > 512u) {
++        const uint32_t eff_vs_cl = nm_air_eff_constlen(vs, true);
++        const uint32_t eff_fs_cl = nm_air_eff_constlen(fs, false);
++        if (eff_vs_cl + eff_fs_cl > kNmAirMaxConstPipeline) {
+             return NM_AIR_ERR_IR3_COMPILE_FAILED;
+         }
+     }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index bef6766..4fc4311 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -710,6 +710,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     }
+ 
+     struct ir3_shader_key key{};
++    // Turnip tu_shader.cc: a stage that ir3_trim_constlen() trims is rebuilt with key.safe_constlen, which caps
++    // UBO push and preamble const space at max_const_safe (ir3_max_const / ir3_const_state_get_free_space).
++    key.safe_constlen = opts.safe_constlen ? 1u : 0u;
+     struct ir3_shader_variant *v =
+         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index faa7552..f565823 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14919,7 +14919,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                                           NSError **error,
+                                           uint32_t rasterSampleCount = 1u,
+                                           NSArray *preloadedLibraries = nil,
+-                                          const uint32_t *localSizeOverride = nullptr) {
++                                          const uint32_t *localSizeOverride = nullptr,
++                                          uint32_t extraAirFlags = 0u) {
+     if (outDeferred) *outDeferred = NO;
+     if (fn && ![fn _ensureGlirCompiled:error]) {
+         return NO;
+@@ -14954,6 +14955,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
+         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
+         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
++            extraAirFlags == 0u &&
+             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
+             return YES;
+         }
+@@ -15002,7 +15004,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+             req.function_name = bundle.internNS(entrySym);
+         }
+-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
++        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
+         const BOOL singleSampleMode = nm_v2_single_sample_enabled();
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+@@ -32739,11 +32741,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             return nil;
+         }
+     }
++    uint32_t fsCompileSamples = 1u;
+     if (!synthesizedEmptyDepthFs) {
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+         const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
++            fsCompileSamples = pipelineSamples;
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+             if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
+                                                NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
+@@ -32766,6 +32770,51 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             }
+         }
+     }
++    // iceland 0014: VS and FS share one const file (Mesa max_const_pipeline = 512 vec4s), but each stage is
++    // compiled alone and ir3 lets UBO push + preamble fill up to 512 vec4s in either. CoreAnimation's
++    // one fragment shader alone reaches 508..512, so nm_air_link_vs_fs() returned -13 for every WindowServer
++    // pipeline. Turnip trims with ir3_trim_constlen() and rebuilds the trimmed stage with key.safe_constlen
++    // (tu_pipeline.cc / tu_shader.cc); do the same here, before the pipeline cache key is hashed.
++    if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
++        NmAirReflection noFsRefl{};
++        noFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
++        const NmAirReflection *fsTrimRefl = fsFn->_hasAirCompiled ? &fsFn->_airCompiled.reflection : &noFsRefl;
++        const uint32_t vsCl0 = vsFn->_airCompiled.reflection.constlen_vec4s;
++        const uint32_t fsCl0 = fsTrimRefl->constlen_vec4s;
++        const uint32_t trim = nm_air_link_trim_constlen(&vsFn->_airCompiled.reflection, fsTrimRefl);
++        if ((trim & NM_AIR_TRIM_VS) != 0u && vsHasAirSource) {
++            NMV2Function *safeVs = nm_v2_clone_function_for_compile(vsFn);
++            if (!nm_v2_compile_air_function_ex(st, safeVs, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
++                                               error, 1u, vsPreloaded, nullptr, NM_AIR_FLAG_SAFE_CONSTLEN)) {
++                nm_v2_diag_logf("newRenderPipelineState -> nil (vs safe-constlen compile failed vs=%s err=%s)",
++                                vsFn->_name.UTF8String ?: "",
++                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++                return nil;
++            }
++            vsFn = safeVs;
++        }
++        if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
++            NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
++            if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
++                                               error, fsCompileSamples, fsPreloaded, nullptr,
++                                               NM_AIR_FLAG_SAFE_CONSTLEN)) {
++                nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
++                                fsFn->_name.UTF8String ?: "",
++                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++                return nil;
++            }
++            fsFn = safeFs;
++        }
++        if (trim != 0u) {
++            static std::atomic<uint32_t> sConstlenTrimLogs{0};
++            if (sConstlenTrimLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
++                os_log(nm_v2_os_log(), "nmv2-constlen-trim vs=%{public}s %u->%u fs=%{public}s %u->%u trim=0x%x",
++                       vsFn->_name.UTF8String ?: "", vsCl0, vsFn->_airCompiled.reflection.constlen_vec4s,
++                       fsFn->_name.UTF8String ?: "", fsCl0,
++                       fsFn->_hasAirCompiled ? fsFn->_airCompiled.reflection.constlen_vec4s : 0u, trim);
++            }
++        }
++    }
+ #else
+     (void)synthesizedEmptyDepthFs;
+     if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
+@@ -33274,15 +33323,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
+         if (linkSt != NM_AIR_OK) {
+             // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
+-            nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s",
+-                            (int)linkSt, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
++            // 0014: name the const file sizes too; -13 here is the shared VS+FS const budget, not a varying.
++            const uint32_t vsCl = vsFn->_airCompiled.reflection.constlen_vec4s;
++            const uint32_t fsCl = fsReflPtr->constlen_vec4s;
++            nm_v2_diag_logf("nm_air_link_vs_fs FAILED status=%d vs=%s fs=%s vs_cl=%u fs_cl=%u",
++                            (int)linkSt, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "", vsCl, fsCl);
+             nm_v2_resource_destroy(st->_dev, vsInfo.token_id, vsInfo.token_generation, vsInfo.token_kind, vsInfo.token_flags);
+             nm_v2_resource_destroy(st->_dev, fsInfo.token_id, fsInfo.token_generation, fsInfo.token_kind, fsInfo.token_flags);
+             if (error) {
+                 *error = nm_make_error(
+                     NM_V2_ERR_UNSUPPORTED,
+-                    [NSString stringWithFormat:@"VS/FS AIR linkage failed (status=%d, vs=%@, fs=%@)",
+-                                               (int)linkSt, vsFn->_name ?: @"", fsFn->_name ?: @""]);
++                    [NSString stringWithFormat:@"VS/FS AIR linkage failed (status=%d, vs=%@, fs=%@, vs_cl=%u, fs_cl=%u)",
++                                               (int)linkSt, vsFn->_name ?: @"", fsFn->_name ?: @"", vsCl, fsCl]);
+             }
+             return nil;
+         }
+-- 
+2.43.0
+
