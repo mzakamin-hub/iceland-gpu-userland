@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 05:43:33 +0200
+Subject: [PATCH] pm4: CP_WAIT_FOR_ME before CP_MEMCPY (iceland M5 0013)
+
+On the A840 a compute dispatch followed by a buffer copy in one submission
+copied ~1400 words the dispatch had not yet written (CP_MEMCPY read the
+start of the source while the CS was still running), with or without 0012.
+A CP_WAIT_FOR_ME after the WFI before CP_MEMCPY makes the CP drain first.
+Tested under Arch drm/msm (iceland m4kit3b v2): 0 bad words in cs_copy1,
+cs_copy1_bar, cs_copyN, cs_copyN_bar, cs_copy1_split; NM == Turnip.
+
+Licence: MIT.
+---
+ cpp/pm4-a740/src/emitter.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3100780..331c58c 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4467,7 +4467,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         (ci + 1u < hdr.command_count) &&
+                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
+                     if (!prev_is_cp_copy) {
+-                        st = writer.ensure_budget(32, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
++                        st = writer.ensure_budget(40, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
+@@ -4478,6 +4478,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (st != NM_EMIT_OK) return st;
+                         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+                         if (st != NM_EMIT_OK) return st;
++                        // M5 (0013): CP_WAIT_FOR_ME after the WFI, so the CP has drained everything queued before it
++                        // (no read-ahead of the copy source) before CP_MEMCPY starts; iceland m4kit3b v2 on the A840.
++                        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++                        if (st != NM_EMIT_OK) return st;
+                         st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                         if (st != NM_EMIT_OK) return st;
+                     }
+-- 
+2.43.0
+
