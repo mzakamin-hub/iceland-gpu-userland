@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 16:57:47 +0200
-Subject: [PATCH 7/8] plan/ffi/backends: chip-profile routing of A740
+Subject: [PATCH 07/22] plan/ffi/backends: chip-profile routing of A740
  constants; gen8 UBWC off; A840 host mock
 
 - metal-plan: tile alignment per chip (tile_align_for_chip), crate doc lists A740 / A750 / A840;
@@ -19,11 +19,13 @@ Tests: A840 mock open (no status page / manifest / flex), UBWC refused, 0x44050a
 refused, device info, Method 5 commit, cache-key separation, batch flags.
 sheng: nothing (A740 only upstream).
 
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index cb11113..202221c 100644
+index 48d33d6..6ea3685 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2467,6 +2467,12 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+@@ -2469,6 +2469,12 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
  static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
      return nm_v2_is_window_server_proc() ? 256u : 128u;
  }
@@ -36,7 +38,7 @@ index cb11113..202221c 100644
  static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
  }
-@@ -29200,6 +29206,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -29954,6 +29960,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -350,10 +352,10 @@ index a42c2ec..739cf7f 100644
  //! Enforces Contract 1: depends ONLY on `native-metal-schema` — zero Linux, XNU, Mesa,
  //! Vulkan, `m2v`, ObjC, or C++ dependencies.
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index d550384..b49effa 100644
+index 6da78de..844f60e 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -531,15 +531,27 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+@@ -563,15 +563,27 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
      | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
      | native_metal_schema::batch_flags::ALLOW_UBWC;
  
@@ -383,7 +385,7 @@ index d550384..b49effa 100644
          };
          // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
          // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
-@@ -560,7 +572,8 @@ impl DeviceInner {
+@@ -592,7 +604,8 @@ impl DeviceInner {
      /// Returns a frozen (or abandoned) plan to the pool.
      fn checkin_plan(&mut self, mut plan: CommandPlan) {
          if self.plan_pool.len() < MAX_POOLED_PLANS {
@@ -393,7 +395,7 @@ index d550384..b49effa 100644
              self.plan_pool.push(plan);
          }
      }
-@@ -1019,7 +1032,9 @@ pub extern "C" fn nm_v2_device_create(
+@@ -1051,7 +1064,9 @@ pub extern "C" fn nm_v2_device_create(
          #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
          let transport = {
              let _ = accelerator_port;
@@ -404,7 +406,7 @@ index d550384..b49effa 100644
          };
  
          let backend = match XnuAdrenoBackend::new(transport, 1) {
-@@ -1095,10 +1110,14 @@ pub extern "C" fn nm_v2_device_get_info(
+@@ -1127,10 +1142,14 @@ pub extern "C" fn nm_v2_device_get_info(
          };
          let di = g.backend.device_info();
          let params = g.backend.params();
@@ -421,7 +423,7 @@ index d550384..b49effa 100644
                  gpu_core_count: 8,
                  owned_coherent: u32::from(g.backend.owned_is_coherent()),
                  va_start: di.va_start,
-@@ -4881,8 +4900,18 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
+@@ -5049,8 +5068,18 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
          } else {
              Vec::new()
          };
@@ -441,7 +443,7 @@ index d550384..b49effa 100644
              compiler_rev: rev_str.to_string(),
              shader_abi,
              shader_content_hash: sh,
-@@ -7314,9 +7343,7 @@ fn batch_commit_impl(
+@@ -7484,9 +7513,7 @@ fn batch_commit_impl(
              next_id,
              BackendKind::XnuAdreno,
              0,
@@ -452,7 +454,7 @@ index d550384..b49effa 100644
          );
          replacement.set_ib_limits(
              DESKTOP_MAX_DWORDS_PER_IB,
-@@ -8687,6 +8714,57 @@ mod tests {
+@@ -8887,6 +8914,57 @@ mod tests {
          nm_v2_device_destroy(dev);
      }
  

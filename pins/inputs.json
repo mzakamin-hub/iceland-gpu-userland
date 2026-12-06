@@ -17,6 +17,17 @@
     "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
     "patches": "unixnu/scripts/data/adreno-compiler-inputs.json"
   },
+  "mesa_nm": {
+    "note": "the nm job only (NativeMetal): Mesa staging/26.3 at base, plus the series, gives tree; pin is the name of that tree in NativeMetal's revision strings (the commit id this project's branch mesa-iceland-nm had before the patch authors were restored; only SERIES.md differs from it; not on the mirror)",
+    "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
+    "base_ref": "upstream/staging/26.3",
+    "base": "64d51cb791a6b34f1eea277bf64fda9483cee065",
+    "series": "patches/mesa-iceland-nm",
+    "series_patches": 103,
+    "series_sha256": "facb726b85287d897fcd4c3a5800c7b7072ea97b3d37f2dbaa6fff0ab539e153",
+    "tree": "e4b224fa378a7fa103e9e35308462ae13344e999",
+    "pin": "8f28923772f1f1909f2c84eb42feb0889d95392d"
+  },
   "translator": {
     "repository": "https://github.com/steelbrain/metal2vulkan",
     "commit": "555b13d57e09bff70996a88cff64f1275256d5cf"

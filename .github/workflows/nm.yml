@@ -1,7 +1,9 @@
 name: NativeMetal A8XX (nm, macOS 27, arm64e)
 
-# NMPREP P5 (4 Dec), M3b (5 Dec: patches 0009-0011, A8XX host tests): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
-# (patches/nativemetal-nm: Elden's MIT A830 gen8 delta and our A840 work), built into NMAdrenoMetal.bundle for
+# NMPREP P5 (4 Dec), M3b (5 Dec: patches 0009-0011, A8XX host tests), NMRB (6 Dec: NativeMetal f884d7e, the Mesa pin on
+# Mesa's stable line): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
+# (patches/nativemetal-nm: Elden's MIT A830 gen8 delta and our A840 work), and Mesa staging/26.3 at a fixed public
+# commit plus patches/mesa-iceland-nm (Mesa's own gen8 changes), built into NMAdrenoMetal.bundle for
 # arm64e-apple-macos27.0. Its own workflow file, job and concurrency group: the gpu-userland, userland and
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
@@ -47,7 +49,7 @@ jobs:
     timeout-minutes: 60
     env:
       NM_REPO: https://github.com/UniXNU/NativeMetal.git
-      NM_COMMIT: b17c4b77bed15a6de105e2e8712ad1bd095e19e8
+      NM_COMMIT: f884d7ea60213e366d6b3da4d3427ac151b41ad2
       TARGET: arm64e-apple-macos27.0
       RUST: 1.98.0
       # Mesa: compiler / ISA / util static libraries only; no Vulkan, no Gallium, no LLVM.
@@ -81,16 +83,26 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -9
+          git -C nm log --oneline -23
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
-          mesa_url=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['mesa']['mirror'])")
-          mesa=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['mesa']['commit'])")
-          # NativeMetal's generated registers and its Mesa patches are made against this same commit.
-          grep -q "$mesa" nm/cpp/pm4-a740/README.md || { echo "::error::Mesa pin $mesa is not NativeMetal's"; exit 1; }
-          echo "MESA_COMMIT=$mesa" >> "$GITHUB_ENV"
-          git init -q mesa && git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa" && git -C mesa checkout -q FETCH_HEAD
+          # Mesa for NativeMetal (pins/inputs.json mesa_nm): the public base commit of Mesa's staging/26.3 plus
+          # patches/mesa-iceland-nm. The series is checked by its SHA-256 before, and the result by its Git tree after.
+          pin() { python3 -c "import json,sys;print(json.load(open('pins/inputs.json'))['mesa_nm'][sys.argv[1]])" "$1"; }
+          mesa_url=$(pin mirror); mesa_base=$(pin base); mesa_tree=$(pin tree); mesa_pin=$(pin pin)
+          # NativeMetal's compiler revision string names the Mesa its generated registers and Mesa patches are made for.
+          grep -q "mesa-$mesa_pin" nm/cpp/compiler-shim/src/compiler_shim.cpp \
+            || { echo "::error::Mesa pin $mesa_pin is not NativeMetal's"; exit 1; }
+          got=$(cd patches/mesa-iceland-nm && export LC_ALL=C && cat ./*.patch | shasum -a 256 | cut -d' ' -f1)
+          [ "$got" = "$(pin series_sha256)" ] || { echo "::error::patches/mesa-iceland-nm is $got"; exit 1; }
+          git init -q mesa && git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa_base" && git -C mesa checkout -q FETCH_HEAD
+          [ "$(git -C mesa rev-parse HEAD)" = "$mesa_base" ]
+          git -C mesa -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/mesa-iceland-nm/*.patch
+          got=$(git -C mesa rev-parse 'HEAD^{tree}')
+          [ "$got" = "$mesa_tree" ] || { echo "::error::Mesa tree is $got, pinned $mesa_tree"; exit 1; }
+          echo "Mesa: $mesa_base + $(git -C mesa rev-list --count "$mesa_base"..HEAD) patches = tree $got"
+          echo "MESA_COMMIT=$mesa_tree" >> "$GITHUB_ENV"
           for p in nm/patches/000*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
 
       - name: Mesa cache key
@@ -345,9 +357,9 @@ jobs:
       - name: ObjC host runtime tests, NM_V2_MOCK_DEVICE=a840
         # Diagnostic: the series makes the identity / UBWC asserts chip-aware and routes the A840 through the A8XX
         # emitter; any remaining A740-only assertion is reported here without failing the job (the A740 run above
-        # is the gate) until this run has passed once. Up to patch 0015 it stopped in test_r7 (exit 134): the
-        # test compared descriptor words 0..2, which hold the VA in the gen8 layout. Patch 0016 compares the gen8
-        # words; when a run of this step ends "exit 0", delete the continue-on-error line below.
+        # is the gate) until this run has passed once. It used to stop in test_r7 (exit 134): the test compared
+        # descriptor words 0..2, which hold the VA in the gen8 layout. Patches 0020 and 0021 make r7 follow the gen8
+        # layout; when a run of this step ends "exit 0", delete the continue-on-error line below.
         if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 10

@@ -1,0 +1,2437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:57:26 +0200
+Subject: [PATCH 14/22] mesa pin: move to mesa-iceland-nm (staging/26.3 + gen8
+ series)
+
+The Mesa pin moves from 85fda3b36405 to 8f28923772f1, the head of the
+project's mesa-iceland-nm branch: upstream staging/26.3 (64d51cb791a6,
+26.3.1) plus the gen8 (A8XX / Adreno 840) series the Linux build of the
+same hardware uses (list with sources: SERIES.md in that branch).
+
+- cpp/pm4-a740/third_party/mesa-registers: XML, gen_header.py and
+  freedreno_pm4.h from the new pin; the 14 generated headers are
+  regenerated (tools/verify_mesa_pin.py: bit-exact), manifests/mesa_pin.json
+  rewritten (new mesa_branch / mesa_base keys).
+- API changes of the new pin: CP_REG_TO_MEM_0 field _64b is now is_64b
+  (emitter.cpp); nir_intrinsic_store_global_ir3 is now
+  nir_intrinsic_store_global_offset (ir3_pipeline.cpp).
+- patches/: 0002 (array_to_ssa chained phis) is part of the pin and is
+  removed; 0003 loses the load_global_ir3 case (the intrinsic is gone);
+  0004 follows ir3_disk_cache.c -> ir3_disk_cache.cpp.
+- compiler / cache revision strings and the host-build tool follow the pin.
+
+Mesa is MIT (Copyright Mesa contributors).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 9a2d479..c659a9d 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -19,7 +19,7 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index bef6766..b4831db 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -63,7 +63,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+                     case nir_intrinsic_ssbo_atomic:
+                     case nir_intrinsic_ssbo_atomic_swap:
+                     case nir_intrinsic_store_global:
+-                    case nir_intrinsic_store_global_ir3:
++                    case nir_intrinsic_store_global_offset:  // was store_global_ir3 before the 26.3 pin
+                     case nir_intrinsic_global_atomic:
+                     case nir_intrinsic_global_atomic_swap:
+                     case nir_intrinsic_image_store:
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 80a77b5..472e942 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1639,7 +1639,7 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+     }
+ 
+     if (std::strcmp(nm_air_compiler_revision(),
+-                    "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
++                    "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d") != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/cpp/air-to-nir/tools/precompile_corpus.py b/cpp/air-to-nir/tools/precompile_corpus.py
+index b9ed002..079534b 100644
+--- a/cpp/air-to-nir/tools/precompile_corpus.py
++++ b/cpp/air-to-nir/tools/precompile_corpus.py
+@@ -27,7 +27,7 @@ def find_mesa_host(mesa_src, mesa_build):
+     cands = [
+         (os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", ".cache", "mesa-work")),
+          os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", "build", "mesa-tu"))),
+-        ("/tmp/mesa-host-85fda3b36405/src", "/tmp/mesa-host-85fda3b36405/build"),
++        ("/tmp/mesa-host-8f28923772f1/src", "/tmp/mesa-host-8f28923772f1/build"),
+     ]
+     for cand_src, cand_bld in cands:
+         if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
+diff --git a/cpp/air-to-nir/tools/run_air_tests.py b/cpp/air-to-nir/tools/run_air_tests.py
+index f984329..0546d1b 100644
+--- a/cpp/air-to-nir/tools/run_air_tests.py
++++ b/cpp/air-to-nir/tools/run_air_tests.py
+@@ -17,8 +17,8 @@ IR3_DISASM = os.path.join(GOLDEN_DIR, "tools", "ir3-disasm")
+ def find_mesa_host(mesa_src, mesa_build):
+     if mesa_src and mesa_build and os.path.isfile(os.path.join(mesa_build, "src/compiler/nir/libnir.a")):
+         return mesa_src, mesa_build
+-    cand_src = "/tmp/mesa-host-85fda3b36405/src"
+-    cand_bld = "/tmp/mesa-host-85fda3b36405/build"
++    cand_src = "/tmp/mesa-host-8f28923772f1/src"
++    cand_bld = "/tmp/mesa-host-8f28923772f1/build"
+     if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
+         return cand_src, cand_bld
+     return None, None
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index ef7b83a..3ac0971 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
+ 
+ namespace {
+ 
+-constexpr const char *kCompilerRev = "mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++constexpr const char *kCompilerRev = "mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ 
+ // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+ void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+diff --git a/cpp/compiler-shim/tests/compiler_shim_test.cpp b/cpp/compiler-shim/tests/compiler_shim_test.cpp
+index 01ca0f9..2fee4b0 100644
+--- a/cpp/compiler-shim/tests/compiler_shim_test.cpp
++++ b/cpp/compiler-shim/tests/compiler_shim_test.cpp
+@@ -31,7 +31,7 @@ void test_context_and_negative_gates() {
+ 
+     assert(nm_compiler_create(NM_ADRENO740_CHIP_ID, &ctx) == NM_COMPILER_OK);
+     assert(ctx != nullptr);
+-    assert(std::strstr(nm_compiler_revision(), "85fda3b36405") != nullptr);
++    assert(std::strstr(nm_compiler_revision(), "8f28923772f1") != nullptr);
+ 
+     // 1. Contract 7: Missing linked function MUST error explicitly (never stubbed!)
+     const uint32_t valid_spirv_hdr[5] = {NM_SPIRV_MAGIC, 0x00010500u, 0, 1, 0};
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 815cc46..476521d 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5792,7 +5792,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const auto r2m0 = CP_REG_TO_MEM_0(
+                     .reg = nm::kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
+                     .cnt = 2,
+-                    ._64b = true,
++                    .is_64b = true,
+                 );
+                 const uint32_t pkt[3] = {
+                     static_cast<uint32_t>(r2m0.value),
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+index 67fe01c..bdd00a6 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+@@ -312,7 +312,25 @@ struct A8XX_CP_SCRATCH_PIPE_REG {
+ 
+ #define A8XX_CP_SCRATCH_PIPE_REG(__i, ...) pack_A8XX_CP_SCRATCH_PIPE_REG(__i, __struct_cast(A8XX_CP_SCRATCH_PIPE_REG) { __VA_ARGS__ })
+ 
++struct A7XX_CP_RL_ERROR_DETAILS_0 {
++    uint32_t							addr;
++    bool							write;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A7XX_CP_RL_ERROR_DETAILS_0(...) pack_A7XX_CP_RL_ERROR_DETAILS_0(__struct_cast(A7XX_CP_RL_ERROR_DETAILS_0) { __VA_ARGS__ })
++
++struct A7XX_CP_RL_ERROR_DETAILS_1 {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A7XX_CP_RL_ERROR_DETAILS_1(...) pack_A7XX_CP_RL_ERROR_DETAILS_1(__struct_cast(A7XX_CP_RL_ERROR_DETAILS_1) { __VA_ARGS__ })
++
+ struct A8XX_CP_RL_ERROR_DETAILS_0 {
++    uint32_t							addr;
++    bool							write;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+@@ -501,6 +519,13 @@ struct A6XX_CP_DBG_ECO_CNTL {
+ 
+ #define A6XX_CP_DBG_ECO_CNTL(...) pack_A6XX_CP_DBG_ECO_CNTL(__struct_cast(A6XX_CP_DBG_ECO_CNTL) { __VA_ARGS__ })
+ 
++struct A8XX_CP_MULTIDRAW_CNTL {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_CP_MULTIDRAW_CNTL(...) pack_A8XX_CP_MULTIDRAW_CNTL(__struct_cast(A8XX_CP_MULTIDRAW_CNTL) { __VA_ARGS__ })
++
+ struct A8XX_CP_DBG_ECO_CNTL {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -4307,6 +4332,15 @@ struct A7XX_DBGC_CFG_DBGBUS_SEL_D {
+ 
+ #define A7XX_DBGC_CFG_DBGBUS_SEL_D(...) pack_A7XX_DBGC_CFG_DBGBUS_SEL_D(__struct_cast(A7XX_DBGC_CFG_DBGBUS_SEL_D) { __VA_ARGS__ })
+ 
++struct A8XX_DBGC_CFG_DBGBUS_SEL_D {
++    uint32_t							ping_index;
++    uint32_t							ping_blk_sel;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_DBGC_CFG_DBGBUS_SEL_D(...) pack_A8XX_DBGC_CFG_DBGBUS_SEL_D(__struct_cast(A8XX_DBGC_CFG_DBGBUS_SEL_D) { __VA_ARGS__ })
++
+ struct A6XX_DBGC_CFG_DBGBUS_CNTLT {
+     uint32_t							traceen;
+     uint32_t							granu;
+@@ -7598,12 +7632,12 @@ struct A6XX_VBIF_PERF_PWR_CNT_HIGH2 {
+ 
+ #define A6XX_VBIF_PERF_PWR_CNT_HIGH2(...) pack_A6XX_VBIF_PERF_PWR_CNT_HIGH2(__struct_cast(A6XX_VBIF_PERF_PWR_CNT_HIGH2) { __VA_ARGS__ })
+ 
+-struct A8XX_GBIF_CX_CONFIG {
++struct A6XX_GBIF_CX_CONFIG {
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+-#define A8XX_GBIF_CX_CONFIG(...) pack_A8XX_GBIF_CX_CONFIG(__struct_cast(A8XX_GBIF_CX_CONFIG) { __VA_ARGS__ })
++#define A6XX_GBIF_CX_CONFIG(...) pack_A6XX_GBIF_CX_CONFIG(__struct_cast(A6XX_GBIF_CX_CONFIG) { __VA_ARGS__ })
+ 
+ struct A6XX_GBIF_SCACHE_CNTL0 {
+     uint32_t							dword;
+@@ -8163,6 +8197,13 @@ struct A8XX_VSC_KMD_DBG_ECO_CNTL {
+ 
+ #define A8XX_VSC_KMD_DBG_ECO_CNTL(...) pack_A8XX_VSC_KMD_DBG_ECO_CNTL(__struct_cast(A8XX_VSC_KMD_DBG_ECO_CNTL) { __VA_ARGS__ })
+ 
++struct A8XX_VSC_VISIBILITY_FLUSH_CNTL {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_VSC_VISIBILITY_FLUSH_CNTL(...) pack_A8XX_VSC_VISIBILITY_FLUSH_CNTL(__struct_cast(A8XX_VSC_VISIBILITY_FLUSH_CNTL) { __VA_ARGS__ })
++
+ struct A6XX_VSC_BIN_SIZE {
+     uint32_t							binw;
+     uint32_t							binh;
+@@ -8466,6 +8507,21 @@ struct A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG {
+     uint32_t							unknown;
+ };
+ 
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(uint32_t __i, struct A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)(0x00000c58 + 0x1*__i),
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
+ #define A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(__i, ...) pack_A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(__i, __struct_cast(A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG) { __VA_ARGS__ })
+ 
+ struct A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG {
+@@ -8473,6 +8529,21 @@ struct A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG {
+     uint32_t							unknown;
+ };
+ 
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(uint32_t __i, struct A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)(0x00000c78 + 0x1*__i),
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
+ #define A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(__i, ...) pack_A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(__i, __struct_cast(A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG) { __VA_ARGS__ })
+ 
+ struct A7XX_VSC_UNKNOWN_0D08 {
+@@ -14060,15 +14131,6 @@ struct A6XX_VPC_RAST_STREAM_CNTL {
+ 
+ #define A6XX_VPC_RAST_STREAM_CNTL(...) pack_A6XX_VPC_RAST_STREAM_CNTL(__struct_cast(A6XX_VPC_RAST_STREAM_CNTL) { __VA_ARGS__ })
+ 
+-struct A7XX_VPC_RAST_STREAM_CNTL {
+-    uint32_t							stream;
+-    bool							discard;
+-    uint32_t							dword;
+-    uint32_t							unknown;
+-};
+-
+-#define A7XX_VPC_RAST_STREAM_CNTL(...) pack_A7XX_VPC_RAST_STREAM_CNTL(__struct_cast(A7XX_VPC_RAST_STREAM_CNTL) { __VA_ARGS__ })
+-
+ struct A8XX_VPC_RAST_STREAM_CNTL {
+     uint32_t							stream;
+     bool							discard;
+@@ -14087,15 +14149,6 @@ struct A7XX_VPC_RAST_STREAM_CNTL_V2 {
+ 
+ #define A7XX_VPC_RAST_STREAM_CNTL_V2(...) pack_A7XX_VPC_RAST_STREAM_CNTL_V2(__struct_cast(A7XX_VPC_RAST_STREAM_CNTL_V2) { __VA_ARGS__ })
+ 
+-struct A6XX_VPC_UNKNOWN_9107 {
+-    bool							raster_discard;
+-    bool							unk2;
+-    uint32_t							dword;
+-    uint32_t							unknown;
+-};
+-
+-#define A6XX_VPC_UNKNOWN_9107(...) pack_A6XX_VPC_UNKNOWN_9107(__struct_cast(A6XX_VPC_UNKNOWN_9107) { __VA_ARGS__ })
+-
+ struct A6XX_VPC_RAST_CNTL {
+     enum a6xx_polygon_mode					mode;
+     uint32_t							dword;
+@@ -15155,6 +15208,15 @@ struct A8XX_PC_TF_BUFFER_SIZE {
+ 
+ #define A8XX_PC_TF_BUFFER_SIZE(...) pack_A8XX_PC_TF_BUFFER_SIZE(__struct_cast(A8XX_PC_TF_BUFFER_SIZE) { __VA_ARGS__ })
+ 
++struct A6XX_PC_RAST_STREAM_CNTL {
++    uint32_t							stream;
++    bool							discard;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A6XX_PC_RAST_STREAM_CNTL(...) pack_A6XX_PC_RAST_STREAM_CNTL(__struct_cast(A6XX_PC_RAST_STREAM_CNTL) { __VA_ARGS__ })
++
+ struct A6XX_PC_CNTL {
+     bool							primitive_restart;
+     bool							provoking_vtx_last;
+@@ -15629,6 +15691,7 @@ struct A6XX_PC_DVIS_STREAM_BIN_BASE {
+ #define A6XX_PC_DVIS_STREAM_BIN_BASE(...) pack_A6XX_PC_DVIS_STREAM_BIN_BASE(__struct_cast(A6XX_PC_DVIS_STREAM_BIN_BASE) { __VA_ARGS__ }), { .reg = 0 }
+ 
+ struct A6XX_PC_AUTO_VERTEX_STRIDE {
++    uint32_t							pc_auto_vertex_stride;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+@@ -15637,12 +15700,14 @@ static CONSTEXPR inline struct fd_reg_pair
+ pack_A6XX_PC_AUTO_VERTEX_STRIDE(struct A6XX_PC_AUTO_VERTEX_STRIDE fields)
+ {
+ #ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000000) == 0);
++    assert((fields.pc_auto_vertex_stride             & 0xfffffc00) == 0);
++    assert((fields.unknown                           & 0x000003ff) == 0);
+ #endif
+ 
+     return (struct fd_reg_pair) {
+         .reg = (uint32_t)0x00009e0a,
+         .value =
++            (fields.pc_auto_vertex_stride             <<  0) |
+             fields.unknown | fields.dword,
+     };
+ 
+@@ -20141,6 +20206,7 @@ struct A7XX_SP_CHICKEN_BITS_1 {
+ #define A7XX_SP_CHICKEN_BITS_1(...) pack_A7XX_SP_CHICKEN_BITS_1(__struct_cast(A7XX_SP_CHICKEN_BITS_1) { __VA_ARGS__ })
+ 
+ struct A7XX_SP_CHICKEN_BITS_2 {
++    bool							independent_icache_miss;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+@@ -20183,6 +20249,13 @@ pack_A6XX_SP_STATUS(struct A6XX_SP_STATUS fields)
+ 
+ #define A6XX_SP_STATUS(...) pack_A6XX_SP_STATUS(__struct_cast(A6XX_SP_STATUS) { __VA_ARGS__ })
+ 
++struct A8XX_SP_L0_PERF_TUNE {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_SP_L0_PERF_TUNE(...) pack_A8XX_SP_L0_PERF_TUNE(__struct_cast(A8XX_SP_L0_PERF_TUNE) { __VA_ARGS__ })
++
+ struct A6XX_SP_PERFCTR_SHADER_MASK {
+     bool							vs;
+     bool							hs;
+@@ -20337,6 +20410,13 @@ struct A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN {
+ 
+ #define A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN(...) pack_A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN(__struct_cast(A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN) { __VA_ARGS__ })
+ 
++struct A8XX_SP_CHICKEN_BITS_5 {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_SP_CHICKEN_BITS_5(...) pack_A8XX_SP_CHICKEN_BITS_5(__struct_cast(A8XX_SP_CHICKEN_BITS_5) { __VA_ARGS__ })
++
+ struct A8XX_SP_LPAC_CPI_STATUS {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -23077,6 +23157,28 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(struct A6XX_CX_DBGC_CFG_DBGBUS_CNTLM fields)
+ 
+ #define A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_CNTLM(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_CNTLM) { __VA_ARGS__ })
+ 
++struct A6XX_CX_DBGC_CFG_DBGBUS_OPL {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_CX_DBGC_CFG_DBGBUS_OPL(struct A6XX_CX_DBGC_CFG_DBGBUS_OPL fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000006,
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
++#define A6XX_CX_DBGC_CFG_DBGBUS_OPL(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_OPL(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_OPL) { __VA_ARGS__ })
++
+ struct A6XX_CX_DBGC_CFG_DBGBUS_IVTL_0 {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -23345,6 +23447,50 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(struct A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1 fiel
+ 
+ #define A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1) { __VA_ARGS__ })
+ 
++struct A6XX_CX_DBGC_CFG_DBGBUS_IDX {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_CX_DBGC_CFG_DBGBUS_IDX(struct A6XX_CX_DBGC_CFG_DBGBUS_IDX fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x0000001e,
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
++#define A6XX_CX_DBGC_CFG_DBGBUS_IDX(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_IDX(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_IDX) { __VA_ARGS__ })
++
++struct A6XX_CX_DBGC_CFG_DBGBUS_OVER {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_CX_DBGC_CFG_DBGBUS_OVER(struct A6XX_CX_DBGC_CFG_DBGBUS_OVER fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000026,
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
++#define A6XX_CX_DBGC_CFG_DBGBUS_OVER(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_OVER(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_OVER) { __VA_ARGS__ })
++
+ struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF1 {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -23389,6 +23535,28 @@ pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF
+ 
+ #define A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2) { __VA_ARGS__ })
+ 
++struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3 {
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++static CONSTEXPR inline struct fd_reg_pair
++pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(struct A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3 fields)
++{
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000031,
++        .value =
++            fields.unknown | fields.dword,
++    };
++
++}
++
++#define A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(...) pack_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3(__struct_cast(A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3) { __VA_ARGS__ })
++
+ struct A7XX_CX_DBGC_CFG_DBGBUS_SEL_A {
+     uint32_t							ping_index;
+     uint32_t							ping_blk_sel;
+@@ -23398,6 +23566,15 @@ struct A7XX_CX_DBGC_CFG_DBGBUS_SEL_A {
+ 
+ #define A7XX_CX_DBGC_CFG_DBGBUS_SEL_A(...) pack_A7XX_CX_DBGC_CFG_DBGBUS_SEL_A(__struct_cast(A7XX_CX_DBGC_CFG_DBGBUS_SEL_A) { __VA_ARGS__ })
+ 
++struct A8XX_CX_DBGC_CFG_DBGBUS_SEL_A {
++    uint32_t							ping_index;
++    uint32_t							ping_blk_sel;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A(...) pack_A8XX_CX_DBGC_CFG_DBGBUS_SEL_A(__struct_cast(A8XX_CX_DBGC_CFG_DBGBUS_SEL_A) { __VA_ARGS__ })
++
+ struct A6XX_CX_MISC_SYSTEM_CACHE_CNTL_0 {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -23449,6 +23626,15 @@ struct A7XX_CX_MISC_TCM_RET_CNTL {
+ 
+ #define A7XX_CX_MISC_TCM_RET_CNTL(...) pack_A7XX_CX_MISC_TCM_RET_CNTL(__struct_cast(A7XX_CX_MISC_TCM_RET_CNTL) { __VA_ARGS__ })
+ 
++struct A8XX_CX_MISC_GFX_PWR_CLK_STATUS {
++    bool							gx_gdsc_power_off;
++    bool							gx_clk_off;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_CX_MISC_GFX_PWR_CLK_STATUS(...) pack_A8XX_CX_MISC_GFX_PWR_CLK_STATUS(__struct_cast(A8XX_CX_MISC_GFX_PWR_CLK_STATUS) { __VA_ARGS__ })
++
+ struct A8XX_CX_MISC_SLICE_ENABLE_FINAL {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -24190,6 +24376,9 @@ __CP_SCRATCH_PIPE_REG(int __i, struct __CP_SCRATCH_PIPE_REG fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __CP_RL_ERROR_DETAILS_0 {
++    /* A7XX fields: */
++    uint32_t							addr;
++    bool							write;
+     /* A8XX- fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+@@ -24198,14 +24387,31 @@ struct __CP_RL_ERROR_DETAILS_0 {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __CP_RL_ERROR_DETAILS_0(struct __CP_RL_ERROR_DETAILS_0 fields) {
++  if (CHIP == A7XX) {
++#ifndef NDEBUG
++    assert((fields.addr                              & 0xfff00000) == 0);
++    assert((fields.unknown                           & 0x100fffff) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x000009b4,
++        .value =
++            (fields.addr                              <<  0) |
++            (fields.write                             << 28) |
++            fields.unknown | fields.dword,
++    };
++  } else
+   if (CHIP >= A8XX) {
+ #ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000000) == 0);
++    assert((fields.addr                              & 0xfff00000) == 0);
++    assert((fields.unknown                           & 0x100fffff) == 0);
+ #endif
+ 
+     return (struct fd_reg_pair) {
+         .reg = (uint32_t)0x00000840,
+         .value =
++            (fields.addr                              <<  0) |
++            (fields.write                             << 28) |
+             fields.unknown | fields.dword,
+     };
+   } else
+@@ -24216,6 +24422,7 @@ __CP_RL_ERROR_DETAILS_0(struct __CP_RL_ERROR_DETAILS_0 fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __CP_RL_ERROR_DETAILS_1 {
++    /* A7XX fields: */
+     /* A8XX- fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+@@ -24224,6 +24431,17 @@ struct __CP_RL_ERROR_DETAILS_1 {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __CP_RL_ERROR_DETAILS_1(struct __CP_RL_ERROR_DETAILS_1 fields) {
++  if (CHIP == A7XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x000009cf,
++        .value =
++            fields.unknown | fields.dword,
++    };
++  } else
+   if (CHIP >= A8XX) {
+ #ifndef NDEBUG
+     assert((fields.unknown                           & 0x00000000) == 0);
+@@ -24994,6 +25212,32 @@ __CP_DBG_ECO_CNTL(struct __CP_DBG_ECO_CNTL fields) {
+ #define CP_DBG_ECO_CNTL(VARIANT, ...) __CP_DBG_ECO_CNTL<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __CP_MULTIDRAW_CNTL {
++    /* A8XX- fields: */
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__CP_MULTIDRAW_CNTL(struct __CP_MULTIDRAW_CNTL fields) {
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x0000084a,
++        .value =
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define CP_MULTIDRAW_CNTL(VARIANT, ...) __CP_MULTIDRAW_CNTL<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __CP_PROTECT_CNTL {
+     /* A6XX-A7XX fields: */
+     bool							last_span_inf_range;
+@@ -36821,7 +37065,8 @@ struct __DBGC_CFG_DBGBUS_SEL_D {
+     /* A6XX fields: */
+     uint32_t							ping_index;
+     uint32_t							ping_blk_sel;
+-    /* A7XX- fields: */
++    /* A7XX fields: */
++    /* A8XX fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+     uint32_t							dword;
+@@ -36844,7 +37089,7 @@ __DBGC_CFG_DBGBUS_SEL_D(struct __DBGC_CFG_DBGBUS_SEL_D fields) {
+             fields.unknown | fields.dword,
+     };
+   } else
+-  if (CHIP >= A7XX) {
++  if (CHIP == A7XX) {
+ #ifndef NDEBUG
+     assert((fields.ping_index                        & 0xffffff00) == 0);
+     assert((fields.ping_blk_sel                      & 0xfffffe00) == 0);
+@@ -36859,6 +37104,21 @@ __DBGC_CFG_DBGBUS_SEL_D(struct __DBGC_CFG_DBGBUS_SEL_D fields) {
+             fields.unknown | fields.dword,
+     };
+   } else
++  if (CHIP == A8XX) {
++#ifndef NDEBUG
++    assert((fields.ping_index                        & 0xffffff00) == 0);
++    assert((fields.ping_blk_sel                      & 0xfffff000) == 0);
++    assert((fields.unknown                           & 0x0fff00ff) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000603,
++        .value =
++            (fields.ping_index                        <<  0) |
++            (fields.ping_blk_sel                      << 16) |
++            fields.unknown | fields.dword,
++    };
++  } else
+     assert(!"invalid variant");
+   return (struct fd_reg_pair){};
+ }
+@@ -41450,7 +41710,7 @@ __VBIF_PERF_PWR_CNT_HIGH2(struct __VBIF_PERF_PWR_CNT_HIGH2 fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __GBIF_CX_CONFIG {
+-    /* A8XX- fields: */
++    /* A6XX- fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+     uint32_t							dword;
+@@ -41458,7 +41718,7 @@ struct __GBIF_CX_CONFIG {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __GBIF_CX_CONFIG(struct __GBIF_CX_CONFIG fields) {
+-  if (CHIP >= A8XX) {
++  if (CHIP >= A6XX) {
+ #ifndef NDEBUG
+     assert((fields.unknown                           & 0x00000000) == 0);
+ #endif
+@@ -42567,6 +42827,32 @@ __VSC_KMD_DBG_ECO_CNTL(struct __VSC_KMD_DBG_ECO_CNTL fields) {
+ #define VSC_KMD_DBG_ECO_CNTL(VARIANT, ...) __VSC_KMD_DBG_ECO_CNTL<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __VSC_VISIBILITY_FLUSH_CNTL {
++    /* A8XX- fields: */
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__VSC_VISIBILITY_FLUSH_CNTL(struct __VSC_VISIBILITY_FLUSH_CNTL fields) {
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000df8,
++        .value =
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define VSC_VISIBILITY_FLUSH_CNTL(VARIANT, ...) __VSC_VISIBILITY_FLUSH_CNTL<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __VSC_BIN_SIZE {
+     /* A6XX-A7XX fields: */
+     uint32_t							binw;
+@@ -42615,58 +42901,6 @@ __VSC_BIN_SIZE(struct __VSC_BIN_SIZE fields) {
+ #define VSC_BIN_SIZE(VARIANT, ...) __VSC_BIN_SIZE<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+-struct __VSC_PIPE_DATA_PRIM_SIZE_REG {
+-    /* A6XX fields: */
+-    /* fallback fields: */
+-    uint32_t							unknown;
+-    uint32_t							dword;
+-};
+-template <chip CHIP>
+-static CONSTEXPR inline struct fd_reg_pair
+-__VSC_PIPE_DATA_PRIM_SIZE_REG(int __i, struct __VSC_PIPE_DATA_PRIM_SIZE_REG fields) {
+-  if (CHIP == A6XX) {
+-#ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000000) == 0);
+-#endif
+-
+-    return (struct fd_reg_pair) {
+-        .reg = (uint32_t)(0x00000c58 + 0x1*__i),
+-        .value =
+-            fields.unknown | fields.dword,
+-    };
+-  } else
+-    assert(!"invalid variant");
+-  return (struct fd_reg_pair){};
+-}
+-#define VSC_PIPE_DATA_PRIM_SIZE_REG(VARIANT, __i, ...) __VSC_PIPE_DATA_PRIM_SIZE_REG<VARIANT>(__i, {__VA_ARGS__})
+-#endif /* __cplusplus */
+-#ifdef __cplusplus
+-struct __VSC_PIPE_DATA_DRAW_SIZE_REG {
+-    /* A6XX fields: */
+-    /* fallback fields: */
+-    uint32_t							unknown;
+-    uint32_t							dword;
+-};
+-template <chip CHIP>
+-static CONSTEXPR inline struct fd_reg_pair
+-__VSC_PIPE_DATA_DRAW_SIZE_REG(int __i, struct __VSC_PIPE_DATA_DRAW_SIZE_REG fields) {
+-  if (CHIP == A6XX) {
+-#ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000000) == 0);
+-#endif
+-
+-    return (struct fd_reg_pair) {
+-        .reg = (uint32_t)(0x00000c78 + 0x1*__i),
+-        .value =
+-            fields.unknown | fields.dword,
+-    };
+-  } else
+-    assert(!"invalid variant");
+-  return (struct fd_reg_pair){};
+-}
+-#define VSC_PIPE_DATA_DRAW_SIZE_REG(VARIANT, __i, ...) __VSC_PIPE_DATA_DRAW_SIZE_REG<VARIANT>(__i, {__VA_ARGS__})
+-#endif /* __cplusplus */
+-#ifdef __cplusplus
+ struct __VSC_UNKNOWN_0D08 {
+     /* A7XX- fields: */
+     /* fallback fields: */
+@@ -49955,10 +50189,9 @@ __VPC_DS_SIV_CNTL_V2(struct __VPC_DS_SIV_CNTL_V2 fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __VPC_RAST_STREAM_CNTL {
+-    /* A6XX fields: */
++    /* A6XX-A7XX fields: */
+     uint32_t							stream;
+     bool							discard;
+-    /* A7XX fields: */
+     /* A8XX- fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+@@ -49967,21 +50200,7 @@ struct __VPC_RAST_STREAM_CNTL {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __VPC_RAST_STREAM_CNTL(struct __VPC_RAST_STREAM_CNTL fields) {
+-  if (CHIP == A6XX) {
+-#ifndef NDEBUG
+-    assert((fields.stream                            & 0xfffffffc) == 0);
+-    assert((fields.unknown                           & 0x00000007) == 0);
+-#endif
+-
+-    return (struct fd_reg_pair) {
+-        .reg = (uint32_t)0x00009980,
+-        .value =
+-            (fields.stream                            <<  0) |
+-            (fields.discard                           <<  2) |
+-            fields.unknown | fields.dword,
+-    };
+-  } else
+-  if (CHIP == A7XX) {
++  if ((CHIP >= A6XX) && (CHIP <= A7XX)) {
+ #ifndef NDEBUG
+     assert((fields.stream                            & 0xfffffffc) == 0);
+     assert((fields.unknown                           & 0x00000007) == 0);
+@@ -50046,36 +50265,6 @@ __VPC_RAST_STREAM_CNTL_V2(struct __VPC_RAST_STREAM_CNTL_V2 fields) {
+ #define VPC_RAST_STREAM_CNTL_V2(VARIANT, ...) __VPC_RAST_STREAM_CNTL_V2<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+-struct __VPC_UNKNOWN_9107 {
+-    /* A6XX fields: */
+-    bool							raster_discard;
+-    bool							unk2;
+-    /* fallback fields: */
+-    uint32_t							unknown;
+-    uint32_t							dword;
+-};
+-template <chip CHIP>
+-static CONSTEXPR inline struct fd_reg_pair
+-__VPC_UNKNOWN_9107(struct __VPC_UNKNOWN_9107 fields) {
+-  if (CHIP == A6XX) {
+-#ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000005) == 0);
+-#endif
+-
+-    return (struct fd_reg_pair) {
+-        .reg = (uint32_t)0x00009107,
+-        .value =
+-            (fields.raster_discard                    <<  0) |
+-            (fields.unk2                              <<  2) |
+-            fields.unknown | fields.dword,
+-    };
+-  } else
+-    assert(!"invalid variant");
+-  return (struct fd_reg_pair){};
+-}
+-#define VPC_UNKNOWN_9107(VARIANT, ...) __VPC_UNKNOWN_9107<VARIANT>({__VA_ARGS__})
+-#endif /* __cplusplus */
+-#ifdef __cplusplus
+ struct __VPC_RAST_CNTL {
+     /* A6XX-A7XX fields: */
+     enum a6xx_polygon_mode					mode;
+@@ -52923,6 +53112,37 @@ __PC_TF_BUFFER_SIZE(struct __PC_TF_BUFFER_SIZE fields) {
+ #define PC_TF_BUFFER_SIZE(VARIANT, ...) __PC_TF_BUFFER_SIZE<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __PC_RAST_STREAM_CNTL {
++    /* A6XX fields: */
++    uint32_t							stream;
++    bool							discard;
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__PC_RAST_STREAM_CNTL(struct __PC_RAST_STREAM_CNTL fields) {
++  if (CHIP == A6XX) {
++#ifndef NDEBUG
++    assert((fields.stream                            & 0xfffffffc) == 0);
++    assert((fields.unknown                           & 0x00000007) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00009980,
++        .value =
++            (fields.stream                            <<  0) |
++            (fields.discard                           <<  2) |
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define PC_RAST_STREAM_CNTL(VARIANT, ...) __PC_RAST_STREAM_CNTL<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __PC_CNTL {
+     /* A6XX-A7XX fields: */
+     bool							primitive_restart;
+@@ -55866,6 +56086,7 @@ __SP_CHICKEN_BITS_1(struct __SP_CHICKEN_BITS_1 fields) {
+ #ifdef __cplusplus
+ struct __SP_CHICKEN_BITS_2 {
+     /* A7XX- fields: */
++    bool							independent_icache_miss;
+     /* fallback fields: */
+     uint32_t							unknown;
+     uint32_t							dword;
+@@ -55875,12 +56096,13 @@ static CONSTEXPR inline struct fd_reg_pair
+ __SP_CHICKEN_BITS_2(struct __SP_CHICKEN_BITS_2 fields) {
+   if (CHIP >= A7XX) {
+ #ifndef NDEBUG
+-    assert((fields.unknown                           & 0x00000000) == 0);
++    assert((fields.unknown                           & 0x40000000) == 0);
+ #endif
+ 
+     return (struct fd_reg_pair) {
+         .reg = (uint32_t)0x0000ae09,
+         .value =
++            (fields.independent_icache_miss           << 30) |
+             fields.unknown | fields.dword,
+     };
+   } else
+@@ -55942,6 +56164,32 @@ __SP_CHICKEN_BITS_4(struct __SP_CHICKEN_BITS_4 fields) {
+ #define SP_CHICKEN_BITS_4(VARIANT, ...) __SP_CHICKEN_BITS_4<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __SP_L0_PERF_TUNE {
++    /* A8XX- fields: */
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__SP_L0_PERF_TUNE(struct __SP_L0_PERF_TUNE fields) {
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x0000ae0e,
++        .value =
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define SP_L0_PERF_TUNE(VARIANT, ...) __SP_L0_PERF_TUNE<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __SP_PERFCTR_SP_SEL_REG {
+     /* A6XX fields: */
+     /* A7XX- fields: */
+@@ -56287,6 +56535,32 @@ __SP_HLSQ_LPAC_GMEM_RANGE_MIN(struct __SP_HLSQ_LPAC_GMEM_RANGE_MIN fields) {
+ #define SP_HLSQ_LPAC_GMEM_RANGE_MIN(VARIANT, ...) __SP_HLSQ_LPAC_GMEM_RANGE_MIN<VARIANT>({__VA_ARGS__}), { .reg = 0 }
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __SP_CHICKEN_BITS_5 {
++    /* A8XX- fields: */
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__SP_CHICKEN_BITS_5(struct __SP_CHICKEN_BITS_5 fields) {
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000000) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x0000ae14,
++        .value =
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define SP_CHICKEN_BITS_5(VARIANT, ...) __SP_CHICKEN_BITS_5<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __SP_LPAC_CPI_STATUS {
+     /* A8XX- fields: */
+     /* fallback fields: */
+@@ -59971,9 +60245,10 @@ __SP_UNKNOWN_0CE6(struct __SP_UNKNOWN_0CE6 fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __CFG_DBGBUS_SEL_A {
+-    /* A7XX- fields: */
++    /* A7XX fields: */
+     uint32_t							ping_index;
+     uint32_t							ping_blk_sel;
++    /* A8XX- fields: */
+     /* fallback fields: */
+     uint32_t							unknown;
+     uint32_t							dword;
+@@ -59981,7 +60256,7 @@ struct __CFG_DBGBUS_SEL_A {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __CFG_DBGBUS_SEL_A(struct __CFG_DBGBUS_SEL_A fields) {
+-  if (CHIP >= A7XX) {
++  if (CHIP == A7XX) {
+ #ifndef NDEBUG
+     assert((fields.ping_index                        & 0xffffff00) == 0);
+     assert((fields.ping_blk_sel                      & 0xfffffe00) == 0);
+@@ -59996,6 +60271,21 @@ __CFG_DBGBUS_SEL_A(struct __CFG_DBGBUS_SEL_A fields) {
+             fields.unknown | fields.dword,
+     };
+   } else
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.ping_index                        & 0xffffff00) == 0);
++    assert((fields.ping_blk_sel                      & 0xfffff000) == 0);
++    assert((fields.unknown                           & 0x0fff00ff) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000000,
++        .value =
++            (fields.ping_index                        <<  0) |
++            (fields.ping_blk_sel                      << 16) |
++            fields.unknown | fields.dword,
++    };
++  } else
+     assert(!"invalid variant");
+   return (struct fd_reg_pair){};
+ }
+@@ -60028,6 +60318,36 @@ __CX_MISC_TCM_RET_CNTL(struct __CX_MISC_TCM_RET_CNTL fields) {
+ #define CX_MISC_TCM_RET_CNTL(VARIANT, ...) __CX_MISC_TCM_RET_CNTL<VARIANT>({__VA_ARGS__})
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
++struct __CX_MISC_GFX_PWR_CLK_STATUS {
++    /* A8XX- fields: */
++    bool							gx_gdsc_power_off;
++    bool							gx_clk_off;
++    /* fallback fields: */
++    uint32_t							unknown;
++    uint32_t							dword;
++};
++template <chip CHIP>
++static CONSTEXPR inline struct fd_reg_pair
++__CX_MISC_GFX_PWR_CLK_STATUS(struct __CX_MISC_GFX_PWR_CLK_STATUS fields) {
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.unknown                           & 0x00000018) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000083,
++        .value =
++            (fields.gx_gdsc_power_off                 <<  3) |
++            (fields.gx_clk_off                        <<  4) |
++            fields.unknown | fields.dword,
++    };
++  } else
++    assert(!"invalid variant");
++  return (struct fd_reg_pair){};
++}
++#define CX_MISC_GFX_PWR_CLK_STATUS(VARIANT, ...) __CX_MISC_GFX_PWR_CLK_STATUS<VARIANT>({__VA_ARGS__})
++#endif /* __cplusplus */
++#ifdef __cplusplus
+ struct __CX_MISC_SLICE_ENABLE_FINAL {
+     /* A8XX fields: */
+     /* fallback fields: */
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+index 755d5cd..7d08bc6 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+@@ -490,7 +490,27 @@ static CONSTEXPR inline uint32_t A8XX_CP_PROTECT_STATUS_PIPE_ADDR(uint32_t val)
+ 
+ 
+ 
++#define REG_A7XX_CP_RL_ERROR_DETAILS_0				__FD_DEPRECATED 0x000009b4
++#define A7XX_CP_RL_ERROR_DETAILS_0_ADDR__MASK			0x000fffff
++#define A7XX_CP_RL_ERROR_DETAILS_0_ADDR__SHIFT			0
++static CONSTEXPR inline uint32_t A7XX_CP_RL_ERROR_DETAILS_0_ADDR(uint32_t val)
++{
++	return ((val) << A7XX_CP_RL_ERROR_DETAILS_0_ADDR__SHIFT) & A7XX_CP_RL_ERROR_DETAILS_0_ADDR__MASK;
++}
++#define A7XX_CP_RL_ERROR_DETAILS_0_WRITE			0x10000000
++
++
++#define REG_A7XX_CP_RL_ERROR_DETAILS_1				__FD_DEPRECATED 0x000009cf
++
++
+ #define REG_A8XX_CP_RL_ERROR_DETAILS_0				__FD_DEPRECATED 0x00000840
++#define A8XX_CP_RL_ERROR_DETAILS_0_ADDR__MASK			0x000fffff
++#define A8XX_CP_RL_ERROR_DETAILS_0_ADDR__SHIFT			0
++static CONSTEXPR inline uint32_t A8XX_CP_RL_ERROR_DETAILS_0_ADDR(uint32_t val)
++{
++	return ((val) << A8XX_CP_RL_ERROR_DETAILS_0_ADDR__SHIFT) & A8XX_CP_RL_ERROR_DETAILS_0_ADDR__MASK;
++}
++#define A8XX_CP_RL_ERROR_DETAILS_0_WRITE			0x10000000
+ 
+ 
+ #define REG_A8XX_CP_RL_ERROR_DETAILS_1				__FD_DEPRECATED 0x00000841
+@@ -632,6 +652,9 @@ static CONSTEXPR inline uint32_t A6XX_CP_ROQ_THRESHOLDS_2_ROQ_SIZE(uint32_t val)
+ #define REG_A6XX_CP_DBG_ECO_CNTL				__FD_DEPRECATED 0x00000843
+ 
+ 
++#define REG_A8XX_CP_MULTIDRAW_CNTL				__FD_DEPRECATED 0x0000084a
++
++
+ #define REG_A8XX_CP_DBG_ECO_CNTL				__FD_DEPRECATED 0x0000084b
+ 
+ 
+@@ -3233,6 +3256,21 @@ static CONSTEXPR inline uint32_t A7XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL(uint32_
+ }
+ 
+ 
++#define REG_A8XX_DBGC_CFG_DBGBUS_SEL_D				__FD_DEPRECATED 0x00000603
++#define A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_INDEX__MASK		0x000000ff
++#define A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_INDEX__SHIFT		0
++static CONSTEXPR inline uint32_t A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_INDEX(uint32_t val)
++{
++	return ((val) << A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_INDEX__SHIFT) & A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_INDEX__MASK;
++}
++#define A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL__MASK		0x0fff0000
++#define A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL__SHIFT		16
++static CONSTEXPR inline uint32_t A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL(uint32_t val)
++{
++	return ((val) << A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL__SHIFT) & A8XX_DBGC_CFG_DBGBUS_SEL_D_PING_BLK_SEL__MASK;
++}
++
++
+ #define REG_A6XX_DBGC_CFG_DBGBUS_CNTLT				0x00000604
+ #define A6XX_DBGC_CFG_DBGBUS_CNTLT_TRACEEN__MASK		0x0000003f
+ #define A6XX_DBGC_CFG_DBGBUS_CNTLT_TRACEEN__SHIFT		0
+@@ -4300,7 +4338,7 @@ static CONSTEXPR inline uint32_t A6XX_VBIF_TEST_BUS2_CTRL1_DATA_SEL(uint32_t val
+ #define REG_A6XX_VBIF_PERF_PWR_CNT_HIGH2			__FD_DEPRECATED 0x0000311a
+ 
+ 
+-#define REG_A8XX_GBIF_CX_CONFIG					__FD_DEPRECATED 0x00003c00
++#define REG_A6XX_GBIF_CX_CONFIG					__FD_DEPRECATED 0x00003c00
+ 
+ 
+ #define REG_A6XX_GBIF_SCACHE_CNTL0				0x00003c01
+@@ -4465,6 +4503,9 @@ static CONSTEXPR inline uint32_t A6XX_VBIF_TEST_BUS2_CTRL1_DATA_SEL(uint32_t val
+ #define REG_A8XX_VSC_KMD_DBG_ECO_CNTL				__FD_DEPRECATED 0x00000df0
+ 
+ 
++#define REG_A8XX_VSC_VISIBILITY_FLUSH_CNTL			__FD_DEPRECATED 0x00000df8
++
++
+ #define REG_A6XX_VSC_BIN_SIZE					__FD_DEPRECATED 0x00000c02
+ #define A6XX_VSC_BIN_SIZE_BINW__MASK				0x000000ff
+ #define A6XX_VSC_BIN_SIZE_BINW__SHIFT				0
+@@ -4595,10 +4636,12 @@ static CONSTEXPR inline uint32_t REG_A6XX_VSC_CHANNEL_VISIBILITY_REG(uint32_t i0
+ 
+ #define REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(i0)			(0x00000c58 + 0x1*i0 )
+ 
++static CONSTEXPR inline uint32_t REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE_REG(uint32_t i0) { return 0x00000c58 + 0x1*i0; }
+ 
+ 
+ #define REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(i0)			(0x00000c78 + 0x1*i0 )
+ 
++static CONSTEXPR inline uint32_t REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE_REG(uint32_t i0) { return 0x00000c78 + 0x1*i0; }
+ 
+ 
+ #define REG_A7XX_VSC_UNKNOWN_0D08				__FD_DEPRECATED 0x00000d08
+@@ -9634,7 +9677,7 @@ static CONSTEXPR inline uint32_t A6XX_VPC_DS_SIV_CNTL_V2_SHADINGRATELOC(uint32_t
+ }
+ 
+ 
+-#define REG_A6XX_VPC_RAST_STREAM_CNTL				__FD_DEPRECATED 0x00009980
++#define REG_A6XX_VPC_RAST_STREAM_CNTL				__FD_DEPRECATED 0x00009107
+ #define A6XX_VPC_RAST_STREAM_CNTL_STREAM__MASK			0x00000003
+ #define A6XX_VPC_RAST_STREAM_CNTL_STREAM__SHIFT			0
+ static CONSTEXPR inline uint32_t A6XX_VPC_RAST_STREAM_CNTL_STREAM(uint32_t val)
+@@ -9644,16 +9687,6 @@ static CONSTEXPR inline uint32_t A6XX_VPC_RAST_STREAM_CNTL_STREAM(uint32_t val)
+ #define A6XX_VPC_RAST_STREAM_CNTL_DISCARD			0x00000004
+ 
+ 
+-#define REG_A7XX_VPC_RAST_STREAM_CNTL				__FD_DEPRECATED 0x00009107
+-#define A7XX_VPC_RAST_STREAM_CNTL_STREAM__MASK			0x00000003
+-#define A7XX_VPC_RAST_STREAM_CNTL_STREAM__SHIFT			0
+-static CONSTEXPR inline uint32_t A7XX_VPC_RAST_STREAM_CNTL_STREAM(uint32_t val)
+-{
+-	return ((val) << A7XX_VPC_RAST_STREAM_CNTL_STREAM__SHIFT) & A7XX_VPC_RAST_STREAM_CNTL_STREAM__MASK;
+-}
+-#define A7XX_VPC_RAST_STREAM_CNTL_DISCARD			0x00000004
+-
+-
+ #define REG_A8XX_VPC_RAST_STREAM_CNTL				__FD_DEPRECATED 0x0000930d
+ #define A8XX_VPC_RAST_STREAM_CNTL_STREAM__MASK			0x00000003
+ #define A8XX_VPC_RAST_STREAM_CNTL_STREAM__SHIFT			0
+@@ -9674,11 +9707,6 @@ static CONSTEXPR inline uint32_t A7XX_VPC_RAST_STREAM_CNTL_V2_STREAM(uint32_t va
+ #define A7XX_VPC_RAST_STREAM_CNTL_V2_DISCARD			0x00000004
+ 
+ 
+-#define REG_A6XX_VPC_UNKNOWN_9107				__FD_DEPRECATED 0x00009107
+-#define A6XX_VPC_UNKNOWN_9107_RASTER_DISCARD			0x00000001
+-#define A6XX_VPC_UNKNOWN_9107_UNK2				0x00000004
+-
+-
+ #define REG_A6XX_VPC_RAST_CNTL					__FD_DEPRECATED 0x00009108
+ #define A6XX_VPC_RAST_CNTL_MODE__MASK				0x00000003
+ #define A6XX_VPC_RAST_CNTL_MODE__SHIFT				0
+@@ -10670,6 +10698,16 @@ static CONSTEXPR inline uint32_t A8XX_PC_DGEN_RAST_CNTL_MODE(enum a6xx_polygon_m
+ #define REG_A8XX_PC_TF_BUFFER_SIZE				__FD_DEPRECATED 0x00009815
+ 
+ 
++#define REG_A6XX_PC_RAST_STREAM_CNTL				__FD_DEPRECATED 0x00009980
++#define A6XX_PC_RAST_STREAM_CNTL_STREAM__MASK			0x00000003
++#define A6XX_PC_RAST_STREAM_CNTL_STREAM__SHIFT			0
++static CONSTEXPR inline uint32_t A6XX_PC_RAST_STREAM_CNTL_STREAM(uint32_t val)
++{
++	return ((val) << A6XX_PC_RAST_STREAM_CNTL_STREAM__SHIFT) & A6XX_PC_RAST_STREAM_CNTL_STREAM__MASK;
++}
++#define A6XX_PC_RAST_STREAM_CNTL_DISCARD			0x00000004
++
++
+ #define REG_A6XX_PC_CNTL					__FD_DEPRECATED 0x00009b00
+ #define A6XX_PC_CNTL_PRIMITIVE_RESTART				0x00000001
+ #define A6XX_PC_CNTL_PROVOKING_VTX_LAST				0x00000002
+@@ -13418,6 +13456,7 @@ static CONSTEXPR inline uint32_t A7XX_SP_A2D_OUTPUT_INFO_MASK(uint32_t val)
+ 
+ 
+ #define REG_A7XX_SP_CHICKEN_BITS_2				__FD_DEPRECATED 0x0000ae09
++#define A7XX_SP_CHICKEN_BITS_2_INDEPENDENT_ICACHE_MISS		0x40000000
+ 
+ 
+ #define REG_A7XX_SP_CHICKEN_BITS_3				__FD_DEPRECATED 0x0000ae0a
+@@ -13429,6 +13468,9 @@ static CONSTEXPR inline uint32_t A7XX_SP_A2D_OUTPUT_INFO_MASK(uint32_t val)
+ #define REG_A6XX_SP_STATUS					0x0000ae0c
+ 
+ 
++#define REG_A8XX_SP_L0_PERF_TUNE				__FD_DEPRECATED 0x0000ae0e
++
++
+ #define REG_A6XX_SP_PERFCTR_SHADER_MASK				0x0000ae0f
+ #define A6XX_SP_PERFCTR_SHADER_MASK_VS				0x00000001
+ #define A6XX_SP_PERFCTR_SHADER_MASK_HS				0x00000002
+@@ -13541,6 +13583,9 @@ static CONSTEXPR inline uint32_t A8XX_SP_HLSQ_LPAC_GMEM_RANGE_MIN_HI(uint32_t va
+ }
+ 
+ 
++#define REG_A8XX_SP_CHICKEN_BITS_5				__FD_DEPRECATED 0x0000ae14
++
++
+ #define REG_A8XX_SP_LPAC_CPI_STATUS				__FD_DEPRECATED 0x0000ae15
+ 
+ 
+@@ -15575,6 +15620,9 @@ static CONSTEXPR inline uint32_t A6XX_CX_DBGC_CFG_DBGBUS_CNTLM_ENABLE(uint32_t v
+ }
+ 
+ 
++#define REG_A6XX_CX_DBGC_CFG_DBGBUS_OPL				0x00000006
++
++
+ #define REG_A6XX_CX_DBGC_CFG_DBGBUS_IVTL_0			0x00000008
+ 
+ 
+@@ -15701,12 +15749,21 @@ static CONSTEXPR inline uint32_t A6XX_CX_DBGC_CFG_DBGBUS_BYTEL_1_BYTEL15(uint32_
+ }
+ 
+ 
++#define REG_A6XX_CX_DBGC_CFG_DBGBUS_IDX				0x0000001e
++
++
++#define REG_A6XX_CX_DBGC_CFG_DBGBUS_OVER			0x00000026
++
++
+ #define REG_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF1			0x0000002f
+ 
+ 
+ #define REG_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF2			0x00000030
+ 
+ 
++#define REG_A6XX_CX_DBGC_CFG_DBGBUS_TRACE_BUF3			0x00000031
++
++
+ #define REG_A7XX_CX_DBGC_CFG_DBGBUS_SEL_A			__FD_DEPRECATED 0x00000000
+ #define A7XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__MASK		0x000000ff
+ #define A7XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__SHIFT		0
+@@ -15722,6 +15779,21 @@ static CONSTEXPR inline uint32_t A7XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL(uint
+ }
+ 
+ 
++#define REG_A8XX_CX_DBGC_CFG_DBGBUS_SEL_A			__FD_DEPRECATED 0x00000000
++#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__MASK		0x000000ff
++#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__SHIFT		0
++static CONSTEXPR inline uint32_t A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX(uint32_t val)
++{
++	return ((val) << A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__SHIFT) & A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_INDEX__MASK;
++}
++#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL__MASK	0x0fff0000
++#define A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL__SHIFT	16
++static CONSTEXPR inline uint32_t A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL(uint32_t val)
++{
++	return ((val) << A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL__SHIFT) & A8XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL__MASK;
++}
++
++
+ #define REG_A6XX_CX_MISC_SYSTEM_CACHE_CNTL_0			0x00000001
+ 
+ 
+@@ -15731,6 +15803,11 @@ static CONSTEXPR inline uint32_t A7XX_CX_DBGC_CFG_DBGBUS_SEL_A_PING_BLK_SEL(uint
+ #define REG_A7XX_CX_MISC_TCM_RET_CNTL				__FD_DEPRECATED 0x00000039
+ 
+ 
++#define REG_A8XX_CX_MISC_GFX_PWR_CLK_STATUS			__FD_DEPRECATED 0x00000083
++#define A8XX_CX_MISC_GFX_PWR_CLK_STATUS_GX_GDSC_POWER_OFF	0x00000008
++#define A8XX_CX_MISC_GFX_PWR_CLK_STATUS_GX_CLK_OFF		0x00000010
++
++
+ #define REG_A8XX_CX_MISC_SLICE_ENABLE_FINAL			__FD_DEPRECATED 0x00000087
+ 
+ 
+@@ -16127,6 +16204,70 @@ template<> constexpr inline uint16_t CMD_REGS<A8XX>[] = {
+ 	0xc55,
+ 	0xc56,
+ 	0xc57,
++	0xc58,
++	0xc59,
++	0xc5a,
++	0xc5b,
++	0xc5c,
++	0xc5d,
++	0xc5e,
++	0xc5f,
++	0xc60,
++	0xc61,
++	0xc62,
++	0xc63,
++	0xc64,
++	0xc65,
++	0xc66,
++	0xc67,
++	0xc68,
++	0xc69,
++	0xc6a,
++	0xc6b,
++	0xc6c,
++	0xc6d,
++	0xc6e,
++	0xc6f,
++	0xc70,
++	0xc71,
++	0xc72,
++	0xc73,
++	0xc74,
++	0xc75,
++	0xc76,
++	0xc77,
++	0xc78,
++	0xc79,
++	0xc7a,
++	0xc7b,
++	0xc7c,
++	0xc7d,
++	0xc7e,
++	0xc7f,
++	0xc80,
++	0xc81,
++	0xc82,
++	0xc83,
++	0xc84,
++	0xc85,
++	0xc86,
++	0xc87,
++	0xc88,
++	0xc89,
++	0xc8a,
++	0xc8b,
++	0xc8c,
++	0xc8d,
++	0xc8e,
++	0xc8f,
++	0xc90,
++	0xc91,
++	0xc92,
++	0xc93,
++	0xc94,
++	0xc95,
++	0xc96,
++	0xc97,
+ 	0x810a,
+ 	0x8206,
+ 	0x8207,
+@@ -16335,6 +16476,70 @@ template<> constexpr inline uint16_t CMD_REGS<A7XX>[] = {
+ 	0xc55,
+ 	0xc56,
+ 	0xc57,
++	0xc58,
++	0xc59,
++	0xc5a,
++	0xc5b,
++	0xc5c,
++	0xc5d,
++	0xc5e,
++	0xc5f,
++	0xc60,
++	0xc61,
++	0xc62,
++	0xc63,
++	0xc64,
++	0xc65,
++	0xc66,
++	0xc67,
++	0xc68,
++	0xc69,
++	0xc6a,
++	0xc6b,
++	0xc6c,
++	0xc6d,
++	0xc6e,
++	0xc6f,
++	0xc70,
++	0xc71,
++	0xc72,
++	0xc73,
++	0xc74,
++	0xc75,
++	0xc76,
++	0xc77,
++	0xc78,
++	0xc79,
++	0xc7a,
++	0xc7b,
++	0xc7c,
++	0xc7d,
++	0xc7e,
++	0xc7f,
++	0xc80,
++	0xc81,
++	0xc82,
++	0xc83,
++	0xc84,
++	0xc85,
++	0xc86,
++	0xc87,
++	0xc88,
++	0xc89,
++	0xc8a,
++	0xc8b,
++	0xc8c,
++	0xc8d,
++	0xc8e,
++	0xc8f,
++	0xc90,
++	0xc91,
++	0xc92,
++	0xc93,
++	0xc94,
++	0xc95,
++	0xc96,
++	0xc97,
+ 	0xce2,
+ 	0xce3,
+ 	0xce4,
+@@ -18437,7 +18642,6 @@ template<> constexpr inline uint16_t DRAW_REGS<A7XX>[] = {
+ 	0x8918,
+ 	0x8919,
+ 	0x891a,
+-	0x9107,
+ 	0x9109,
+ 	0x910a,
+ 	0x910b,
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
+index b4fa9a8..9d73c34 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
+@@ -1904,8 +1904,8 @@ static CONSTEXPR inline struct fd_reg_pair
+ pack_CP_DRAW_AUTO_5(struct CP_DRAW_AUTO_5 fields)
+ {
+ #ifndef NDEBUG
+-    assert((fields.stride                            & 0x00000000) == 0);
+-    assert((fields.unknown                           & 0xffffffff) == 0);
++    assert((fields.stride                            & 0xfffff800) == 0);
++    assert((fields.unknown                           & 0x000007ff) == 0);
+ #endif
+ 
+     return (struct fd_reg_pair) {
+@@ -2944,7 +2944,7 @@ pack_CP_REG_RMW_2(struct CP_REG_RMW_2 fields)
+ struct CP_REG_TO_MEM_0 {
+     uint32_t							reg;
+     uint32_t							cnt;
+-    bool							_64b;
++    bool							is_64b;
+     bool							accumulate;
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -2964,7 +2964,7 @@ pack_CP_REG_TO_MEM_0(struct CP_REG_TO_MEM_0 fields)
+         .value =
+             (fields.reg                               <<  0) |
+             (fields.cnt                               << 18) |
+-            (fields._64b                              << 30) |
++            (fields.is_64b                            << 30) |
+             (fields.accumulate                        << 31) |
+             fields.unknown | fields.dword,
+     };
+@@ -3048,7 +3048,7 @@ pack_A5XX_CP_REG_TO_MEM_DEST(struct A5XX_CP_REG_TO_MEM_DEST fields)
+ struct CP_REG_TO_MEM_OFFSET_REG_0 {
+     uint32_t							reg;
+     uint32_t							cnt;
+-    bool							_64b;
++    bool							is_64b;
+     bool							accumulate;
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -3068,7 +3068,7 @@ pack_CP_REG_TO_MEM_OFFSET_REG_0(struct CP_REG_TO_MEM_OFFSET_REG_0 fields)
+         .value =
+             (fields.reg                               <<  0) |
+             (fields.cnt                               << 18) |
+-            (fields._64b                              << 30) |
++            (fields.is_64b                            << 30) |
+             (fields.accumulate                        << 31) |
+             fields.unknown | fields.dword,
+     };
+@@ -3143,7 +3143,7 @@ pack_CP_REG_TO_MEM_OFFSET_REG_3(struct CP_REG_TO_MEM_OFFSET_REG_3 fields)
+ struct CP_REG_TO_MEM_OFFSET_MEM_0 {
+     uint32_t							reg;
+     uint32_t							cnt;
+-    bool							_64b;
++    bool							is_64b;
+     bool							accumulate;
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -3163,7 +3163,7 @@ pack_CP_REG_TO_MEM_OFFSET_MEM_0(struct CP_REG_TO_MEM_OFFSET_MEM_0 fields)
+         .value =
+             (fields.reg                               <<  0) |
+             (fields.cnt                               << 18) |
+-            (fields._64b                              << 30) |
++            (fields.is_64b                            << 30) |
+             (fields.accumulate                        << 31) |
+             fields.unknown | fields.dword,
+     };
+@@ -3246,9 +3246,10 @@ pack_CP_REG_TO_MEM_OFFSET_MEM_OFFSET(struct CP_REG_TO_MEM_OFFSET_MEM_OFFSET fiel
+ 
+ struct CP_MEM_TO_REG_0 {
+     uint32_t							reg;
++    bool							one_reg_wr;
+     uint32_t							cnt;
+     bool							shift_by_2;
+-    bool							unk31;
++    bool							wait_cache_flush;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+@@ -3259,16 +3260,17 @@ pack_CP_MEM_TO_REG_0(struct CP_MEM_TO_REG_0 fields)
+ #ifndef NDEBUG
+     assert((fields.reg                               & 0xfffc0000) == 0);
+     assert((fields.cnt                               & 0xfffff800) == 0);
+-    assert((fields.unknown                           & 0xfffbffff) == 0);
++    assert((fields.unknown                           & 0xffffffff) == 0);
+ #endif
+ 
+     return (struct fd_reg_pair) {
+         .reg = (uint32_t)0x00000000,
+         .value =
+             (fields.reg                               <<  0) |
++            (fields.one_reg_wr                        << 18) |
+             (fields.cnt                               << 19) |
+             (fields.shift_by_2                        << 30) |
+-            (fields.unk31                             << 31) |
++            (fields.wait_cache_flush                  << 31) |
+             fields.unknown | fields.dword,
+     };
+ 
+@@ -3354,7 +3356,7 @@ struct CP_MEM_TO_MEM_0 {
+     bool							neg_c;
+     bool							_double;
+     bool							wait_for_mem_writes;
+-    bool							unk31;
++    bool							wait_cache_flush;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+@@ -3374,7 +3376,7 @@ pack_CP_MEM_TO_MEM_0(struct CP_MEM_TO_MEM_0 fields)
+             (fields.neg_c                             <<  2) |
+             (fields._double                           << 29) |
+             (fields.wait_for_mem_writes               << 30) |
+-            (fields.unk31                             << 31) |
++            (fields.wait_cache_flush                  << 31) |
+             fields.unknown | fields.dword,
+     };
+ 
+@@ -5845,7 +5847,7 @@ pack_A6XX_CP_SET_PSEUDO_REG__2(uint32_t __i, struct A6XX_CP_SET_PSEUDO_REG__2 fi
+ 
+ struct A6XX_CP_REG_TEST_0 {
+     uint32_t							reg;
+-    uint32_t							scratch_mem_offset;
++    uint32_t							oc_mem_offset;
+     enum source_type						source;
+     uint32_t							bit;
+     bool							skip_wait_for_me;
+@@ -5860,7 +5862,7 @@ pack_A6XX_CP_REG_TEST_0(struct A6XX_CP_REG_TEST_0 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.reg                               & 0xfffc0000) == 0);
+-    assert((fields.scratch_mem_offset                & 0xfffc0000) == 0);
++    assert((fields.oc_mem_offset                     & 0xfffc0000) == 0);
+     assert((fields.source                            & 0xfffffffe) == 0);
+     assert((fields.bit                               & 0xffffffe0) == 0);
+     assert((fields.pred_bit                          & 0xffffffe0) == 0);
+@@ -5871,7 +5873,7 @@ pack_A6XX_CP_REG_TEST_0(struct A6XX_CP_REG_TEST_0 fields)
+         .reg = (uint32_t)0x00000000,
+         .value =
+             (fields.reg                               <<  0) |
+-            (fields.scratch_mem_offset                <<  0) |
++            (fields.oc_mem_offset                     <<  0) |
+             (fields.source                            << 18) |
+             (fields.bit                               << 20) |
+             (fields.skip_wait_for_me                  << 25) |
+@@ -6798,14 +6800,14 @@ pack_CP_MODIFY_TIMESTAMP_0(struct CP_MODIFY_TIMESTAMP_0 fields)
+ 
+ #define CP_MODIFY_TIMESTAMP_0(...) pack_CP_MODIFY_TIMESTAMP_0(__struct_cast(CP_MODIFY_TIMESTAMP_0) { __VA_ARGS__ })
+ 
+-struct CP_MEM_TO_SCRATCH_MEM_0 {
++struct CP_MEM_TO_OC_MEM_0 {
+     uint32_t							cnt;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_MEM_TO_SCRATCH_MEM_0(struct CP_MEM_TO_SCRATCH_MEM_0 fields)
++pack_CP_MEM_TO_OC_MEM_0(struct CP_MEM_TO_OC_MEM_0 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.cnt                               & 0xffffffc0) == 0);
+@@ -6821,16 +6823,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_0(struct CP_MEM_TO_SCRATCH_MEM_0 fields)
+ 
+ }
+ 
+-#define CP_MEM_TO_SCRATCH_MEM_0(...) pack_CP_MEM_TO_SCRATCH_MEM_0(__struct_cast(CP_MEM_TO_SCRATCH_MEM_0) { __VA_ARGS__ })
++#define CP_MEM_TO_OC_MEM_0(...) pack_CP_MEM_TO_OC_MEM_0(__struct_cast(CP_MEM_TO_OC_MEM_0) { __VA_ARGS__ })
+ 
+-struct CP_MEM_TO_SCRATCH_MEM_1 {
++struct CP_MEM_TO_OC_MEM_1 {
+     uint32_t							offset;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_MEM_TO_SCRATCH_MEM_1(struct CP_MEM_TO_SCRATCH_MEM_1 fields)
++pack_CP_MEM_TO_OC_MEM_1(struct CP_MEM_TO_OC_MEM_1 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.offset                            & 0xffffffc0) == 0);
+@@ -6846,16 +6848,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_1(struct CP_MEM_TO_SCRATCH_MEM_1 fields)
+ 
+ }
+ 
+-#define CP_MEM_TO_SCRATCH_MEM_1(...) pack_CP_MEM_TO_SCRATCH_MEM_1(__struct_cast(CP_MEM_TO_SCRATCH_MEM_1) { __VA_ARGS__ })
++#define CP_MEM_TO_OC_MEM_1(...) pack_CP_MEM_TO_OC_MEM_1(__struct_cast(CP_MEM_TO_OC_MEM_1) { __VA_ARGS__ })
+ 
+-struct CP_MEM_TO_SCRATCH_MEM_2 {
++struct CP_MEM_TO_OC_MEM_2 {
+     uint32_t							src;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_MEM_TO_SCRATCH_MEM_2(struct CP_MEM_TO_SCRATCH_MEM_2 fields)
++pack_CP_MEM_TO_OC_MEM_2(struct CP_MEM_TO_OC_MEM_2 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.src                               & 0x00000000) == 0);
+@@ -6871,16 +6873,16 @@ pack_CP_MEM_TO_SCRATCH_MEM_2(struct CP_MEM_TO_SCRATCH_MEM_2 fields)
+ 
+ }
+ 
+-#define CP_MEM_TO_SCRATCH_MEM_2(...) pack_CP_MEM_TO_SCRATCH_MEM_2(__struct_cast(CP_MEM_TO_SCRATCH_MEM_2) { __VA_ARGS__ })
++#define CP_MEM_TO_OC_MEM_2(...) pack_CP_MEM_TO_OC_MEM_2(__struct_cast(CP_MEM_TO_OC_MEM_2) { __VA_ARGS__ })
+ 
+-struct CP_MEM_TO_SCRATCH_MEM_3 {
++struct CP_MEM_TO_OC_MEM_3 {
+     uint32_t							src_hi;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_MEM_TO_SCRATCH_MEM_3(struct CP_MEM_TO_SCRATCH_MEM_3 fields)
++pack_CP_MEM_TO_OC_MEM_3(struct CP_MEM_TO_OC_MEM_3 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.src_hi                            & 0x00000000) == 0);
+@@ -6896,7 +6898,7 @@ pack_CP_MEM_TO_SCRATCH_MEM_3(struct CP_MEM_TO_SCRATCH_MEM_3 fields)
+ 
+ }
+ 
+-#define CP_MEM_TO_SCRATCH_MEM_3(...) pack_CP_MEM_TO_SCRATCH_MEM_3(__struct_cast(CP_MEM_TO_SCRATCH_MEM_3) { __VA_ARGS__ })
++#define CP_MEM_TO_OC_MEM_3(...) pack_CP_MEM_TO_OC_MEM_3(__struct_cast(CP_MEM_TO_OC_MEM_3) { __VA_ARGS__ })
+ 
+ struct CP_THREAD_CONTROL_0 {
+     enum cp_thread						thread;
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_control_regs.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_control_regs.xml.h
+index bedab2a..3a00c33 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_control_regs.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_control_regs.xml.h
+@@ -952,6 +952,34 @@ static CONSTEXPR inline uint32_t A7XX_GEN3_CONTROL_REG_LPAC_INSTR_BASE_HI(uint32
+ #define REG_A7XX_GEN3_CONTROL_REG_LPAC_CNTL			0x00000085
+ 
+ 
++#define REG_A8XX_DDE_BR_INSTR_BASE				__FD_DEPRECATED 0x00000088
++static CONSTEXPR inline uint32_t A8XX_DDE_BR_INSTR_BASE_LO(uint32_t val)
++{
++	return val;
++}
++static CONSTEXPR inline uint32_t A8XX_DDE_BR_INSTR_BASE_HI(uint32_t val)
++{
++	return val;
++}
++
++
++#define REG_A8XX_DDE_BR_CNTL					__FD_DEPRECATED 0x0000008a
++
++
++#define REG_A8XX_DDE_BV_INSTR_BASE				__FD_DEPRECATED 0x0000008b
++static CONSTEXPR inline uint32_t A8XX_DDE_BV_INSTR_BASE_LO(uint32_t val)
++{
++	return val;
++}
++static CONSTEXPR inline uint32_t A8XX_DDE_BV_INSTR_BASE_HI(uint32_t val)
++{
++	return val;
++}
++
++
++#define REG_A8XX_DDE_BV_CNTL					__FD_DEPRECATED 0x0000008d
++
++
+ #define REG_A7XX_GEN3_CONTROL_REG_LOAD_STORE_RANGE_MIN		0x000000a2
+ 
+ 
+@@ -1114,6 +1142,9 @@ static CONSTEXPR inline uint32_t A7XX_GEN3_CONTROL_REG_PERFCNTR_CNTL_SYS_WFI_STA
+ #define A7XX_GEN3_CONTROL_REG_PREEMPTION_TIMER_CNTL_RUNNING	0x00000001
+ 
+ 
++#define REG_A8XX_DDE_PM4_WRITE					__FD_DEPRECATED 0x00000191
++
++
+ #define REG_A7XX_GEN3_CONTROL_REG_AQE1_PREEMPT_BASE		0x0000026e
+ static CONSTEXPR inline uint32_t A7XX_GEN3_CONTROL_REG_AQE1_PREEMPT_BASE_LO(uint32_t val)
+ {
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
+index 35938fc..a8f2ad5 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
+@@ -318,7 +318,7 @@ enum adreno_pm4_type3_packets {
+ 	CP_BV_BR_COUNT_OPS = 27,
+ 	CP_MODIFY_TIMESTAMP = 28,
+ 	CP_NON_CONTEXT_REG_BUNCH = 93,
+-	CP_MEM_TO_SCRATCH_MEM = 73,
++	CP_MEM_TO_OC_MEM = 73,
+ 	CP_FIXED_STRIDE_DRAW_TABLE = 127,
+ 	CP_RESET_CONTEXT_STATE = 31,
+ 	CP_CCHE_INVALIDATE = 58,
+@@ -543,7 +543,7 @@ enum pseudo_reg {
+ 
+ enum source_type {
+ 	SOURCE_REG = 0,
+-	SOURCE_SCRATCH_MEM = 1,
++	SOURCE_OC_MEM = 1,
+ };
+ 
+ enum compare_mode {
+@@ -1425,7 +1425,7 @@ static CONSTEXPR inline uint32_t CP_DRAW_AUTO_4_NUM_VERTICES_OFFSET(uint32_t val
+ 
+ 
+ #define REG_CP_DRAW_AUTO_5					0x00000005
+-#define CP_DRAW_AUTO_5_STRIDE__MASK				0xffffffff
++#define CP_DRAW_AUTO_5_STRIDE__MASK				0x000007ff
+ #define CP_DRAW_AUTO_5_STRIDE__SHIFT				0
+ static CONSTEXPR inline uint32_t CP_DRAW_AUTO_5_STRIDE(uint32_t val)
+ {
+@@ -1846,7 +1846,7 @@ static CONSTEXPR inline uint32_t CP_REG_TO_MEM_0_CNT(uint32_t val)
+ {
+ 	return ((val) << CP_REG_TO_MEM_0_CNT__SHIFT) & CP_REG_TO_MEM_0_CNT__MASK;
+ }
+-#define CP_REG_TO_MEM_0_64B					0x40000000
++#define CP_REG_TO_MEM_0_IS_64B					0x40000000
+ #define CP_REG_TO_MEM_0_ACCUMULATE				0x80000000
+ 
+ 
+@@ -1877,7 +1877,7 @@ static CONSTEXPR inline uint32_t CP_REG_TO_MEM_OFFSET_REG_0_CNT(uint32_t val)
+ {
+ 	return ((val) << CP_REG_TO_MEM_OFFSET_REG_0_CNT__SHIFT) & CP_REG_TO_MEM_OFFSET_REG_0_CNT__MASK;
+ }
+-#define CP_REG_TO_MEM_OFFSET_REG_0_64B				0x40000000
++#define CP_REG_TO_MEM_OFFSET_REG_0_IS_64B			0x40000000
+ #define CP_REG_TO_MEM_OFFSET_REG_0_ACCUMULATE			0x80000000
+ 
+ 
+@@ -1915,7 +1915,7 @@ static CONSTEXPR inline uint32_t CP_REG_TO_MEM_OFFSET_MEM_0_CNT(uint32_t val)
+ {
+ 	return ((val) << CP_REG_TO_MEM_OFFSET_MEM_0_CNT__SHIFT) & CP_REG_TO_MEM_OFFSET_MEM_0_CNT__MASK;
+ }
+-#define CP_REG_TO_MEM_OFFSET_MEM_0_64B				0x40000000
++#define CP_REG_TO_MEM_OFFSET_MEM_0_IS_64B			0x40000000
+ #define CP_REG_TO_MEM_OFFSET_MEM_0_ACCUMULATE			0x80000000
+ 
+ 
+@@ -1948,6 +1948,7 @@ static CONSTEXPR inline uint32_t CP_MEM_TO_REG_0_REG(uint32_t val)
+ {
+ 	return ((val) << CP_MEM_TO_REG_0_REG__SHIFT) & CP_MEM_TO_REG_0_REG__MASK;
+ }
++#define CP_MEM_TO_REG_0_ONE_REG_WR				0x00040000
+ #define CP_MEM_TO_REG_0_CNT__MASK				0x3ff80000
+ #define CP_MEM_TO_REG_0_CNT__SHIFT				19
+ static CONSTEXPR inline uint32_t CP_MEM_TO_REG_0_CNT(uint32_t val)
+@@ -1955,7 +1956,7 @@ static CONSTEXPR inline uint32_t CP_MEM_TO_REG_0_CNT(uint32_t val)
+ 	return ((val) << CP_MEM_TO_REG_0_CNT__SHIFT) & CP_MEM_TO_REG_0_CNT__MASK;
+ }
+ #define CP_MEM_TO_REG_0_SHIFT_BY_2				0x40000000
+-#define CP_MEM_TO_REG_0_UNK31					0x80000000
++#define CP_MEM_TO_REG_0_WAIT_CACHE_FLUSH			0x80000000
+ 
+ 
+ #define REG_A2XX_CP_MEM_TO_REG_SRC				0x00000001
+@@ -1978,7 +1979,7 @@ static CONSTEXPR inline uint32_t A5XX_CP_MEM_TO_REG_SRC_HI(uint32_t val)
+ #define CP_MEM_TO_MEM_0_NEG_C					0x00000004
+ #define CP_MEM_TO_MEM_0_DOUBLE					0x20000000
+ #define CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES			0x40000000
+-#define CP_MEM_TO_MEM_0_UNK31					0x80000000
++#define CP_MEM_TO_MEM_0_WAIT_CACHE_FLUSH			0x80000000
+ 
+ 
+ #define REG_CP_MEM_TO_MEM_DST					0x00000001
+@@ -2889,11 +2890,11 @@ static CONSTEXPR inline uint32_t A6XX_CP_REG_TEST_0_REG(uint32_t val)
+ {
+ 	return ((val) << A6XX_CP_REG_TEST_0_REG__SHIFT) & A6XX_CP_REG_TEST_0_REG__MASK;
+ }
+-#define A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET__MASK		0x0003ffff
+-#define A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET__SHIFT		0
+-static CONSTEXPR inline uint32_t A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(uint32_t val)
++#define A6XX_CP_REG_TEST_0_OC_MEM_OFFSET__MASK			0x0003ffff
++#define A6XX_CP_REG_TEST_0_OC_MEM_OFFSET__SHIFT			0
++static CONSTEXPR inline uint32_t A6XX_CP_REG_TEST_0_OC_MEM_OFFSET(uint32_t val)
+ {
+-	return ((val) << A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET__SHIFT) & A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET__MASK;
++	return ((val) << A6XX_CP_REG_TEST_0_OC_MEM_OFFSET__SHIFT) & A6XX_CP_REG_TEST_0_OC_MEM_OFFSET__MASK;
+ }
+ #define A6XX_CP_REG_TEST_0_SOURCE__MASK				0x00040000
+ #define A6XX_CP_REG_TEST_0_SOURCE__SHIFT			18
+@@ -3206,39 +3207,39 @@ static CONSTEXPR inline uint32_t CP_MODIFY_TIMESTAMP_0_OP(enum timestamp_op val)
+ }
+ 
+ 
+-#define REG_CP_MEM_TO_SCRATCH_MEM_0				0x00000000
+-#define CP_MEM_TO_SCRATCH_MEM_0_CNT__MASK			0x0000003f
+-#define CP_MEM_TO_SCRATCH_MEM_0_CNT__SHIFT			0
+-static CONSTEXPR inline uint32_t CP_MEM_TO_SCRATCH_MEM_0_CNT(uint32_t val)
++#define REG_CP_MEM_TO_OC_MEM_0					0x00000000
++#define CP_MEM_TO_OC_MEM_0_CNT__MASK				0x0000003f
++#define CP_MEM_TO_OC_MEM_0_CNT__SHIFT				0
++static CONSTEXPR inline uint32_t CP_MEM_TO_OC_MEM_0_CNT(uint32_t val)
+ {
+-	return ((val) << CP_MEM_TO_SCRATCH_MEM_0_CNT__SHIFT) & CP_MEM_TO_SCRATCH_MEM_0_CNT__MASK;
++	return ((val) << CP_MEM_TO_OC_MEM_0_CNT__SHIFT) & CP_MEM_TO_OC_MEM_0_CNT__MASK;
+ }
+ 
+ 
+-#define REG_CP_MEM_TO_SCRATCH_MEM_1				0x00000001
+-#define CP_MEM_TO_SCRATCH_MEM_1_OFFSET__MASK			0x0000003f
+-#define CP_MEM_TO_SCRATCH_MEM_1_OFFSET__SHIFT			0
+-static CONSTEXPR inline uint32_t CP_MEM_TO_SCRATCH_MEM_1_OFFSET(uint32_t val)
++#define REG_CP_MEM_TO_OC_MEM_1					0x00000001
++#define CP_MEM_TO_OC_MEM_1_OFFSET__MASK				0x0000003f
++#define CP_MEM_TO_OC_MEM_1_OFFSET__SHIFT			0
++static CONSTEXPR inline uint32_t CP_MEM_TO_OC_MEM_1_OFFSET(uint32_t val)
+ {
+-	return ((val) << CP_MEM_TO_SCRATCH_MEM_1_OFFSET__SHIFT) & CP_MEM_TO_SCRATCH_MEM_1_OFFSET__MASK;
++	return ((val) << CP_MEM_TO_OC_MEM_1_OFFSET__SHIFT) & CP_MEM_TO_OC_MEM_1_OFFSET__MASK;
+ }
+ 
+ 
+-#define REG_CP_MEM_TO_SCRATCH_MEM_2				0x00000002
+-#define CP_MEM_TO_SCRATCH_MEM_2_SRC__MASK			0xffffffff
+-#define CP_MEM_TO_SCRATCH_MEM_2_SRC__SHIFT			0
+-static CONSTEXPR inline uint32_t CP_MEM_TO_SCRATCH_MEM_2_SRC(uint32_t val)
++#define REG_CP_MEM_TO_OC_MEM_2					0x00000002
++#define CP_MEM_TO_OC_MEM_2_SRC__MASK				0xffffffff
++#define CP_MEM_TO_OC_MEM_2_SRC__SHIFT				0
++static CONSTEXPR inline uint32_t CP_MEM_TO_OC_MEM_2_SRC(uint32_t val)
+ {
+-	return ((val) << CP_MEM_TO_SCRATCH_MEM_2_SRC__SHIFT) & CP_MEM_TO_SCRATCH_MEM_2_SRC__MASK;
++	return ((val) << CP_MEM_TO_OC_MEM_2_SRC__SHIFT) & CP_MEM_TO_OC_MEM_2_SRC__MASK;
+ }
+ 
+ 
+-#define REG_CP_MEM_TO_SCRATCH_MEM_3				0x00000003
+-#define CP_MEM_TO_SCRATCH_MEM_3_SRC_HI__MASK			0xffffffff
+-#define CP_MEM_TO_SCRATCH_MEM_3_SRC_HI__SHIFT			0
+-static CONSTEXPR inline uint32_t CP_MEM_TO_SCRATCH_MEM_3_SRC_HI(uint32_t val)
++#define REG_CP_MEM_TO_OC_MEM_3					0x00000003
++#define CP_MEM_TO_OC_MEM_3_SRC_HI__MASK				0xffffffff
++#define CP_MEM_TO_OC_MEM_3_SRC_HI__SHIFT			0
++static CONSTEXPR inline uint32_t CP_MEM_TO_OC_MEM_3_SRC_HI(uint32_t val)
+ {
+-	return ((val) << CP_MEM_TO_SCRATCH_MEM_3_SRC_HI__SHIFT) & CP_MEM_TO_SCRATCH_MEM_3_SRC_HI__MASK;
++	return ((val) << CP_MEM_TO_OC_MEM_3_SRC_HI__SHIFT) & CP_MEM_TO_OC_MEM_3_SRC_HI__MASK;
+ }
+ 
+ 
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/freedreno_pm4.h b/cpp/pm4-a740/third_party/mesa-registers/generated/freedreno_pm4.h
+index 03b13fa..61e7441 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/freedreno_pm4.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/freedreno_pm4.h
+@@ -51,7 +51,7 @@ pm4_pkt3_hdr(uint8_t opcode, uint16_t cnt)
+ }
+ 
+ static inline uint32_t
+-pm4_pkt4_hdr(uint16_t regindx, uint16_t cnt)
++pm4_pkt4_hdr(uint32_t regindx, uint16_t cnt)
+ {
+    assert(cnt < 0x7f);
+    assert (cnt > 0);
+@@ -100,7 +100,7 @@ pm4_calc_odd_parity_bit(unsigned val)
+      pm4_calc_odd_parity_bit(type4_pkt_offset(pkt))) &&                        \
+     ((((pkt) >> 7) & 0x1) == pm4_calc_odd_parity_bit(type4_pkt_size(pkt))))
+ 
+-#define type4_pkt_offset(pkt) (((pkt) >> 8) & 0x7FFFF)
++#define type4_pkt_offset(pkt) (((pkt) >> 8) & 0x3FFFF)
+ #define type4_pkt_size(pkt)   ((pkt)&0x7F)
+ 
+ #define pkt_is_type7(pkt)                                                      \
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+index 87b6e06..6af88f6 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+@@ -193,7 +193,16 @@ by a particular renderpass/blit.
+ 		<reg32 offset="0x0" name="REG"/>
+ 	</array>
+ 
+-	<reg32 offset="0x0840" name="CP_RL_ERROR_DETAILS_0" variants="A8XX-"/>
++	<reg32 offset="0x09b4" name="CP_RL_ERROR_DETAILS_0" variants="A7XX">
++		<bitfield name="ADDR" low="0" high="19"/>
++		<bitfield name="WRITE" pos="28" type="boolean"/>
++	</reg32>
++	<reg32 offset="0x09cf" name="CP_RL_ERROR_DETAILS_1" variants="A7XX"/>
++
++	<reg32 offset="0x0840" name="CP_RL_ERROR_DETAILS_0" variants="A8XX-">
++		<bitfield name="ADDR" low="0" high="19"/>
++		<bitfield name="WRITE" pos="28" type="boolean"/>
++	</reg32>
+ 	<reg32 offset="0x0841" name="CP_RL_ERROR_DETAILS_1" variants="A8XX-"/>
+ 
+ 	<reg64 offset="0x0830" name="CP_SQE_INSTR_BASE" variants="A6XX-A7XX"/>
+@@ -269,6 +278,7 @@ by a particular renderpass/blit.
+ 	<reg32 offset="0x08b2" name="CP_CHICKEN_DBG_PIPE" variants="A8XX-"/>
+ 	<reg32 offset="0x0842" name="CP_ADDR_MODE_CNTL" type="a5xx_address_mode" variants="A6XX"/>
+ 	<reg32 offset="0x0843" name="CP_DBG_ECO_CNTL" variants="A6XX-A7XX"/>
++	<reg32 offset="0x084a" name="CP_MULTIDRAW_CNTL" variants="A8XX-"/>
+ 	<reg32 offset="0x084b" name="CP_DBG_ECO_CNTL" variants="A8XX-"/>
+ 
+ 	<bitset name="a6xx_cp_protect_cntl" inline="yes">
+@@ -957,10 +967,14 @@ by a particular renderpass/blit.
+ 		<bitfield high="7" low="0" name="PING_INDEX"/>
+ 		<bitfield high="15" low="8" name="PING_BLK_SEL"/>
+ 	</reg32>
+-	<reg32 offset="0x0603" name="DBGC_CFG_DBGBUS_SEL_D" variants="A7XX-">
++	<reg32 offset="0x0603" name="DBGC_CFG_DBGBUS_SEL_D" variants="A7XX">
+ 		<bitfield high="7" low="0" name="PING_INDEX"/>
+ 		<bitfield high="24" low="16" name="PING_BLK_SEL"/>
+ 	</reg32>
++	<reg32 offset="0x0603" name="DBGC_CFG_DBGBUS_SEL_D" variants="A8XX">
++		<bitfield high="7" low="0" name="PING_INDEX"/>
++		<bitfield high="27" low="16" name="PING_BLK_SEL"/>
++	</reg32>
+ 	<reg32 offset="0x0604" name="DBGC_CFG_DBGBUS_CNTLT">
+ 		<bitfield high="5" low="0" name="TRACEEN"/>
+ 		<bitfield high="14" low="12" name="GRANU"/>
+@@ -1268,7 +1282,7 @@ by a particular renderpass/blit.
+ 	<reg32 offset="0x3119" name="VBIF_PERF_PWR_CNT_HIGH1" variants="A6XX"/>
+ 	<reg32 offset="0x311a" name="VBIF_PERF_PWR_CNT_HIGH2" variants="A6XX"/>
+ 
+-	<reg32 offset="0x3c00" name="GBIF_CX_CONFIG" variants="A8XX-"/>
++	<reg32 offset="0x3c00" name="GBIF_CX_CONFIG" variants="A6XX-"/>
+ 	<reg32 offset="0x3c01" name="GBIF_SCACHE_CNTL0"/>
+ 	<reg32 offset="0x3c02" name="GBIF_SCACHE_CNTL1"/>
+ 	<reg32 offset="0x3c03" name="GBIF_QSB_SIDE0"/>
+@@ -1326,6 +1340,7 @@ by a particular renderpass/blit.
+ 
+ 	<reg32 offset="0x0c00" name="VSC_DBG_ECO_CNTL"/>
+ 	<reg32 offset="0x0df0" name="VSC_KMD_DBG_ECO_CNTL" variants="A8XX-"/>
++	<reg32 offset="0x0df8" name="VSC_VISIBILITY_FLUSH_CNTL" variants="A8XX-"/>
+ 	<reg32 offset="0x0c02" name="VSC_BIN_SIZE" usage="cmd" variants="A6XX-A7XX">
+ 		<bitfield name="BINW" low="0" high="7" shr="5" type="uint"/>
+ 		<bitfield name="BINH" low="8" high="16" shr="4" type="uint"/>
+@@ -1386,7 +1401,7 @@ by a particular renderpass/blit.
+ 		<reg32 offset="0x0" name="REG"/>
+ 	</array>
+ 
+-	<array offset="0x0c58" name="VSC_PIPE_DATA_PRIM_SIZE" stride="1" length="32" variants="A6XX" usage="cmd">
++	<array offset="0x0c58" name="VSC_PIPE_DATA_PRIM_SIZE" stride="1" length="32" usage="cmd">
+ 		<doc>
+ 			Has the size of data written to corresponding VSC_PRIM_STRM
+ 			buffer.
+@@ -1394,7 +1409,7 @@ by a particular renderpass/blit.
+ 		<reg32 offset="0x0" name="REG"/>
+ 	</array>
+ 
+-	<array offset="0x0c78" name="VSC_PIPE_DATA_DRAW_SIZE" stride="1" length="32" variants="A6XX" usage="cmd">
++	<array offset="0x0c78" name="VSC_PIPE_DATA_DRAW_SIZE" stride="1" length="32" usage="cmd">
+ 		<doc>
+ 			Has the size of data written to corresponding VSC pipe, ie.
+ 			same thing that is written out to VSC_SIZE_BASE
+@@ -2972,17 +2987,10 @@ by a particular renderpass/blit.
+ 		<bitfield name="DISCARD" pos="2" type="boolean"/>
+ 	</bitset>
+ 
+-	<reg32 offset="0x9980" name="VPC_RAST_STREAM_CNTL" type="a6xx_vpc_rast_stream_cntl" variants="A6XX" usage="draw"/>
+-	<reg32 offset="0x9107" name="VPC_RAST_STREAM_CNTL" type="a6xx_vpc_rast_stream_cntl" variants="A7XX" usage="draw"/>
++	<reg32 offset="0x9107" name="VPC_RAST_STREAM_CNTL" type="a6xx_vpc_rast_stream_cntl" variants="A6XX-A7XX" usage="draw"/>
+ 	<reg32 offset="0x930d" name="VPC_RAST_STREAM_CNTL" type="a6xx_vpc_rast_stream_cntl" variants="A8XX-" usage="draw"/>
+ 	<reg32 offset="0x9317" name="VPC_RAST_STREAM_CNTL_V2" type="a6xx_vpc_rast_stream_cntl" variants="A7XX" usage="draw"/>
+ 
+-	<reg32 offset="0x9107" name="VPC_UNKNOWN_9107" variants="A6XX" usage="draw">
+-		<!-- this mirrors VPC_RAST_STREAM_CNTL::DISCARD, although it seems it's unused -->
+-		<bitfield name="RASTER_DISCARD" pos="0" type="boolean"/>
+-		<bitfield name="UNK2" pos="2" type="boolean"/>
+-	</reg32>
+-
+ 	<reg32 offset="0x9108" name="VPC_RAST_CNTL" type="a6xx_rast_cntl" variants="A6XX-A7XX" usage="draw"/>
+ 	<reg32 offset="0x930e" name="VPC_RAST_CNTL" type="a6xx_rast_cntl" variants="A8XX-" usage="draw"/>
+ 	<bitset name="a6xx_pc_cntl" inline="yes">
+@@ -3402,6 +3410,8 @@ by a particular renderpass/blit.
+ 	<reg32 offset="0x9886" name="PC_TF_BUFFER_SIZE" variants="A7XX" usage="cmd"/>
+ 	<reg32 offset="0x9815" name="PC_TF_BUFFER_SIZE" variants="A8XX-" usage="cmd"/>
+ 
++	<reg32 offset="0x9980" name="PC_RAST_STREAM_CNTL" type="a6xx_vpc_rast_stream_cntl" variants="A6XX" usage="draw"/>
++
+ 	<!-- 0x9982-0x9aff invalid -->
+ 
+ 	<reg32 offset="0x9b00" name="PC_CNTL" type="a6xx_pc_cntl" variants="A6XX-A7XX" usage="draw"/>
+@@ -3501,7 +3511,7 @@ by a particular renderpass/blit.
+ 	<reg64 offset="0x9e12" name="PC_PVIS_STREAM_BIN_BASE" type="waddress" align="32" variants="A6XX-A7XX"/>
+ 	<reg64 offset="0x9e14" name="PC_DVIS_STREAM_BIN_BASE" type="waddress" align="32" variants="A6XX-A7XX"/>
+ 
+-	<reg32 offset="0x9e0a" name="PC_AUTO_VERTEX_STRIDE"/>
++	<reg32 offset="0x9e0a" name="PC_AUTO_VERTEX_STRIDE" low="0" high="9" type="uint"/>
+ 	<reg32 offset="0x9e0d" name="PC_VIS_STREAM_CNTL" type="a6xx_pc_vis_stream_cntl" variants="A8XX-"/>
+ 	<reg64 offset="0x9e0e" name="PC_PVIS_STREAM_BIN_BASE" type="waddress" align="32" variants="A8XX-"/>
+ 	<reg64 offset="0x9e10" name="PC_DVIS_STREAM_BIN_BASE" type="waddress" align="32" variants="A8XX-"/>
+@@ -4385,10 +4395,21 @@ by a particular renderpass/blit.
+ 	<reg32 offset="0xae06" name="SP_ISDB_CNTL" variants="A7XX-" usage="init"/>
+ 	<reg32 offset="0xae07" name="SP_PERFCTR_CNTL"/>
+ 	<reg32 offset="0xae08" name="SP_CHICKEN_BITS_1" variants="A7XX-" usage="init"/>
+-	<reg32 offset="0xae09" name="SP_CHICKEN_BITS_2" variants="A7XX-" usage="init"/>
++	<reg32 offset="0xae09" name="SP_CHICKEN_BITS_2" variants="A7XX-" usage="init">
++		<bitfield name="INDEPENDENT_ICACHE_MISS" pos="30" type="boolean">
++			<doc>
++				A750 only. When set, each wave handles its instruction
++				cache misses independently and only the wave that missed
++				waits. When clear, a miss stalls all waves together, which
++				helps when the other waves would take the same miss and
++				hurts when their fetches diverge.
++			</doc>
++		</bitfield>
++	</reg32>
+ 	<reg32 offset="0xae0a" name="SP_CHICKEN_BITS_3" variants="A7XX-" usage="init"/>
+ 	<reg32 offset="0xae0b" name="SP_CHICKEN_BITS_4" variants="A8XX-"/>
+ 	<reg32 offset="0xae0c" name="SP_STATUS"/>
++	<reg32 offset="0xae0e" name="SP_L0_PERF_TUNE" variants="A8XX-"/>
+ 
+ 	<reg32 offset="0xae0f" name="SP_PERFCTR_SHADER_MASK" usage="init">
+ 		<!-- some perfcntrs are affected by a per-stage enable bit
+@@ -4426,6 +4447,7 @@ by a particular renderpass/blit.
+ 
+ 	<reg64 offset="0xae10" name="SP_HLSQ_GC_GMEM_RANGE_MIN" variants="A8XX-"/>
+ 	<reg64 offset="0xae12" name="SP_HLSQ_LPAC_GMEM_RANGE_MIN" variants="A8XX-"/>
++	<reg32 offset="0xae14" name="SP_CHICKEN_BITS_5" variants="A8XX-"/>
+ 	<reg32 offset="0xae15" name="SP_LPAC_CPI_STATUS" variants="A8XX-"/>
+ 	<reg32 offset="0xae16" name="SP_LPAC_DBG_STATUS" variants="A8XX-"/>
+ 	<reg32 offset="0xae17" name="SP_LPAC_ISDB_BATCH_COUNT" variants="A8XX-"/>
+@@ -5086,6 +5108,7 @@ by a particular renderpass/blit.
+ 	<reg32 offset="0x0005" name="CFG_DBGBUS_CNTLM">
+ 		<bitfield high="27" low="24" name="ENABLE"/>
+ 	</reg32>
++	<reg32 offset="0x0006" name="CFG_DBGBUS_OPL"/>
+ 	<reg32 offset="0x0008" name="CFG_DBGBUS_IVTL_0"/>
+ 	<reg32 offset="0x0009" name="CFG_DBGBUS_IVTL_1"/>
+ 	<reg32 offset="0x000a" name="CFG_DBGBUS_IVTL_2"/>
+@@ -5115,22 +5138,37 @@ by a particular renderpass/blit.
+ 		<bitfield high="31" low="28" name="BYTEL15"/>
+ 	</reg32>
+ 
++	<reg32 offset="0x001e" name="CFG_DBGBUS_IDX"/>
++	<reg32 offset="0x0026" name="CFG_DBGBUS_OVER"/>
+ 	<reg32 offset="0x002f" name="CFG_DBGBUS_TRACE_BUF1"/>
+ 	<reg32 offset="0x0030" name="CFG_DBGBUS_TRACE_BUF2"/>
++	<reg32 offset="0x0031" name="CFG_DBGBUS_TRACE_BUF3"/>
+ </domain>
+ 
+ <domain name="A7XX_CX_DBGC" width="32" varset="chip">
+ 	<!-- Bitfields shifted, but otherwise the same: -->
+-	<reg32 offset="0x0000" name="CFG_DBGBUS_SEL_A" variants="A7XX-">
++	<reg32 offset="0x0000" name="CFG_DBGBUS_SEL_A" variants="A7XX">
+ 		<bitfield high="7" low="0" name="PING_INDEX"/>
+ 		<bitfield high="24" low="16" name="PING_BLK_SEL"/>
+ 	</reg32>
+ </domain>
+ 
++<domain name="A8XX_CX_DBGC" width="32" varset="chip">
++	<!-- Bitfields shifted, but otherwise the same: -->
++	<reg32 offset="0x0000" name="CFG_DBGBUS_SEL_A" variants="A8XX-">
++		<bitfield high="7" low="0" name="PING_INDEX"/>
++		<bitfield high="27" low="16" name="PING_BLK_SEL"/>
++	</reg32>
++</domain>
++
+ <domain name="A6XX_CX_MISC" width="32" prefix="variant" varset="chip">
+ 	<reg32 offset="0x0001" name="SYSTEM_CACHE_CNTL_0"/>
+ 	<reg32 offset="0x0002" name="SYSTEM_CACHE_CNTL_1"/>
+ 	<reg32 offset="0x0039" name="CX_MISC_TCM_RET_CNTL" variants="A7XX-"/>
++	<reg32 offset="0x0083" name="CX_MISC_GFX_PWR_CLK_STATUS" variants="A8XX-">
++		<bitfield name="GX_GDSC_POWER_OFF" pos="3" type="boolean"/>
++		<bitfield name="GX_CLK_OFF" pos="4" type="boolean"/>
++	</reg32>
+ 	<reg32 offset="0x0087" name="CX_MISC_SLICE_ENABLE_FINAL" variants="A8XX"/>
+ 	<reg32 offset="0x0400" name="CX_MISC_SW_FUSE_VALUE" variants="A7XX-">
+ 		<bitfield pos="0" name="FASTBLEND" type="boolean"/>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_gmu.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_gmu.xml
+index 33404eb..b308273 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_gmu.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_gmu.xml
+@@ -141,6 +141,8 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<reg32 offset="0x1f9f0" name="GMU_BOOT_KMD_LM_HANDSHAKE"/>
+ 	<reg32 offset="0x1f957" name="GMU_LLM_GLM_SLEEP_CTRL"/>
+ 	<reg32 offset="0x1f958" name="GMU_LLM_GLM_SLEEP_STATUS"/>
++	<reg32 offset="0x1f880" name="GMU_CX_AO_COUNTER_L" variants="A7XX"/>
++	<reg32 offset="0x1f881" name="GMU_CX_AO_COUNTER_H" variants="A7XX"/>
+ 	<reg32 offset="0x1f888" name="GMU_ALWAYS_ON_COUNTER_L" variants="A6XX-A7XX"/>
+ 	<reg32 offset="0x1f840" name="GMU_ALWAYS_ON_COUNTER_L" variants="A8XX-"/>
+ 	<reg32 offset="0x1f889" name="GMU_ALWAYS_ON_COUNTER_H" variants="A6XX-A7XX"/>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_control_regs.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_control_regs.xml
+index 013cf08..39f96c4 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_control_regs.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_control_regs.xml
+@@ -3,6 +3,7 @@
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ <import file="freedreno_copyright.xml"/>
++<import file="adreno/adreno_common.xml"/>
+ 
+ <!--
+ 	This documents the internal register spaces used by the CP firmware since
+@@ -459,7 +460,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 
+ <!-- Starting with a750, the control registers are shuffled around -->
+ 
+-<domain name="A7XX_GEN3_CONTROL_REG" width="32">
++<domain name="A7XX_GEN3_CONTROL_REG" width="32" prefix="variant" varset="chip">
+ 	<reg32 name="COPROCESSOR_LOCK" offset="0x014"/>
+ 
+ 	<reg32 name="REG_WRITE_ADDR" offset="0x018"/>
+@@ -499,6 +500,12 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<reg64 name="LPAC_INSTR_BASE" offset="0x083"/>
+ 	<reg32 name="LPAC_CNTL" offset="0x085"/>
+ 
++	<reg64 name="DDE_BR_INSTR_BASE" offset="0x088" variants="A8XX-"/>
++	<reg32 name="DDE_BR_CNTL" offset="0x08a" variants="A8XX-"/>
++
++	<reg64 name="DDE_BV_INSTR_BASE" offset="0x08b" variants="A8XX-"/>
++	<reg32 name="DDE_BV_CNTL" offset="0x08d" variants="A8XX-"/>
++
+ 	<reg32 name="LOAD_STORE_RANGE_MIN" offset="0x0a2"/>
+ 	<reg32 name="LOAD_STORE_RANGE_LEN" offset="0x0a3"/>
+ 
+@@ -555,6 +562,8 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 		<bitfield name="RUNNING" pos="0"/>
+ 	</reg32>
+ 
++	<reg32 name="DDE_PM4_WRITE" offset="0x191" variants="A8XX-"/>
++
+ 	<reg64 name="AQE1_PREEMPT_BASE" offset="0x26e"/>
+ 	<reg64 name="AQE0_PREEMPT_BASE" offset="0x275"/>
+ 
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
+index f185b54..98174d8 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
+@@ -646,10 +646,10 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<value name="CP_NON_CONTEXT_REG_BUNCH" value="0x5d" variants="A7XX-"/>
+ 	<doc>
+ 		Write to a scratch memory that is read by CP_REG_TEST with
+-		SOURCE_SCRATCH_MEM set. It's not the same scratch as scratch registers.
++		SOURCE_OC_MEM set. It's not the same scratch as scratch registers.
+ 		However it uses the same memory space.
+ 	</doc>
+-	<value name="CP_MEM_TO_SCRATCH_MEM" value="0x49" variants="A7XX-"/>
++	<value name="CP_MEM_TO_OC_MEM" value="0x49" variants="A7XX-"/>
+ 
+ 	<doc>
+ 		Executes an array of fixed-size command buffers where each
+@@ -1039,6 +1039,11 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ </domain>
+ 
+ <domain name="CP_DRAW_AUTO" width="32">
++	<doc>
++		Draws (counter - NUM_VERTICES_OFFSET / 4) / STRIDE vertices, counter
++		read from NUM_VERTICES_BASE.  a7xx divides the counter by four too,
++		earlier gens use it as-is.
++	</doc>
+ 	<reg32 offset="0" name="0" type="vgt_draw_initiator_a4xx"/>
+ 	<reg32 offset="1" name="1">
+ 		<bitfield name="NUM_INSTANCES" low="0" high="31" type="uint"/>
+@@ -1048,7 +1053,8 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<bitfield name="NUM_VERTICES_OFFSET" low="0" high="31" type="uint"/>
+ 	</reg32>
+ 	<reg32 offset="5" name="5">
+-		<bitfield name="STRIDE" low="0" high="31" type="uint"/>
++		<!-- the CP masks the stride to 11 bits before forwarding it -->
++		<bitfield name="STRIDE" low="0" high="10" type="uint"/>
+ 	</reg32>
+ </domain>
+ 
+@@ -1255,6 +1261,12 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 			$dst = (($dst &amp; $src0) rot $rotate) | $src1
+ 
+ 		Here "rot" means rotate left.
++
++		If SRCn_IS_REG, the corresponding src is a register offset,
++		otherwise it is an immediate.
++
++		If DST_SCRATCH is set then the value modified is a scratch
++		ram address, instead of a register.
+ 	</doc>
+ 	<reg32 offset="0" name="0">
+ 		<bitfield name="DST_REG" low="0" high="17" type="hex"/>
+@@ -1286,7 +1298,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 			Treat things as 64B, allowing for a 64B atomic read of
+ 			registers.
+ 		-->
+-		<bitfield name="64B" pos="30" type="boolean"/>
++		<bitfield name="IS_64B" pos="30" type="boolean"/>
+ 		<bitfield name="ACCUMULATE" pos="31" type="boolean"/>
+ 	</reg32>
+ 	<stripe varset="chip" variants="A2XX-A4XX">
+@@ -1307,7 +1319,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<bitfield name="REG" low="0" high="17" type="hex"/>
+ 		<!-- number of registers/dwords copied is max(CNT, 1). -->
+ 		<bitfield name="CNT" low="18" high="29" type="uint"/>
+-		<bitfield name="64B" pos="30" type="boolean"/>
++		<bitfield name="IS_64B" pos="30" type="boolean"/>
+ 		<bitfield name="ACCUMULATE" pos="31" type="boolean"/>
+ 	</reg32>
+ 	<reg64 offset="1" name="DEST" type="waddress"/>
+@@ -1327,7 +1339,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<bitfield name="REG" low="0" high="17" type="hex"/>
+ 		<!-- number of registers/dwords copied is max(CNT, 1). -->
+ 		<bitfield name="CNT" low="18" high="29" type="uint"/>
+-		<bitfield name="64B" pos="30" type="boolean"/>
++		<bitfield name="IS_64B" pos="30" type="boolean"/>
+ 		<bitfield name="ACCUMULATE" pos="31" type="boolean"/>
+ 	</reg32>
+ 	<reg64 offset="1" name="DEST" type="waddress"/>
+@@ -1337,12 +1349,13 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ <domain name="CP_MEM_TO_REG" width="32">
+ 	<reg32 offset="0" name="0">
+ 		<bitfield name="REG" low="0" high="17" type="hex"/>
++		<!-- if set, all writes are to the same reg -->
++		<bitfield name="ONE_REG_WR" pos="18" type="boolean"/>
+ 		<!-- number of registers/dwords copied is max(CNT, 1). -->
+ 		<bitfield name="CNT" low="19" high="29" type="uint"/>
+ 		<!-- shift each DWORD left by 2 while copying -->
+ 		<bitfield name="SHIFT_BY_2" pos="30" type="boolean"/>
+-		<!-- does the same thing as CP_MEM_TO_MEM::UNK31 -->
+-		<bitfield name="UNK31" pos="31" type="boolean"/>
++		<bitfield name="WAIT_CACHE_FLUSH" pos="31" type="boolean"/>
+ 	</reg32>
+ 	<stripe varset="chip" variants="A2XX-A4XX">
+ 		<reg32 offset="1" name="SRC" type="address"/>
+@@ -1366,8 +1379,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<bitfield name="DOUBLE" pos="29" type="boolean"/>
+ 		<!-- execute CP_WAIT_FOR_MEM_WRITES beforehand -->
+ 		<bitfield name="WAIT_FOR_MEM_WRITES" pos="30" type="boolean"/>
+-		<!-- some other kind of wait -->
+-		<bitfield name="UNK31" pos="31" type="boolean"/>
++		<bitfield name="WAIT_CACHE_FLUSH" pos="31" type="boolean"/>
+ 	</reg32>
+ 	<reg64 offset="1" name="DST" type="waddress"/>
+ 	<reg64 offset="3" name="SRC_A" type="address"/>
+@@ -1954,13 +1966,13 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 	<enum name="source_type">
+ 		<value value="0" name="SOURCE_REG"/>
+ 		<!-- Don't confuse with scratch registers, this is a separate memory
+-			 written into by CP_MEM_TO_SCRATCH_MEM. -->
+-		<value value="1" name="SOURCE_SCRATCH_MEM" varset="chip" variants="A7XX-"/>
++			 written into by CP_MEM_TO_OC_MEM. -->
++		<value value="1" name="SOURCE_OC_MEM" varset="chip" variants="A7XX-"/>
+ 	</enum>
+ 	<reg32 offset="0" name="0">
+ 		<!-- the register to test -->
+ 		<bitfield name="REG" low="0" high="17" varset="source_type" variants="SOURCE_REG"/>
+-		<bitfield name="SCRATCH_MEM_OFFSET" low="0" high="17" varset="source_type" variants="SOURCE_SCRATCH_MEM"/>
++		<bitfield name="OC_MEM_OFFSET" low="0" high="17" varset="source_type" variants="SOURCE_OC_MEM"/>
+ 		<bitfield name="SOURCE" pos="18" type="source_type" addvariant="yes"/>
+ 		<!-- the bit to test -->
+ 		<bitfield name="BIT" low="20" high="24" type="uint"/>
+@@ -2277,10 +2289,10 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 	</reg32>
+ </domain>
+ 
+-<domain name="CP_MEM_TO_SCRATCH_MEM" width="32">
++<domain name="CP_MEM_TO_OC_MEM" width="32">
+ 	<doc>
+ 		Best guess is that it is a faster way to fetch all the VSC_CHANNEL_VISIBILITY registers
+-		and keep them in a local scratch memory instead of fetching every time
++		and keep them in a local on-chip memory instead of fetching every time
+ 		when skipping IBs.
+ 	</doc>
+ 	<reg32 offset="0" name="0">
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/gen_header.py b/cpp/pm4-a740/third_party/mesa-registers/xml/gen_header.py
+index d3b56a9..5a738a2 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/gen_header.py
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/gen_header.py
+@@ -816,7 +816,7 @@ class Parser(object):
+                         if reg == vreg:
+                             d[(usage, sanitize_variant(variant))].append(reg)
+                 else:
+-                    for variant in self.variants:
++                    for variant in sorted(self.variants):
+                         d[(usage, sanitize_variant(variant))].append(reg)
+ 
+         print("#ifdef __cplusplus")
+diff --git a/patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch b/patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch
+deleted file mode 100644
+index 62a3d25..0000000
+--- a/patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch
++++ /dev/null
+@@ -1,32 +0,0 @@
+-From: Elden NativeMetal Port <elden@local>
+-Subject: [PATCH 2/4] ir3/array_to_ssa: follow chains of removed trivial PHIs
+-
+-A removed trivial PHI can resolve to another PHI that was subsequently
+-removed. Follow the chain until a live definition is reached so IR3
+-array-to-SSA conversion never leaves dangling references to dead PHIs.
+-
+-Reference: Elden Turnip r35b (turnip-r35b-a830-errata-and-fixes.patch)
+-Pinned Mesa commit: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+----
+- src/freedreno/ir3/ir3_array_to_ssa.c | 9 +++++----
+- 1 file changed, 5 insertions(+), 4 deletions(-)
+-
+-diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+---- a/src/freedreno/ir3/ir3_array_to_ssa.c
+-+++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+-@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+- static struct ir3_register *
+- lookup_value(struct ir3_register *reg)
+- {
+--   if (!reg)
+--      return NULL;
+--   if (reg->instr->opc == OPC_META_PHI)
+--      return reg->instr->data;
+-+   /* A removed phi can resolve to another phi that was removed later, so
+-+    * follow the chain until we reach a definition that is kept.
+-+    */
+-+   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
+-+      reg = reg->instr->data;
+-    return reg;
+- }
+- 
+diff --git a/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch b/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
+index 8ce1f47..0e69076 100644
+--- a/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
++++ b/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
+@@ -1,24 +1,25 @@
+ From: Elden NativeMetal Port <elden@local>
+-Subject: [PATCH 3/4] ir3/opt_preamble: hoist uniform load_global/load_global_ir3 into preamble
++Subject: [PATCH 3/4] ir3/opt_preamble: hoist uniform load_global into preamble
+ 
+ Promote uniform global buffer loads into the shader preamble alongside
+ SSBO/image loads for Adreno 830 codegen efficiency.
+ 
++Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer exists.
++
++Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer exists.
++
+ Reference: Elden Turnip r32k (turnip-r32k-a830-ir3-and-fp16.patch)
+-Pinned Mesa commit: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
++Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
+ ---
+- src/freedreno/ir3/ir3_nir_opt_preamble.c | 2 ++
+- 1 file changed, 2 insertions(+)
+ 
+ diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+ --- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
+ +++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+-@@ -182,6 +182,8 @@ instr_cost(nir_instr *instr, const void *data)
++@@ -192,6 +192,7 @@ instr_cost(nir_instr *instr, const void
+  
+        case nir_intrinsic_load_ssbo:
+        case nir_intrinsic_load_ssbo_ir3:
+ +      case nir_intrinsic_load_global:
+-+      case nir_intrinsic_load_global_ir3:
+        case nir_intrinsic_get_ssbo_size:
+        case nir_intrinsic_image_load:
+        case nir_intrinsic_bindless_image_load:
+diff --git a/patches/0004-darwin-host-freedreno-tools-build.patch b/patches/0004-darwin-host-freedreno-tools-build.patch
+index 8a7aff5..4d7049b 100644
+--- a/patches/0004-darwin-host-freedreno-tools-build.patch
++++ b/patches/0004-darwin-host-freedreno-tools-build.patch
+@@ -6,18 +6,19 @@ macOS/Darwin with -Dgallium-drivers= -Dvulkan-drivers= -Dtools=freedreno
+ (zero Vulkan/OpenGL/Turnip runtime built) and fixes Darwin-specific
+ Mach-O LC_UUID, CTR_EL0, and open_memstream roundtrip portability.
+ 
+-Pinned Mesa commit: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
++Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
++the refreshed Darwin hunks are not compiled on Linux hosts.
++
++Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
++the refreshed Darwin hunks are not compiled on Linux hosts.
++
++Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
+ ---
+- meson.build                        |  1 +
+- src/freedreno/ir3/ir3_disk_cache.c |  3 ++-
+- src/freedreno/ir3/ir3_shader.c     | 18 ++++++++++++++----
+- src/util/cache_ops_aarch64.c       |  7 +++++++
+- 4 files changed, 24 insertions(+), 5 deletions(-)
+ 
+ diff --git a/meson.build b/meson.build
+ --- a/meson.build
+ +++ b/meson.build
+-@@ -985,6 +985,7 @@ if with_clc
++@@ -1060,6 +1060,7 @@ if with_gallium_rusticl or with_microsof
+  endif
+  
+  with_gfx_compute = [
+@@ -25,12 +26,12 @@ diff --git a/meson.build b/meson.build
+    with_any_opengl,
+    with_any_vk,
+    with_clc,
+-diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+---- a/src/freedreno/ir3/ir3_disk_cache.c
+-+++ b/src/freedreno/ir3/ir3_disk_cache.c
+-@@ -37,7 +37,8 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
++diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
++--- a/src/freedreno/ir3/ir3_disk_cache.cpp
+++++ b/src/freedreno/ir3/ir3_disk_cache.cpp
++@@ -38,7 +38,8 @@ ir3_disk_cache_init(struct ir3_compiler
+     const struct build_id_note *note =
+-       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
++       build_id_find_nhdr_for_addr((const void *)ir3_disk_cache_init);
+     unsigned build_id_len = build_id_length(note);
+ -   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+ +   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
+@@ -41,7 +42,7 @@ diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cac
+ diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+ --- a/src/freedreno/ir3/ir3_shader.c
+ +++ b/src/freedreno/ir3/ir3_shader.c
+-@@ -352,17 +352,27 @@ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v
++@@ -414,17 +414,27 @@ create_roundtrip_variant(struct ir3_shad
+     char *disasm_data = NULL;
+     size_t disasm_size = 0;
+     FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);

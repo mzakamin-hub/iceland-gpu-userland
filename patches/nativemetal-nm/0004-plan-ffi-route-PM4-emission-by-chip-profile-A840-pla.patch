@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 4/8] plan/ffi: route PM4 emission by chip profile; A840
+Subject: [PATCH 04/22] plan/ffi: route PM4 emission by chip profile; A840
  planner limits
 
 native-metal-v2-ffi: pm4_route_for_chip() picks the emitter instance
@@ -20,6 +20,7 @@ The 7 examples plan for NM_PLAN_CHIP_ID when set (host chain only).
 cargo test: schema 4, backend 17, metal-plan 28, ffi 25 (all pass).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/rust/metal-plan/examples/emit_gmem_3d_batch.rs b/rust/metal-plan/examples/emit_gmem_3d_batch.rs
 index 81347a0..d3526ad 100644
@@ -185,10 +186,10 @@ index 9f8da7e..ac85d2a 100644
      let mut best_h = 0u32;
      let mut best_tiles = u32::MAX;
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 74b4827..d550384 100644
+index 05369e6..6da78de 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -192,14 +192,20 @@ struct NmPm4SegmentedResult {
+@@ -216,14 +216,20 @@ struct NmPm4SegmentedResult {
  /// chip id, flags) as u32, then the raw CommandBatch bytes. Sandboxed processes that cannot write
  /// the cache directory simply skip the dump.
  #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -211,7 +212,7 @@ index 74b4827..d550384 100644
      let site_str = if got == 1 {
          unsafe { core::ffi::CStr::from_ptr(site.as_ptr()) }
              .to_string_lossy()
-@@ -265,6 +271,63 @@ unsafe extern "C" {
+@@ -297,6 +303,63 @@ unsafe extern "C" {
          out_capacity_words: u32,
          out_word_count: *mut u32,
      ) -> i32;
@@ -275,7 +276,7 @@ index 74b4827..d550384 100644
  }
  
  pub const NM_V2_OK: i32 = 0;
-@@ -2678,20 +2741,26 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+@@ -2710,20 +2773,26 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
          let fs_va = fs_desc.gpu_addr.va;
          let pso_pl = pso.to_payload(vs_va, fs_va);
          let mrt_pl = ext.map(|e| e.to_payload());
@@ -312,7 +313,7 @@ index 74b4827..d550384 100644
              };
              if st == 0 {
                  NM_V2_OK
-@@ -2701,7 +2770,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+@@ -2733,7 +2802,7 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
          }
          #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
          {
@@ -321,7 +322,7 @@ index 74b4827..d550384 100644
              // Non-macOS / `cargo test` deterministic mock (real C++ compiler is verified by
              // `pm4_a740_test` + macOS ObjC++ host test linking `libpm4_a740.a`).
              if max_dwords < 4 {
-@@ -7444,22 +7513,42 @@ fn batch_commit_impl(
+@@ -7621,22 +7690,42 @@ fn batch_commit_impl(
          };
  
          #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -367,17 +368,11 @@ index 74b4827..d550384 100644
              let lrz_tracker_ptr: *mut NmPm4LrzTracker = if let Some(ref mut tr) = lrz_guard {
                  if lrz_reset_tracker {
                      **tr = NmPm4LrzTracker::default();
-@@ -7525,18 +7614,32 @@ fn batch_commit_impl(
-                 _pad6: 0,
+@@ -7703,7 +7792,15 @@ fn batch_commit_impl(
              };
+             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
              let rc = unsafe {
--                nm_pm4_a740_emit_batch_inprocess_borrowed(
--                    frozen.batch_bytes.as_ptr(),
--                    frozen.batch_bytes.len(),
--                    as_gen,
--                    &cfg,
--                    &mut seg_res,
--                )
+-                if let Some(ref oq) = oq_cfg {
 +                if route == Pm4Route::A8xx {
 +                    nm_pm4_a8xx_emit_batch_inprocess_borrowed(
 +                        frozen.batch_bytes.as_ptr(),
@@ -386,15 +381,12 @@ index 74b4827..d550384 100644
 +                        &cfg,
 +                        &mut seg_res,
 +                    )
-+                } else {
-+                    nm_pm4_a740_emit_batch_inprocess_borrowed(
-+                        frozen.batch_bytes.as_ptr(),
-+                        frozen.batch_bytes.len(),
-+                        as_gen,
-+                        &cfg,
-+                        &mut seg_res,
-+                    )
-+                }
++                } else if let Some(ref oq) = oq_cfg {
+                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+                         frozen.batch_bytes.as_ptr(),
+                         frozen.batch_bytes.len(),
+@@ -7723,9 +7820,13 @@ fn batch_commit_impl(
+                 }
              };
              if rc != 0 {
 -                let fail_detail = emit_failure_detail(rc, &frozen.batch_bytes, as_gen, &cfg);
@@ -409,7 +401,7 @@ index 74b4827..d550384 100644
                      if p.is_null() {
                          ""
                      } else {
-@@ -7545,7 +7648,8 @@ fn batch_commit_impl(
+@@ -7734,7 +7835,8 @@ fn batch_commit_impl(
                  };
                  if let Ok(mut g) = d.inner.lock() {
                      g.last_error = format!(
@@ -419,7 +411,7 @@ index 74b4827..d550384 100644
                          rc,
                          pm4_detail,
                          frozen.batch_bytes.len(),
-@@ -7558,7 +7662,7 @@ fn batch_commit_impl(
+@@ -7747,7 +7849,7 @@ fn batch_commit_impl(
                  }
                  return NM_V2_ERR_EMIT;
              }
@@ -428,7 +420,7 @@ index 74b4827..d550384 100644
          };
          #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
          let seg_res = &borrowed_pm4.0;
-@@ -8583,6 +8687,21 @@ mod tests {
+@@ -8785,6 +8887,21 @@ mod tests {
          nm_v2_device_destroy(dev);
      }
  

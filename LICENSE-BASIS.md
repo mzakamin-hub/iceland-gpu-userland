@@ -1,58 +1,115 @@
 # Licence basis of the NativeMetal-derived material
 
-This note records why the patch series under `patches/nativemetal-nm/` and the `nm` job of
-`.github/workflows/nm.yml` may be published here. Attribution and the MIT text: `NOTICE`.
+This note records why the patch series under `patches/nativemetal-nm/` and `patches/mesa-iceland-nm/` and the `nm`
+job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT text: `NOTICE`.
 
-## Why a patch series and not a vendored tree
+## Why patch series and not vendored trees
 
-The job fetches UniXNU/NativeMetal at its public commit `b17c4b77bed15a6de105e2e8712ad1bd095e19e8` and applies
-`patches/nativemetal-nm/0001-0017` with `git am`, as this repository already does for Mesa and AdrenoMetal
-(fixed public commits plus patches). This repository therefore carries only the changes (18 patches: 0001-0017 and 0016b), not the 194
-upstream files, and none of the upstream files that have no licence marking. Patches 0009-0011 (gen8 descriptors and
-emitter fixes, the A840 live route, the ObjC A840 path) add only files with an SPDX MIT line and change files already
-in the series or carrying an SPDX MIT line / an MIT crate licence; register and packet facts in them are cited from
-Mesa / Turnip (MIT), and they reuse Elden's MIT `pm4-a830` packers already carried by patch 0001.
+The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
+`patches/nativemetal-nm/0001-0022` with `git am`, and it fetches Mesa at the public commit
+`64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
+with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
+plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
+tree, and none of the upstream NativeMetal files that have no licence marking, with the one class of exception named
+under "Mesa register files" below.
 
-Patches 0012-0016 change 12 files and add 1; every one of the 13 carries an SPDX MIT line, so the table of files
-without an SPDX line below is unchanged:
+## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
-| Patch | What | Files | Mesa / Turnip fact it follows (named in comments, no text copied) |
-|---|---|---|---|
-| 0012 | gen8 cleans UCHE with CACHE_CLEAN, and before a CP read | `cpp/pm4-a740/src/emitter.cpp`, `ib_writer.cpp` | the event Turnip emits for the same barrier on this chip |
-| 0013 | CP_WAIT_FOR_ME before CP_MEMCPY | `cpp/pm4-a740/src/emitter.cpp` | packet ordering, measured on the device |
-| 0014 | trim the shared VS + FS const file | `cpp/air-to-nir/` (5 files), `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | `ir3_trim_constlen`, `key.safe_constlen` |
-| 0015 | accept ir3 branchstack 64, name the refusing check | `cpp/pm4-a740/` (5 files), `cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp` (new) | `ir3_shader_branchstack_hw` (maximum 64, 7-bit field) |
-| 0016 | the host test compares the gen8 texture descriptor at its own words (test only) | `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` | `a8xx_descriptors.xml`: the VA is words 0 / 1 of `A8XX_TEX_MEMOBJ` |
+Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 22 patches on `f884d7e` (upstream's merges of its
+pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
-Patch 0016b (r7's staging pool check follows the texture's layout) changes one file and adds none:
-`objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT line). It is applied after 0016 and before
-0017; it and 0016 change different places of that file, so either order of the two applies. It follows no Mesa /
-Turnip fact: it states what our own driver does on gen8 (no UBWC, so no staging BO for a linear target).
+| Now | Before | What |
+|---|---|---|
+| 0001-0011 | 0001-0011 | unchanged in content, re-made on `f884d7e` (conflicts with upstream's new emitter and FFI code resolved by hand) |
+| 0012 | new | ObjC: the three iPadOS-only OpenGL ES probe paths of upstream pull request 67 are compiled only when not macOS |
+| 0013 | new | air-to-nir: `air.sincos` / `sinpi` / `cospi` / `tanpi` / `modf` (breezeczz/NativeMetal `f0899a2`, unchanged; `NOTICE` item 5) |
+| 0014 | new | the Mesa pin moves to mesa-iceland-nm (see "Mesa" below) |
+| 0015 | new | occlusion queries on gen8 (Adreno 840): upstream's pull request 68 wired for the A8XX emitter |
+| 0016 | 0012 | gen8 cleans UCHE with CACHE_CLEAN, and before a CP read |
+| 0017 | 0013 | CP_WAIT_FOR_ME before CP_MEMCPY |
+| 0018 | 0014 | trim the shared VS + FS const file |
+| 0019 | 0015 | accept ir3 branchstack 64, name the refusing check |
+| 0020 | 0016 | the host test compares the gen8 texture descriptor at its own words (test only) |
+| 0021 | 0016b | r7's staging pool check follows the texture's layout (test only) |
+| 0022 | 0017 | the GPU status poll after a failed or timed-out wait, with its tests |
 
-Patch 0017 (the GPU status poll after a failed or timed-out wait, with its tests) changes four files and adds none:
-`objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `NativeMetalV2FFI.h` and `tests/nmv2_objc_runtime_test.mm` (each
-with an SPDX MIT line) and `rust/native-metal-v2-ffi/src/lib.rs` (no SPDX line; its crate declares
-`license.workspace = true`, MIT). It follows no Mesa / Turnip fact: it reads the status record our own kernel
-answers. The table of files without an SPDX line below is unchanged.
+Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
+SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
+packet facts in them are cited from Mesa / Turnip (MIT), and they reuse Elden's MIT `pm4-a830` packers already carried
+by patch 0001.
 
-The number 0012 was first used on 5 Dec 2026 for a patch that built the bundle without the real-time executors. That
-patch was withdrawn the same day (see ChangeWord below); the number now names the UCHE clean patch.
+The new patches and the Mesa / Turnip facts they follow (named in comments, no text copied):
 
-## UniXNU/NativeMetal at b17c4b77be
+| Patch | Files | Basis |
+|---|---|---|
+| 0012 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours: a `TARGET_OS_OSX` condition around three upstream lines |
+| 0013 | `cpp/air-to-nir/src/air_to_nir.cpp` (SPDX MIT) | the same file of breezeczz/NativeMetal `f0899a2`, which carries the SPDX MIT line |
+| 0014 | 22 files: see "Mesa" below | Mesa (MIT) and Elden (MIT) |
+| 0015 | `cpp/pm4-a740/src/emitter.cpp`, `sysmem_3d.cpp`, `cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h`, `pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp`, `rust/metal-plan/examples/emit_oq_batch.rs` (new) (each SPDX MIT) and `rust/native-metal-v2-ffi/src/lib.rs` (MIT crate) | Turnip's `emit_counter_barrier` on A8XX (WFI + CP_BARRIER after the closing ZPASS_DONE) and `tu7_wait_for_rb_done` (RB_DONE_TS to an on-chip slot, CP_WAIT_REG_MEM, clear) |
+| 0016 | `cpp/pm4-a740/src/emitter.cpp`, `ib_writer.cpp` | the event Turnip emits for the same barrier on this chip |
+| 0017 | `cpp/pm4-a740/src/emitter.cpp` | packet ordering, measured on the device |
+| 0018 | `cpp/air-to-nir/` (5 files), `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | `ir3_trim_constlen`, `key.safe_constlen` |
+| 0019 | `cpp/pm4-a740/` (5 files), `cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp` (new) | `ir3_shader_branchstack_hw` (maximum 64, 7-bit field) |
+| 0020 | `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` | `a8xx_descriptors.xml`: the VA is words 0 / 1 of `A8XX_TEX_MEMOBJ` |
+| 0021 | the same test file | none: it states what our own driver does on gen8 (no UBWC, so no staging BO for a linear target) |
+| 0022 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `NativeMetalV2FFI.h`, `tests/nmv2_objc_runtime_test.mm` (each SPDX MIT), `rust/native-metal-v2-ffi/src/lib.rs` (MIT crate) | none: it reads the status record our own kernel answers |
+
+The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
+executors. That patch was withdrawn the same day (see ChangeWord below).
+
+## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.
-- 62 `SPDX-License-Identifier: MIT` lines (61 `MIT`, 1 `MIT.`), one per file, in the C/C++/ObjC sources and headers.
+- 62 `SPDX-License-Identifier: MIT` lines in 61 files (49 `MIT`, 12 `MIT */`, 1 `MIT.`), in the C/C++/ObjC sources
+  and headers and in some tools.
 - `Cargo.toml` `[workspace.package] license = "MIT"`; every workspace crate declares `license.workspace = true`,
   except `schema/rust`, which declares `license = "MIT"` itself. The Rust sources of those crates carry no SPDX
   line; their licence comes from their crate manifest.
-- Taken: files with an SPDX MIT line, and the Rust sources of the MIT crates above.
-- Never taken: files with neither (README files, Python tools, JSON manifests, `linux-busybox/`, the `.ir3.bin`
-  test assets), and `gpu-debug-harness` (0 paths in the pinned tree, 0 in the series).
+- Taken: files with an SPDX MIT line, the Rust sources of the MIT crates above, and the Mesa register files below.
+- Never taken: files with neither (README files, unmarked Python tools, JSON manifests, `linux-busybox/`, the
+  `.ir3.bin` test assets), and `gpu-debug-harness` (0 paths in the pinned tree, 0 in the series).
 - The build reads the following unmarked upstream files without this repository carrying them: `Cargo.toml` /
   `Cargo.lock` / the crate manifests (the licence declarations themselves) and `.cargo/config.toml` (a linker
   setting for `aarch64-unknown-linux-musl`, unused on macOS).
-- Mesa's register headers under `cpp/pm4-a740/third_party/mesa-registers/generated/` are generated from Mesa's
-  freedreno register database (MIT, Mesa commit `85fda3b36405`).
+
+## Mesa
+
+- Base: Mesa `staging/26.3` at `64d51cb791a6` (26.3.1), fetched from the mirror `pins/inputs.json` names
+  (`mesa_nm`). Mesa's freedreno, ir3, NIR and Turnip code is MIT.
+- `patches/mesa-iceland-nm/0001-0103`: 100 changes taken from Mesa's main branch and merge requests (the gen8 series
+  the same hardware's Linux Mesa build carries, and newer gen8 / ir3 / Turnip fixes); each patch message names its
+  Mesa author and its source (merge request and main commit). Each keeps its author's own name, address and date in
+  the patch's `From:` and `Date:` lines, exactly as in the source (the Mesa main commit where there is one, otherwise
+  the merge request's commit), and the addresses in its message (`Signed-off-by`, `Reviewed-by`). 92 are the source's
+  change unchanged. 10 were adapted by this project and say what differs in the message, with a `Backported-by`
+  line: 0014, 0022 and 0095 (3-way apply, context), 0027 and 0097-0100 (upstream CI expectation lists not taken),
+  0082 (one local variable that 26.3 does not have) and 0101 (a hand-resolved conflict). Only 0103 is authored by
+  this project.
+  Two (0076, 0077) are the Armada distribution's freedreno A8XX patches (`NOTICE` item 3): Armada's `LICENSE.md`
+  licenses modifications to bundled software under the terms of the software modified, here Mesa's MIT. One (0103)
+  adds `SERIES.md`, ours.
+- The job checks the result: the series' SHA-256 and, after `git am`, the Git tree
+  `e4b224fa378a7fa103e9e35308462ae13344e999`. That tree is the head of this project's branch `mesa-iceland-nm`.
+  (`8f28923772f1` in NativeMetal's revision strings is the commit id that branch had before the patch authors were
+  restored. Between that commit and this tree only `SERIES.md` differs, a text file no build reads; the tree is what
+  is checked.)
+- NativeMetal patch 0014 moves NativeMetal to that Mesa. Its 22 files: the compiler revision strings and two ir3 /
+  NIR API renames (5 files with an SPDX MIT line, 2 MIT-marked Python tools), `emitter.cpp` (one field rename),
+  `freedreno_pm4.h` and `gen_header.py` (Mesa files with an SPDX MIT line), the Mesa register files below, and
+  NativeMetal's three Mesa patches under `patches/` (Elden's, MIT: 0002 is removed because the base has it, 0003 and
+  0004 are re-made for the base).
+
+### Mesa register files (the exception: upstream NativeMetal files without an SPDX line that the series changes)
+
+NativeMetal vendors part of Mesa's freedreno register database and the headers generated from it under
+`cpp/pm4-a740/third_party/mesa-registers/`. Upstream NativeMetal's copies carry no SPDX line of their own, but they
+are Mesa's: the XML files are copies of `src/freedreno/registers/adreno/*.xml` (each imports
+`freedreno_copyright.xml`, the MIT text), and the headers are the output of Mesa's `gen_header.py` over them. Patch
+0014 replaces their content with the same files of the Mesa tree above, so both sides of every hunk are Mesa (MIT):
+
+- `xml/adreno/a6xx.xml`, `a6xx_gmu.xml`, `adreno_control_regs.xml`, `adreno_pm4.xml`
+- `generated/a6xx.xml.h`, `a6xx-pack.xml.h`, `adreno_pm4.xml.h`, `adreno-pm4-pack.xml.h`, `adreno_control_regs.xml.h`
 
 ## UniXNU-Elden at f1609a8417
 
@@ -66,25 +123,27 @@ patch was withdrawn the same day (see ChangeWord below); the number now names th
 register facts from its MIT files (`A830Regs.h`, `Adreno830Start.cpp`) in comments.
 
 Never taken: `gpu-metal/adreno-metal/` and `gpu-metal/adreno-metal-v2/` (their `metal2vulkan` patches are
-GPL-2.0-or-later OR LGPL-3.0-or-later, line 30-31), and Elden's patch `0001-freedreno-a830-QCTDD10982019-...`.
+GPL-2.0-or-later OR LGPL-3.0-or-later, line 30-31), and Elden's patch `0001-freedreno-a830-QCTDD10982019-...`
+(the Mesa series carries Mesa's own change for that quirk instead, patch 0101 of `patches/mesa-iceland-nm/`).
 
-## Files in the series without an SPDX line
+## Files in the NativeMetal series without an SPDX line
 
 | File | Basis |
 |---|---|
 | `cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_descriptors.xml.h` | Elden native-metal-a830 (MIT); generated from Mesa (MIT) |
 | `cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h` | same |
-| `patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch` | Elden native-metal-a830 (MIT); a patch to Mesa (MIT) |
+| the nine Mesa register files listed above | Mesa (MIT) |
+| `patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch` (added by 0001, removed by 0014) | Elden native-metal-a830 (MIT); a patch to Mesa (MIT) |
 | `patches/0003-ir3-nir-opt-preamble-promote-load-global.patch` | same |
 | `patches/0004-darwin-host-freedreno-tools-build.patch` | same |
 | `rust/backend-linux-msm/src/lib.rs` | crate `backend-linux-msm`, Cargo `license` MIT |
 | `rust/backend-xnu-adreno/src/chip.rs`, `lib.rs`, `transport.rs` | crate `backend-xnu-adreno`, Cargo MIT (`chip.rs` started as Elden native-metal-a830, MIT) |
 | `rust/metal-plan/src/layout.rs`, `lib.rs` | crate `metal-plan`, Cargo MIT |
-| `rust/metal-plan/examples/emit_*.rs` (7 files, `emit_cp_packets_batch.rs` new) | crate `metal-plan`, Cargo MIT |
+| `rust/metal-plan/examples/emit_*.rs` (7 files without the line; `emit_oq_batch.rs`, new, has it) | crate `metal-plan`, Cargo MIT |
 | `rust/native-metal-v2-ffi/src/lib.rs` | crate `native-metal-v2-ffi`, Cargo MIT |
 | `schema/rust/src/resource.rs` | crate `native-metal-schema`, Cargo `license = "MIT"` |
 
-## ChangeWord (from ios-on-switch-lmao, in NativeMetal b17c4b77be)
+## ChangeWord (from ios-on-switch-lmao, in NativeMetal f884d7ea60)
 
 - NativeMetal's `ChangeWord` (`objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, used by `RealtimeExecutor`) says it is
   adapted from `drivers/TegraGM20BMetal/word_wait.h` of brunostjohn/ios-on-switch-lmao, commit `2f29f78ff`.
@@ -94,15 +153,15 @@ GPL-2.0-or-later OR LGPL-3.0-or-later, line 30-31), and Elden's patch `0001-free
 - Basis taken (owner decision, 5 Dec 2026): the file's own SPDX MIT line, the per-file statement of its author. The
   code is built from upstream NativeMetal at the pin; this repository carries none of its text. Credit: `NOTICE` item 4.
 - If the author states otherwise, the bundle is rebuilt without the executors (an off switch as in the first,
-  withdrawn patch 0012) until the owner decides.
+  withdrawn patch 0012 of the old series) until the owner decides.
 
 ## Left out of the series (present on the source branch, not published)
 
 | File | Why |
 |---|---|
 | `tools/run_objc_tests.py` | NativeMetal file with no SPDX line, not in a crate (the change was one comment). The job uses `scripts/nm-objc-tests.sh` instead. |
-| `tools/verify_mesa_pin.py` | NativeMetal file with no SPDX line, not in a crate; not used by the job |
-| `manifests/mesa_pin.json` | same |
+| `tools/verify_mesa_pin.py` | NativeMetal file with no SPDX line, not in a crate; not used by the job (the job checks the Mesa tree itself) |
+| `manifests/mesa_pin.json` | same; the job's Mesa pin is `pins/inputs.json` `mesa_nm` |
 | `tools/build_mesa_host.py` | Elden (MIT) but unmarked and not used by the job |
 | `cpp/air-to-nir/tools/run_a830_air_tests.py` | same |
 | `cpp/pm4-a830/tools/run_pm4_a830_tests.py` | same |

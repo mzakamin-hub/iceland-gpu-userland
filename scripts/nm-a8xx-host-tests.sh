@@ -3,7 +3,7 @@
 #   a8xx_desc_route_test  gen8 bindless descriptors and their per-chip routing (A7XX packers unchanged)
 #   a8xx_live_route_test  the live emit call the FFI makes on macOS (borrowed in-process emit, live config) over
 #                         metal-plan's example batches planned for the A840 and for the A740
-#   a8xx_pipe_limits_test render-pipeline register limits on both instances (patch 0015: ir3 branchstack 64 binds,
+#   a8xx_pipe_limits_test render-pipeline register limits on both instances (patch 0019: ir3 branchstack 64 binds,
 #                         66 is refused and the refusal names its check)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
 set -euo pipefail

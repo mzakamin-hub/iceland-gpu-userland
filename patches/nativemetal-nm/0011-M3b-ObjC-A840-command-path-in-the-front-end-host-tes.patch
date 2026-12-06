@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:09:23 +0200
-Subject: [PATCH 11/11] M3b ObjC: A840 command path in the front end; host test
+Subject: [PATCH 11/22] M3b ObjC: A840 command path in the front end; host test
  follows the mock chip
 
 - NativeAdrenoMetalV2.mm: nm_v2_host_test_emit_last_batch_pm4 emits with the instance the live
@@ -23,8 +23,10 @@ Not run here: the ObjC++ code compiles only on macOS (CI); the A840 corpus preco
 air-to-nir is in nm0c's STATUS.md.
 sheng: nothing (sheng's NativeMetal is A740 only).
 
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index d3afe90..9183e98 100644
+index 4a7ba9c..9a2d479 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -221,10 +221,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
@@ -41,10 +43,10 @@ index d3afe90..9183e98 100644
      }
      struct ir3_compiler_options opts{};
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 3a885a6..faa7552 100644
+index a9089e3..5dc808d 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2503,6 +2503,13 @@ struct NMV2ChipIdentity {
+@@ -2505,6 +2505,13 @@ struct NMV2ChipIdentity {
      NSString *productName;
      NSString *familyName;
  };
@@ -58,7 +60,7 @@ index 3a885a6..faa7552 100644
  static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
      if (chip_id == NM_ADRENO840_CHIP_ID) {
          return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
-@@ -6672,8 +6679,16 @@ nmv2_ios_root_unlocked:
+@@ -6674,8 +6681,16 @@ nmv2_ios_root_unlocked:
          if (n == 16u || n == 64u || (n & 255u) == 0u) {
              NmPm4PassEmitStats ps{};
              NmPm4FbGuardStats fb{};
@@ -77,7 +79,7 @@ index 3a885a6..faa7552 100644
              const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
              const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
              const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
-@@ -6704,7 +6719,7 @@ nmv2_ios_root_unlocked:
+@@ -6706,7 +6721,7 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
                     (unsigned long long)ps.a740_high_tile_demoted,
@@ -86,7 +88,7 @@ index 3a885a6..faa7552 100644
                     (unsigned long long)fb.gmem_kept,
                     (unsigned long long)fb.sysmem_demoted,
                     (unsigned long long)poolH,
-@@ -24706,7 +24721,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -25366,7 +25381,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  
      NMV2DeviceState *constDevSt = needCsBindless
          ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
@@ -95,7 +97,7 @@ index 3a885a6..faa7552 100644
      const BOOL needConstsUpload = pipelineJustChanged || (isA750 && needCsBindless);
  
      uint32_t dpWords[16] = {};
-@@ -26577,7 +26592,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -27301,7 +27316,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  
      const BOOL emittedBindless = needVsBindless || needFsBindless;
      NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
@@ -104,7 +106,7 @@ index 3a885a6..faa7552 100644
      if (pipelineJustChanged || (isA750 && emittedBindless)) {
          if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
              bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
-@@ -34210,8 +34225,12 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+@@ -35006,8 +35021,12 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
      cfg.max_segments = 128u;
      cfg.chip_id = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
      cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
@@ -119,7 +121,7 @@ index 3a885a6..faa7552 100644
      }
      const BOOL ok = (res.word_count > 0u && res.word_count <= maxWords && res.words != nullptr);
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index db5df5f..c0f3544 100644
+index 514192c..211a467 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -48,6 +48,19 @@
@@ -205,7 +207,7 @@ index db5df5f..c0f3544 100644
      assert(msTex.allocatedSize == resTex.allocatedSize);
      // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
      uint32_t msDw[16]{}, resDw[16]{};
-@@ -3371,7 +3406,7 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
+@@ -3427,7 +3462,7 @@ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
          NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
          assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
          assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);

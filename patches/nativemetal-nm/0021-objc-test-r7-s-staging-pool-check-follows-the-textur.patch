@@ -1,8 +1,8 @@
-From a7af46d6933e44a9e2ab5ebacd733dcaae62a152 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:34:19 +0200
-Subject: [PATCH] objc test: r7's staging pool check follows the texture's
- layout (iceland NMNEXT 0016b)
+Subject: [PATCH 21/22] objc test: r7's staging pool check follows the
+ texture's layout (iceland NMNEXT 0016b)
 
 With NM_V2_MOCK_DEVICE=a840 the ObjC runtime test ended in test_r7_single_sample_and_staging_pool at
 "idleBuf0 >= 2" (CI run 47541294351, after patch 0016 let the descriptor check pass). Part C expects two
@@ -21,12 +21,9 @@ zeroing check that follows runs as before. No driver change.
 Not compiled here (the ObjC tests need the macOS SDK): the nm workflow's two ObjC runtime steps are its check.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
----
- .../tests/nmv2_objc_runtime_test.mm           | 20 +++++++++++++++++--
- 1 file changed, 18 insertions(+), 2 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index dcd4887..1bf5fee 100644
+index 6df067c..92faa01 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -3156,6 +3156,10 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
@@ -77,6 +74,3 @@ index dcd4887..1bf5fee 100644
      assert(stageA1 == stageA0);
  
      // Shared linear texture pool hit MUST still zero previous owner's pixels!
--- 
-2.43.0
-

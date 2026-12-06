@@ -1,30 +1,48 @@
 NOTICE for the NativeMetal-derived material in this repository
 
-Scope: the patch series under patches/nativemetal-nm/ and the files the `nm` job of
-.github/workflows/nm.yml builds from it (NMAdrenoMetal.bundle and its link record). The rest of this
+Scope: the patch series under patches/nativemetal-nm/ and patches/mesa-iceland-nm/, and the files the `nm` job of
+.github/workflows/nm.yml builds from them (NMAdrenoMetal.bundle and its link record). The rest of this
 repository is not covered by this notice. The basis for each licence statement below is recorded in
 LICENSE-BASIS.md.
 
 1. UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal), commit
-   b17c4b77bed15a6de105e2e8712ad1bd095e19e8, fetched by the job at build time and changed by the
-   patch series.
+   f884d7ea60213e366d6b3da4d3427ac151b41ad2, fetched by the job at build time and changed by the
+   patch series patches/nativemetal-nm/.
    Copyright (c) UniXNU/NativeMetal contributors. MIT licence (text below).
 
 2. UniXNU-Elden (https://github.com/Thxsry/unixnu-elden), commit
    f1609a8417ad34aabbedb9244040832be232663d: the Adreno 830 (gen8) delta of
-   gpu-metal/native-metal-a830/ (patch 0001: a8xx register headers, Mesa patches 0002-0004,
+   gpu-metal/native-metal-a830/ (patch 0001: a8xx register headers, Mesa patches 0003-0004,
    air-to-nir A830 support, pm4-a830 descriptors / emitter / tests, chip profile) and Adreno 830
    facts cited from drivers/adreno830/ (MIT files only).
    Copyright (c) UniXNU-Elden contributors (LICENSES/MIT.txt there: "NativeAdreno contributors").
    MIT licence (text below).
 
-3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d:
-   register headers generated from the freedreno register database, and patches against Mesa,
-   carried in items 1-2. Patches 0012-0016 follow what Mesa's ir3 compiler and its Turnip driver do
-   on gen8 (cache clean before a CP read, the const-file trim, the branch-stack limit, the A8XX
-   descriptor word layout); they name the Mesa function or file in comments and copy no Mesa text.
+3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), branch staging/26.3 at commit
+   64d51cb791a6b34f1eea277bf64fda9483cee065 (26.3.1), fetched by the job at build time, plus the series
+   patches/mesa-iceland-nm/ (103 patches; the result is the tree
+   e4b224fa378a7fa103e9e35308462ae13344e999, named "mesa-iceland-nm 8f28923772f1" in NativeMetal's
+   revision strings):
+   - 100 patches are changes from Mesa's own main branch and merge requests (freedreno, ir3, Turnip, NIR,
+     the Vulkan runtime), each carried under its Mesa author's own name, address and date (the patch's
+     From: and Date: lines, as in the source commit) with its source in the patch message; ten of them
+     differ from their source (backports) and say so in the message.
+     Copyright (c) their respective authors, the Mesa contributors.
+   - 2 patches (0076, 0077: freedreno A8XX, wait for the ZPASS_DONE sample count writes; an RB_DONE_TS
+     event after each draw) come from the Armada distribution
+     (https://github.com/armada-os/armada, pull request 894, packages/mesa/patches/0016 and 0017).
+     Copyright the Armada contributors. Armada's LICENSE.md licenses its modifications to bundled
+     software under the terms of the software modified; these modify Mesa's freedreno driver (MIT).
+     They are carried under Armada's own author line.
+   - 1 patch (0103) adds SERIES.md, this project's list of the series and of every source.
+   Patch 0014 of patches/nativemetal-nm/ carries register headers generated from that tree's freedreno
+   register database, and four files of the database itself. Patches 0015-0019 there follow what Mesa's
+   ir3 compiler and its Turnip driver do on gen8 (the occlusion query barrier and RB_DONE wait, the
+   cache clean before a CP read, the const-file trim, the branch-stack limit); they name the Mesa
+   function or file in comments and copy no Mesa text.
    Mesa's freedreno code and register database are MIT-licensed by their respective copyright
-   holders.
+   holders (text below; Mesa's form of the notice adds "(including the next paragraph)" to the
+   condition and is carried unchanged in the Mesa files themselves).
 
 4. ios-on-switch-lmao (https://github.com/brunostjohn/ios-on-switch-lmao), commit 2f29f78ff:
    drivers/TegraGM20BMetal/word_wait.h, which NativeMetal's ChangeWord (RealtimeExecutor wait, in
@@ -32,8 +50,14 @@ LICENSE-BASIS.md.
    "SPDX-License-Identifier: MIT"; it is used here under the MIT licence (text below).
    Copyright (C) 2026 Bruno St John.
 
-Changes in patches 0001-0017 are by the iceland project (patch 0001 imports item 2) and are offered
-under the same MIT terms.
+5. breezeczz/NativeMetal (https://github.com/breezeczz/NativeMetal), main at f0899a2: the
+   air.sincos / sinpi / cospi / tanpi / modf lowering in cpp/air-to-nir/src/air_to_nir.cpp
+   (patch 0013, unchanged, under its author's own From: and Date: lines). The file carries
+   "SPDX-License-Identifier: MIT".
+   Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0022 are by the iceland project, except patch 0013, which is
+item 5's commit by its own author (patch 0001 imports item 2), and are offered under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------
 

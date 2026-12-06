@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 2/8] a840: Adreno 840 (a8xx_gen2) chip profile; accept
+Subject: [PATCH 02/22] a840: Adreno 840 (a8xx_gen2) chip profile; accept
  0x44050a31
 
 chip.rs: ADRENO840_PROFILE with the gen2 values from Mesa 85fda3b
@@ -35,9 +35,10 @@ Host: cargo test schema 4/4, backend-xnu-adreno 17/17, metal-plan
 28/28, native-metal-v2-ffi 24/24.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index ad66ae9..bd1ac92 100644
+index b9ba518..b631869 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -16,6 +16,7 @@ extern "C" {
@@ -49,7 +50,7 @@ index ad66ae9..bd1ac92 100644
  #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
  #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 2afa1e2..d3afe90 100644
+index d9f2437..4a7ba9c 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -197,7 +197,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile

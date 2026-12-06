@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 05:01:47 +0200
-Subject: [PATCH] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP reads
- (iceland M5 0012)
+Subject: [PATCH 16/22] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP
+ reads (iceland M5 0012)
 
 On the A840 (gen8) the barrier cleaned UCHE with CACHE_FLUSH7; Turnip on the
 same chip emits CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_CLEAN after a dispatch
@@ -14,16 +14,14 @@ copy stale words (iceland m5b: ~1420 of 65536 words, varying per run).
 - a cache clean is emitted before the first CP_MEMCPY of a buffer copy
 
 Licence: MIT (this patch); NativeMetal MIT.
----
- cpp/pm4-a740/src/emitter.cpp   |  7 ++++++-
- cpp/pm4-a740/src/ib_writer.cpp | 10 +++++++---
- 2 files changed, 13 insertions(+), 4 deletions(-)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 6dac16c..3100780 100644
+index 7ac9adc..9ef45a3 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -4467,10 +4467,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4785,10 +4785,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          (ci + 1u < hdr.command_count) &&
                          (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
                      if (!prev_is_cp_copy) {
@@ -77,6 +75,3 @@ index 97f71dc..6b634b5 100644
          st = emit_ev(CACHE_CLEAN);
          if (st != NM_EMIT_OK) return st;
      }
--- 
-2.43.0
-

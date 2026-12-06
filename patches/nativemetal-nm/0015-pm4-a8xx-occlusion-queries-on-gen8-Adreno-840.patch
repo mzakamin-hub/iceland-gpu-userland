@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:57:26 +0200
+Subject: [PATCH 15/22] pm4-a8xx: occlusion queries on gen8 (Adreno 840)
+
+Upstream's occlusion-query path (NmPm4OqConfig scratch slots, the *_with_oq
+entry points) now also exists for the A8XX instance:
+
+- a8xx_instance.h / pm4_a8xx_cabi.h: nm_pm4_a8xx_emit_batch_with_oq,
+  _inprocess_with_oq and _inprocess_borrowed_with_oq.
+- FFI: the A8XX route passes the OQ config to the A8XX instance.
+- emitter.cpp: the two GRAS_SU_DEPTH_PLANE_CNTL sites the OQ work added
+  use NM_PM4_CHIP (A7XX output unchanged).
+- gen8 only (if constexpr (nm::kPm4Gen8) / NM_PM4_GEN8):
+  * after the closing ZPASS_DONE: WFI + CP_BARRIER(1)
+    (Mesa tu_query_pool.cc emit_counter_barrier<A8XX>);
+  * before the epilogue reads the accumulated counts: RB_DONE_TS into
+    on-chip memory, CP_WAIT_REG_MEM(POLL_ON_CHIP) on it, clear. ZPASS_DONE
+    accumulates asynchronously and neither WFI nor CP_WAIT_MEM_WRITES waits
+    for it (Mesa tu_cmd_buffer.cc tu7_wait_for_rb_done, mesa/mesa!46637).
+  Ported from Mesa (MIT, Copyright Mesa contributors).
+- LRZ stays off on the A8XX route (no tracker, no scratch); the z-mode
+  rules for a running query (EARLY_Z -> EARLY_Z_LATE_Z / LATE_Z) are the
+  shared upstream code.
+- tests: pm4_batch_to_rd_chip takes NM_PM4_OQ_SCRATCH_VA / _BYTES;
+  new metal-plan example emit_oq_batch (SYSMEM + multi-tile GMEM pass,
+  counting and boolean slots).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 476521d..7ac9adc 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -966,7 +966,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             const auto zmode = oq_on ? A6XX_LATE_Z : A6XX_EARLY_Z;
+             NmEmitStatus zs = w.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = zmode));
+             if (zs != NM_EMIT_OK) return zs;
+-            return w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = zmode));
++            return w.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(NM_PM4_CHIP, .z_mode = zmode));
+         };
+         auto ensure_oq_open_for_draw = [&](IbWriter &w) -> NmEmitStatus {
+             if (pstate.oq_slot_idx < 0 || pstate.oq_hw_open || !pstate.oq_slots) return NM_EMIT_OK;
+@@ -1100,7 +1100,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                     if (rs != NM_EMIT_OK) return rs;
+-                    rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_LATE_Z));
++                    rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(NM_PM4_CHIP, .z_mode = A6XX_LATE_Z));
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 95a0652..24f0675 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4067,8 +4067,55 @@ NmEmitStatus emit_oq_end(IbWriter &writer, uint64_t slot_va) {
+         static_cast<uint32_t>(slot_va & 0xFFFFFFFFu),
+         static_cast<uint32_t>((slot_va >> 32u) & 0xFFFFFFFFu),
+     };
+-    return writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
++    NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
++    if (st != NM_EMIT_OK) return st;
++    if constexpr (nm::kPm4Gen8) {
++        // gen8 counter barrier after the closing ZPASS_DONE (Mesa tu_query_pool.cc
++        // emit_counter_barrier<A8XX>, called from emit_occlusion_query_pause): WFI + CP_BARRIER(1).
++        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t barrier = 1u;
++        st = writer.emit_pkt7(CP_BARRIER, &barrier, 1);
++    }
++    return st;
++}
++
++#if NM_PM4_GEN8
++// gen8 (A8XX / Adreno 840): ZPASS_DONE with write_accum_sample_count_diff accumulates the slot
++// result asynchronously and neither CP_WAIT_FOR_IDLE nor CP_WAIT_MEM_WRITES waits for that write
++// to land. The only ordered point is RB_DONE_TS, so issue one with a known value into on-chip
++// memory, wait for it, and clear it again. Port of Mesa tu_cmd_buffer.cc tu_wait_for_rb_done /
++// tu7_wait_for_rb_done(BR, clear = true) (MIT, Copyright Mesa contributors; mesa/mesa!46637).
++// NativeMetal does not run a BV thread, so only the BR barrier slot is used and no
++// CP_COND_REG_EXEC(THREAD_MODE) wrapper is needed.
++static NmEmitStatus emit_oq_wait_rb_done_gen8(IbWriter &writer) {
++    // On-chip registers 0-7 are shared between BR and BV by firmware; index 6 is the slot Turnip
++    // uses for the same purpose (enum tu_onchip_addr: TU_ONCHIP_BR_RB_DONE_BARRIER).
++    constexpr uint32_t kOnchipBrRbDoneBarrier = 6u;
++    constexpr uint32_t kSeqno = 1u;
++    const auto ev0 = CP_EVENT_WRITE7_0(
++        .event = RB_DONE_TS,
++        .write_src = EV_WRITE_USER_32B,
++        .write_dst = EV_DST_ONCHIP,
++        .write_enabled = true,
++    );
++    const uint32_t set_pkt[4] = {static_cast<uint32_t>(ev0.value), kOnchipBrRbDoneBarrier, 0u, kSeqno};
++    NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, set_pkt, 4);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t wait_pkt[6] = {
++        CP_WAIT_REG_MEM_0_FUNCTION(WRITE_EQ) | CP_WAIT_REG_MEM_0_POLL(POLL_ON_CHIP),
++        kOnchipBrRbDoneBarrier,
++        0u,
++        CP_WAIT_REG_MEM_3_REF(kSeqno),
++        CP_WAIT_REG_MEM_4_MASK(~0u),
++        CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(2),
++    };
++    st = writer.emit_pkt7(CP_WAIT_REG_MEM, wait_pkt, 6);
++    if (st != NM_EMIT_OK) return st;
++    const uint32_t clr_pkt[4] = {static_cast<uint32_t>(ev0.value), kOnchipBrRbDoneBarrier, 0u, 0u};
++    return writer.emit_pkt7(CP_EVENT_WRITE7, clr_pkt, 4);
+ }
++#endif
+ 
+ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t vis_buf_va,
+                               bool vis_accumulate, const NmOqSlotDesc *slots, uint32_t slot_count) {
+@@ -4077,7 +4124,13 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
+         vis_buf_va == 0ULL || (vis_buf_va & 7ULL) != 0ULL) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+-    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    NmEmitStatus st = NM_EMIT_OK;
++#if NM_PM4_GEN8
++    // gen8: the accumulated counts must have landed before CP_MEM_TO_MEM / CP_COND_WRITE5 read them.
++    st = emit_oq_wait_rb_done_gen8(writer);
++    if (st != NM_EMIT_OK) return st;
++#endif
++    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+index 9a22a34..bb4b706 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+@@ -15,6 +15,9 @@
+ #define nm_pm4_a740_emit_batch               nm_pm4_a8xx_emit_batch
+ #define nm_pm4_a740_emit_batch_inprocess     nm_pm4_a8xx_emit_batch_inprocess
+ #define nm_pm4_a740_emit_batch_inprocess_borrowed nm_pm4_a8xx_emit_batch_inprocess_borrowed
++#define nm_pm4_a740_emit_batch_with_oq       nm_pm4_a8xx_emit_batch_with_oq
++#define nm_pm4_a740_emit_batch_inprocess_with_oq nm_pm4_a8xx_emit_batch_inprocess_with_oq
++#define nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq
+ #define nm_pm4_a740_release_borrowed         nm_pm4_a8xx_release_borrowed
+ #define nm_pm4_a740_take_last_failure        nm_pm4_a8xx_take_last_failure
+ #define nm_pm4_a740_last_error_detail        nm_pm4_a8xx_last_error_detail
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 0f728c3..68a2b3c 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -25,6 +25,20 @@ NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed(const uint8_t *batch_byte
+                                                        uint64_t expected_as_generation,
+                                                        const NmPm4EmitConfig *config,
+                                                        NmPm4SegmentedResult *out_result);
++/* Occlusion queries (upstream #68 contract, NmPm4OqConfig scratch slots) on the A8XX instance. */
++NmEmitStatus nm_pm4_a8xx_emit_batch_with_oq(const uint8_t *batch_bytes, size_t batch_len,
++                                            uint64_t expected_as_generation,
++                                            const NmPm4EmitConfig *config,
++                                            const NmPm4OqConfig *oq_config,
++                                            NmPm4SegmentedResult *out_result);
++NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_with_oq(
++    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
++    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
++    NmPm4SegmentedResult *out_result);
++NmEmitStatus nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
++    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
++    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
++    NmPm4SegmentedResult *out_result);
+ void nm_pm4_a8xx_release_borrowed(void);
+ void nm_pm4_a8xx_result_free(NmPm4SegmentedResult *result);
+ int nm_pm4_a8xx_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+diff --git a/cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp b/cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp
+index f32bb59..65514cd 100644
+--- a/cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp
++++ b/cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp
+@@ -36,8 +36,21 @@ int main(int argc, char **argv) {
+     NmPm4SegmentedResult res{};
+     NmPm4EmitConfig cfg{4096, 256, 1024, 128, chip, 0};
+     if (const char *e = std::getenv("NM_PM4_MAX_DWORDS")) cfg.max_dwords_per_ib = static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+-    NmEmitStatus st = g8 ? nm_pm4_a8xx_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res)
+-                         : nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res);
++    // Occlusion-query batches (metal-plan example emit_oq_batch) need the scratch VA the plan was built with.
++    NmPm4OqConfig oq{};
++    if (const char *e = std::getenv("NM_PM4_OQ_SCRATCH_VA")) {
++        oq.scratch_va = std::strtoull(e, nullptr, 0);
++        oq.scratch_bytes = 65536u;
++        if (const char *b = std::getenv("NM_PM4_OQ_SCRATCH_BYTES")) oq.scratch_bytes = static_cast<uint32_t>(std::strtoul(b, nullptr, 0));
++    }
++    NmEmitStatus st;
++    if (oq.scratch_va != 0ULL) {
++        st = g8 ? nm_pm4_a8xx_emit_batch_with_oq(bytes.data(), bytes.size(), as_gen, &cfg, &oq, &res)
++                : nm_pm4_a740_emit_batch_with_oq(bytes.data(), bytes.size(), as_gen, &cfg, &oq, &res);
++    } else {
++        st = g8 ? nm_pm4_a8xx_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res)
++                : nm_pm4_a740_emit_batch(bytes.data(), bytes.size(), as_gen, &cfg, &res);
++    }
+     if (st != NM_EMIT_OK) {
+         std::fprintf(stderr, "emit_batch (chip 0x%08x) failed: %d\n", chip, static_cast<int>(st));
+         return 1;
+diff --git a/rust/metal-plan/examples/emit_oq_batch.rs b/rust/metal-plan/examples/emit_oq_batch.rs
+new file mode 100644
+index 0000000..8541e9b
+--- /dev/null
++++ b/rust/metal-plan/examples/emit_oq_batch.rs
+@@ -0,0 +1,228 @@
++// SPDX-License-Identifier: MIT
++//! Host check for hardware occlusion queries (upstream #68) on both PM4 instances:
++//! a SYSMEM pass (Counting @0, Boolean @8, Counting @0 re-opened, Disabled; Reset) and a multi-tile GMEM
++//! pass (Counting @16, closed by the pass end; Accumulate), sharing one 64 KiB OQ scratch buffer.
++//! The emitter needs the same scratch VA (`OQ_SCRATCH_VA`) in its `NmPm4OqConfig`
++//! (cpp/pm4-a8xx/tests/pm4_batch_to_rd_chip.cpp: NM_PM4_OQ_SCRATCH_VA / NM_PM4_OQ_SCRATCH_BYTES).
++
++use std::env;
++use std::fs;
++
++use metal_plan::{
++    CacheOwnershipTracker, CommandPlan, DepthStencilState, MemoryLimits, RenderPassAttachment,
++    RenderPassDescriptor, RenderPipelineState, ResourceRegistry, ScissorRect, VertexAttributeSpec,
++    VertexBufferBindingSpec, ViewportRect,
++};
++use native_metal_schema::{
++    batch_flags, visibility_flags, BackendKind, BlendFactor, BlendOp, CoherencyMode, CompareFunc,
++    CullMode, ImageLayout, LoadAction, NmGpuAddress, NmResourceDescriptor, NmResourceToken,
++    NmVisibilityContract, PixelFormat, PrimitiveType, RenderMode, ResourceKind, StoreAction,
++    VertexFormat, VisibilityResultMode, VisibilityResultType, ADRENO740_VA_START,
++};
++
++/// 32-byte aligned; the value the chain scripts pass to the emitter.
++const OQ_SCRATCH_VA: u64 = ADRENO740_VA_START + 0x03B0_0000;
++const OQ_SCRATCH_BYTES: u32 = 65536;
++
++fn main() {
++    let out_path = env::args().nth(1).expect("usage: emit_oq_batch <out.batch>");
++    let as_gen = 7u64;
++    let mut reg = ResourceRegistry::new(as_gen, MemoryLimits::default());
++    let mut cache = CacheOwnershipTracker::default();
++
++    let mk_buf = |id: u64, va: u64, sz: u64, kind: ResourceKind, gmem_ok: bool| NmResourceDescriptor {
++        token: NmResourceToken { id, generation: 1, kind: kind as u16, flags: 0 },
++        gpu_addr: NmGpuAddress {
++            va,
++            address_space_generation: as_gen,
++            size_bytes: sz,
++            align_bytes: 4096,
++            flags: 0,
++        },
++        visibility: NmVisibilityContract {
++            coherency_mode: CoherencyMode::OwnedCoherent as u32,
++            cpu_access_mask: 3,
++            gpu_access_mask: 3,
++            capability_flags: if gmem_ok { visibility_flags::GMEM_APPROVED_BY_BACKEND } else { 0 },
++        },
++        layout: ImageLayout::Linear as u16,
++        pixel_format: PixelFormat::None as u16,
++        width: sz as u32,
++        height: 1,
++        stride_bytes: sz as u32,
++    };
++
++    let color = reg
++        .register_resource(
++            NmResourceDescriptor {
++                pixel_format: PixelFormat::Bgra8Unorm as u16,
++                width: 1024,
++                height: 768,
++                stride_bytes: 4096,
++                ..mk_buf(1, ADRENO740_VA_START + 0x0300_0000, 4096 * 768, ResourceKind::Texture2D, true)
++            },
++            None,
++            None,
++        )
++        .unwrap();
++    let depth = reg
++        .register_resource(
++            NmResourceDescriptor {
++                layout: ImageLayout::Tiled6_3 as u16,
++                pixel_format: PixelFormat::Depth32Float as u16,
++                width: 1024,
++                height: 768,
++                stride_bytes: 4096,
++                ..mk_buf(2, ADRENO740_VA_START + 0x0340_0000, 4096 * 768, ResourceKind::Texture2D, true)
++            },
++            None,
++            None,
++        )
++        .unwrap();
++    let vs = reg
++        .register_resource(mk_buf(3, ADRENO740_VA_START + 0x0380_0000, 4096, ResourceKind::ShaderBinary, false), None, None)
++        .unwrap();
++    let fs = reg
++        .register_resource(mk_buf(4, ADRENO740_VA_START + 0x0380_4000, 4096, ResourceKind::ShaderBinary, false), None, None)
++        .unwrap();
++    let vb = reg
++        .register_resource(mk_buf(5, ADRENO740_VA_START + 0x0390_0000, 4096, ResourceKind::Buffer, false), None, None)
++        .unwrap();
++    let vis = reg
++        .register_resource(mk_buf(6, ADRENO740_VA_START + 0x03A0_0000, 4096, ResourceKind::Buffer, false), None, None)
++        .unwrap();
++    let scratch = reg
++        .register_resource(mk_buf(7, OQ_SCRATCH_VA, u64::from(OQ_SCRATCH_BYTES), ResourceKind::Buffer, false), None, None)
++        .unwrap();
++
++    let mut plan = CommandPlan::new(
++        303,
++        BackendKind::XnuAdreno,
++        0,
++        batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
++    );
++    if let Some(c) = std::env::var("NM_PLAN_CHIP_ID").ok()
++        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
++    {
++        plan.set_chip_id(c);
++    }
++
++    let pso = RenderPipelineState {
++        vs_shader: vs,
++        vs_offset: 0,
++        vs_constlen_vec4s: 4,
++        vs_instrlen: 6,
++        vs_full_regs: 4,
++        vs_half_regs: 2,
++        vs_branchstack: 1,
++        vs_flags: 0,
++        fs_shader: fs,
++        fs_offset: 0,
++        fs_constlen_vec4s: 2,
++        fs_instrlen: 6,
++        fs_full_regs: 4,
++        fs_half_regs: 2,
++        fs_branchstack: 1,
++        fs_flags: 0,
++        vpc_stride: 8,
++        pos_loc: 0,
++        psize_loc: 255,
++        num_nonpos_var: 4,
++        vs_out_count: 2,
++        vfd_vertex_regid: 0,
++        vfd_instance_regid: 0xFC,
++        ps_ij_persp_pixel_regid: 0,
++        vs_out_reg: [0x0000_0F00, 0, 0, 0],
++        vs_vpc_dst: [0x0000_0004, 0, 0, 0],
++        cull_mode: CullMode::None,
++        front_facing_cw: false,
++        sample_count: 1,
++        color_write_mask: 0xF,
++        blend_enable: false,
++        src_rgb_factor: BlendFactor::One,
++        dst_rgb_factor: BlendFactor::Zero,
++        rgb_blend_op: BlendOp::Add,
++        src_alpha_factor: BlendFactor::One,
++        dst_alpha_factor: BlendFactor::Zero,
++        alpha_blend_op: BlendOp::Add,
++        mrt0_format: PixelFormat::Bgra8Unorm as u16,
++        ps_output_regid: 0,
++        ps_sysval_regs: 0,
++    };
++    let pass_desc = |mode: RenderMode, load: LoadAction| RenderPassDescriptor {
++        color_attachments: vec![RenderPassAttachment {
++            texture: color,
++            resolve_texture: None,
++            load_action: load,
++            store_action: StoreAction::Store,
++            clear_value: [0x3E4C_CCCD, 0x3ECC_CCCD, 0x3F4C_CCCD, 0x3F80_0000],
++        }],
++        depth_stencil_attachment: Some(RenderPassAttachment {
++            texture: depth,
++            resolve_texture: None,
++            load_action: LoadAction::Clear,
++            store_action: StoreAction::DontCare,
++            clear_value: [0x3F80_0000, 0, 0, 0],
++        }),
++        render_width: 1024,
++        render_height: 768,
++        sample_count: 1,
++        render_mode: mode,
++        stencil_clear_value: 0,
++        stencil_flags: 0,
++    };
++    let setup = |plan: &mut CommandPlan| {
++        plan.bind_render_pipeline(pso.clone()).unwrap();
++        plan.set_viewport_and_scissor(
++            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 1024.0, height: 768.0, znear: 0.0, zfar: 1.0 },
++            ScissorRect { x: 0, y: 0, width: 1024, height: 768 },
++            0,
++        )
++        .unwrap();
++        plan.set_vertex_buffers(
++            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
++            vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float4, dst_regid: 0 }],
++        )
++        .unwrap();
++        plan.set_depth_stencil_state(DepthStencilState {
++            depth_test_enable: true,
++            depth_write_enable: true,
++            depth_compare_func: CompareFunc::Less,
++            ..DepthStencilState::default()
++        })
++        .unwrap();
++    };
++
++    // Pass 1 (SYSMEM, Reset): two slots, slot 0 opened twice, then queries off.
++    plan.begin_render_pass_with_desc(pass_desc(RenderMode::Sysmem, LoadAction::Clear), true).unwrap();
++    plan.set_active_pass_visibility_result(vis, VisibilityResultType::Reset).unwrap();
++    plan.set_oq_scratch(scratch, OQ_SCRATCH_VA, OQ_SCRATCH_BYTES).unwrap();
++    setup(&mut plan);
++    plan.set_visibility_result(VisibilityResultMode::Counting, 0).unwrap();
++    plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++    plan.set_visibility_result(VisibilityResultMode::Boolean, 8).unwrap();
++    plan.draw_primitives(PrimitiveType::TriangleList, 3, 3, 1, 0).unwrap();
++    plan.set_visibility_result(VisibilityResultMode::Counting, 0).unwrap();
++    plan.draw_primitives(PrimitiveType::TriangleList, 6, 3, 1, 0).unwrap();
++    plan.set_visibility_result(VisibilityResultMode::Disabled, 0).unwrap();
++    plan.draw_primitives(PrimitiveType::TriangleList, 9, 3, 1, 0).unwrap();
++    plan.end_render_pass().unwrap();
++
++    // Pass 2 (GMEM, multi-tile, Accumulate): one counting slot left open at the pass end.
++    plan.begin_render_pass_with_desc(pass_desc(RenderMode::Gmem, LoadAction::Load), true).unwrap();
++    plan.set_active_pass_visibility_result(vis, VisibilityResultType::Accumulate).unwrap();
++    plan.set_oq_scratch(scratch, OQ_SCRATCH_VA, OQ_SCRATCH_BYTES).unwrap();
++    setup(&mut plan);
++    plan.set_visibility_result(VisibilityResultMode::Counting, 16).unwrap();
++    plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++    plan.end_render_pass().unwrap();
++
++    let frozen = plan.freeze_to_batch(&reg, &mut cache, as_gen).unwrap();
++    fs::write(&out_path, &frozen.batch_bytes).unwrap();
++    println!(
++        "PASS: metal-plan serialized occlusion-query CommandBatch ({} bytes, scratch va 0x{:x}) -> {}",
++        frozen.batch_bytes.len(),
++        OQ_SCRATCH_VA,
++        out_path
++    );
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 33d73c0..f73643b 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -311,6 +311,14 @@ unsafe extern "C" {
+         config: *const NmPm4EmitConfig,
+         out_result: *mut NmPm4SegmentedResult,
+     ) -> i32;
++    fn nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
++        batch_bytes: *const u8,
++        batch_len: usize,
++        expected_as_generation: u64,
++        config: *const NmPm4EmitConfig,
++        oq_config: *const NmPm4OqConfig,
++        out_result: *mut NmPm4SegmentedResult,
++    ) -> i32;
+     fn nm_pm4_a8xx_release_borrowed();
+     fn nm_pm4_a8xx_take_last_failure(
+         site_out: *mut core::ffi::c_char,
+@@ -7820,13 +7828,27 @@ fn batch_commit_impl(
+             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
+             let rc = unsafe {
+                 if route == Pm4Route::A8xx {
+-                    nm_pm4_a8xx_emit_batch_inprocess_borrowed(
+-                        frozen.batch_bytes.as_ptr(),
+-                        frozen.batch_bytes.len(),
+-                        as_gen,
+-                        &cfg,
+-                        &mut seg_res,
+-                    )
++                    // Gen8 occlusion queries: same scratch-slot contract, A8XX instance (ZPASS_DONE
++                    // sample counts; WFI + CP_BARRIER after each end and an RB_DONE_TS wait before
++                    // the results are read, see sysmem_3d.cpp emit_oq_end / emit_oq_epilogue).
++                    if let Some(ref oq) = oq_cfg {
++                        nm_pm4_a8xx_emit_batch_inprocess_borrowed_with_oq(
++                            frozen.batch_bytes.as_ptr(),
++                            frozen.batch_bytes.len(),
++                            as_gen,
++                            &cfg,
++                            oq,
++                            &mut seg_res,
++                        )
++                    } else {
++                        nm_pm4_a8xx_emit_batch_inprocess_borrowed(
++                            frozen.batch_bytes.as_ptr(),
++                            frozen.batch_bytes.len(),
++                            as_gen,
++                            &cfg,
++                            &mut seg_res,
++                        )
++                    }
+                 } else if let Some(ref oq) = oq_cfg {
+                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+                         frozen.batch_bytes.as_ptr(),

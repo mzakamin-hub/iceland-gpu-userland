@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:35:12 +0200
+Subject: [PATCH 12/22] objc: keep upstream #67's iPadOS OpenGL ES probe paths
+ out of the macOS build
+
+Upstream 1478ebd (part of #67) mixes two things: the ObjC side of the OpenGL [-1,1] Z clip /
+viewport-transform work (kept as is, OS-neutral) and probe paths that exist only on iPadOS
+(unversioned GPUCompiler libLLVM, OpenGLES.framework libGLVMPlugin). The iceland port is macOS only,
+so those three lines are compiled only when !TARGET_OS_OSX. Upstream text is unchanged otherwise,
+which keeps later rebases cheap.
+
+Not compiled here (ObjC builds on the macOS CI only).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5dc808d..6710f64 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10435,7 +10435,9 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
+         for (const char *fb : {"32023", "32024", "32025"}) {
+             if (std::find(vers.begin(), vers.end(), fb) == vers.end()) vers.emplace_back(fb);
+         }
++#if !TARGET_OS_OSX // iceland (macOS only): upstream #67's iPadOS OpenGL ES probe paths stay out of the macOS build
+         vers.emplace_back(""); // Unversioned GPUCompiler / OpenGLES.framework fallback (iPadOS)
++#endif
+ 
+         // Pair libLLVM.dylib with libGLDPlugin<ver>.dylib and/or libGLVMPlugin<ver>.dylib using
+         // RTLD_NOW | RTLD_LOCAL so Apple's LLVM never pollutes the process namespace.
+@@ -10483,10 +10485,14 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
+             void *(*genGles)(void *, const void *, size_t) = nullptr;
+             std::vector<std::string> glesCandidates;
+             if (!v.empty()) {
++#if !TARGET_OS_OSX
+                 glesCandidates.push_back("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin" + v + ".dylib");
++#endif
+                 glesCandidates.push_back("/System/Library/Frameworks/OpenGL.framework/Libraries/libGLVMPlugin" + v + ".dylib");
+             }
++#if !TARGET_OS_OSX
+             glesCandidates.push_back("/System/Library/Frameworks/OpenGLES.framework/libGLVMPlugin.dylib");
++#endif
+             for (const auto &glesPath : glesCandidates) {
+                 void *cand = dlopen(glesPath.c_str(), RTLD_NOW | RTLD_LOCAL);
+                 if (!cand) continue;

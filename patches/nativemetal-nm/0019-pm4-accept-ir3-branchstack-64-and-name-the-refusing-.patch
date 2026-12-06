@@ -1,8 +1,8 @@
-From bdd53a6f53c39c2027c55e60b66a582753617746 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:05:28 +0200
-Subject: [PATCH] pm4: accept ir3 branchstack 64 and name the refusing check
- (iceland WSNM 0015)
+Subject: [PATCH 19/22] pm4: accept ir3 branchstack 64 and name the refusing
+ check (iceland WSNM 0015)
 
 A fragment shader with deep flow control gets BRANCHSTACK = 64 from
 ir3: ir3_shader_branchstack_hw() returns align(MIN2(bs,
@@ -39,15 +39,7 @@ Source: Mesa 85fda3b src/freedreno/ir3/ir3_shader.h
 Licence: MIT (Mesa freedreno/ir3/Turnip); this change MIT
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- cpp/pm4-a740/include/pm4_a740/fail_site.hpp  |  30 ++
- cpp/pm4-a740/include/pm4_a740/ib_writer.hpp  |   6 +
- cpp/pm4-a740/src/emitter.cpp                 |  46 ++-
- cpp/pm4-a740/src/ib_writer.cpp               |   2 +-
- cpp/pm4-a740/src/sysmem_3d.cpp               |  76 +++-
- cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp | 403 +++++++++++++++++++
- 6 files changed, 532 insertions(+), 31 deletions(-)
- create mode 100644 cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/fail_site.hpp b/cpp/pm4-a740/include/pm4_a740/fail_site.hpp
 index b42ef47..65af200 100644
@@ -98,10 +90,10 @@ index b42ef47..65af200 100644
 +                                     static_cast<uint64_t>(lim)),                              \
 +     (status))
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index dcce947..916aff0 100644
+index 1a97838..b87a004 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -64,6 +64,12 @@ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+@@ -67,6 +67,12 @@ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
  constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
  constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
  
@@ -115,10 +107,10 @@ index dcce947..916aff0 100644
      bool valid = false;
      uint64_t shader_va = 0;
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 331c58c..41a698b 100644
+index 51e1ab7..1133942 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -921,8 +921,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -950,8 +950,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
  
      // Shared render-pass inner command emitter used for both direct Sysmem emission
      // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
@@ -129,7 +121,7 @@ index 331c58c..41a698b 100644
          const auto &c = commands[idx];
          const auto &c_relocs = relocs_by_cmd[idx];
          const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
-@@ -939,15 +939,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1000,15 +1000,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  return dst_writer.emit_pkt7(CP_NOP, &nop_word, 1);
              }
              case NM_CMD_BIND_RENDER_PIPELINE: {
@@ -152,7 +144,7 @@ index 331c58c..41a698b 100644
                  }
                  const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
                  const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
-@@ -1534,9 +1538,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1683,9 +1687,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  return dst_writer.emit_a740_barrier(flush, inv, false);
              }
              default:
@@ -171,7 +163,7 @@ index 331c58c..41a698b 100644
  
      uint32_t batch_cs_dispatch_idx = 0u;
      static const int32_t env_cs_dispatch_max = []() -> int32_t {
-@@ -3761,9 +3773,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4079,9 +4091,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  cs.full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
                  cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                  cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
@@ -191,7 +183,7 @@ index 331c58c..41a698b 100644
                  }
                  cs.shader_token = shader_desc.token;
                  // Default instrlen from shader resource backing size (128B = 16-instr blocks).
-@@ -6094,7 +6113,14 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
+@@ -6443,7 +6462,14 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
      const auto &f = nm::pm4::g_emit_fail_site;
      if (f.file == nullptr) return 0;
      if (site_out && site_cap > 0) {
@@ -221,10 +213,10 @@ index 6b634b5..0b1912e 100644
      }
      if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 057de40..64f6e22 100644
+index 24f0675..ff9f200 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -1729,27 +1729,58 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -1733,27 +1733,58 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
      if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
          return NM_EMIT_ERR_INVALID_ALIGNMENT;
      }
@@ -297,7 +289,7 @@ index 057de40..64f6e22 100644
      }
      auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
          if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
-@@ -1761,15 +1792,20 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -1765,15 +1796,20 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
          return true;
      };
      if (ext2) {
@@ -323,7 +315,7 @@ index 057de40..64f6e22 100644
          }
      }
  
-@@ -1783,7 +1819,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -1787,7 +1823,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
      }
      if (mrt_ext) {
          if (mrt_ext->mrt_count > 8u) {
@@ -741,6 +733,3 @@ index 0000000..f4c83bb
 +                "66 is refused with the check, value and BIND command named\n");
 +    return 0;
 +}
--- 
-2.43.0
-

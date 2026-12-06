@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 1/8] a830: import Elden's OS-neutral A830 (gen8) delta onto
+Subject: [PATCH 01/22] a830: import Elden's OS-neutral A830 (gen8) delta onto
  87877edc
 
 Source: Thxsry/unixnu-elden 79eaf1d gpu-metal/native-metal-a830/
@@ -32,9 +32,10 @@ gate now takes A740, A750 and A830; revision string
 air-to-nir-v13-a750r3+a830.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index ff67f6e..ad66ae9 100644
+index 31b6db3..b9ba518 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -14,6 +14,8 @@ extern "C" {
@@ -70,7 +71,7 @@ index ff67f6e..ad66ae9 100644
  
  NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index dba38e0..2afa1e2 100644
+index e7ec2f6..d9f2437 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -195,9 +195,9 @@ extern "C" {

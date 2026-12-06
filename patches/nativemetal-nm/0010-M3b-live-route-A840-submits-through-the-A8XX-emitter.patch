@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:08:53 +0200
-Subject: [PATCH 10/11] M3b live route: A840 submits through the A8XX emitter
+Subject: [PATCH 10/22] M3b live route: A840 submits through the A8XX emitter
  instance (pm4_backend_ready after M4-lite)
 
 - backend-xnu-adreno: ADRENO840_PROFILE.pm4_backend_ready = true. The A8XX emitter's output passed
@@ -21,6 +21,8 @@ Host results: cargo schema 4, metal-plan 38, backend-xnu-adreno 21, ffi 35 (+ ho
 live-route test g++ / clang++ (ASan / UBSan) PASS for 8 + 8 batches; the A840 live-flag streams
 decode with 0 unknown regs / packets / undecoded bits and pass the CP-protect check.
 sheng: nothing (sheng's NativeMetal has no gen8 route).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 
 diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
 index cddb206..0f728c3 100644
@@ -260,10 +262,10 @@ index 503246a..75c21c0 100644
          assert_eq!(g.sub_gen, 2);
          assert!(!g.has_fs_tex_prefetch);
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 67de6b3..2f69d2b 100644
+index 397f928..33d73c0 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -300,7 +300,7 @@ unsafe extern "C" {
+@@ -332,7 +332,7 @@ unsafe extern "C" {
  
  /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
  /// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
@@ -272,7 +274,7 @@ index 67de6b3..2f69d2b 100644
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  pub enum Pm4Route {
      A7xx,
-@@ -7556,7 +7556,7 @@ fn batch_commit_impl(
+@@ -7733,7 +7733,7 @@ fn batch_commit_impl(
          }
          #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
          let borrowed_pm4 = {
@@ -281,7 +283,7 @@ index 67de6b3..2f69d2b 100644
              let route = pm4_route_for_chip(d.chip_id);
              if route == Pm4Route::Refuse {
                  if let Ok(mut g) = d.inner.lock() {
-@@ -8770,16 +8770,43 @@ mod tests {
+@@ -8970,16 +8970,43 @@ mod tests {
          // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
          assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
          assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);

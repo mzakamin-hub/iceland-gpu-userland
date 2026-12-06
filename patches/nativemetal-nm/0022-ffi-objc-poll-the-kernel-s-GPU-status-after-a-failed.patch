@@ -1,8 +1,8 @@
-From 2a77f8edcb159cb46984b6846a3743ffaa047c57 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:26:53 +0200
-Subject: [PATCH] ffi, objc: poll the kernel's GPU status after a failed or
- timed-out wait (iceland NMNEXT 0017)
+Subject: [PATCH 22/22] ffi, objc: poll the kernel's GPU status after a failed
+ or timed-out wait (iceland NMNEXT 0017)
 
 The backend already notices a GPU restart: XnuAdrenoBackend::poll_status
 reads the shared status page (GET_STATUS only when it moved); a failed
@@ -39,18 +39,12 @@ Not in this change: a kernel return code that tells "withdrawn" from
 "slow", and stopping CPU access to buffers the kernel has taken back.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
----
- .../NativeAdrenoMetalV2.mm                    |  32 ++++
- objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  18 +++
- .../tests/nmv2_objc_runtime_test.mm           |  35 +++++
- rust/native-metal-v2-ffi/src/lib.rs           | 137 ++++++++++++++++++
- 4 files changed, 222 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d81409c..477b757 100644
+index 84f6a1a..ce4452e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1082,6 +1082,24 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+@@ -1084,6 +1084,24 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
      os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
  }
  
@@ -75,7 +69,7 @@ index d81409c..477b757 100644
  // Log each distinct (code, message) error once per process, so a refusal is visible even when the
  // client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
  static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
-@@ -19396,6 +19414,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -19976,6 +19994,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      toQuarantine = nil;
      droppedRetained = nil;
      if (wrc != NM_V2_OK && recycleSt) {
@@ -83,7 +77,7 @@ index d81409c..477b757 100644
          const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
          const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
          // Only purge device-wide pools / shared 1 MiB descriptor arenas on actual GPU/backend/
-@@ -34430,6 +34449,19 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
+@@ -35232,6 +35251,19 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
  #endif
  }
  
@@ -104,7 +98,7 @@ index d81409c..477b757 100644
      NMV2DeviceState *st = nm_v2_state(device);
      if (!st) return 0ULL;
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-index b46a408..3b132fd 100644
+index 2300fbf..b8b0d92 100644
 --- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 @@ -100,6 +100,24 @@ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
@@ -133,7 +127,7 @@ index b46a408..3b132fd 100644
                               uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
                               uint32_t height, uint32_t stride_bytes, uint64_t host_import_addr,
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index 1bf5fee..805c9d5 100644
+index 92faa01..055e434 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -115,6 +115,8 @@ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn,
@@ -145,7 +139,7 @@ index 1bf5fee..805c9d5 100644
  extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
                                                      uint32_t *outWords,
                                                      uint32_t maxWords,
-@@ -4311,6 +4313,38 @@ static void test_r15_64b_bindless_local_arena_and_compute_bundle(id<MTLDevice> d
+@@ -4642,6 +4644,38 @@ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<M
      }
  }
  
@@ -184,19 +178,19 @@ index 1bf5fee..805c9d5 100644
  int main() {
      // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
      setvbuf(stdout, nullptr, _IOLBF, 0);
-@@ -4365,6 +4399,7 @@ int main() {
-         NMV2_RUN_TEST(test_r14_batched_indexed_draws_did_modify_and_async_gl_flush, dev);
+@@ -4698,6 +4732,7 @@ int main() {
          NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
+         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
          NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
 +        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
      }
      printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
      return 0;
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 2f69d2b..7c8182b 100644
+index f73643b..69dcb3c 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -1217,6 +1217,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
+@@ -1257,6 +1257,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
      })
  }
  
@@ -281,7 +275,7 @@ index 2f69d2b..7c8182b 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
      guard_ffi(|| {
-@@ -11827,6 +11905,65 @@ mod tests {
+@@ -12071,6 +12149,65 @@ mod tests {
          nm_v2_device_destroy(dev);
      }
  
@@ -347,6 +341,3 @@ index 2f69d2b..7c8182b 100644
      #[test]
      fn phase5_resource_destroy_ex_tracks_freed_pending_and_retry() {
          let mut dev: *mut NmV2Device = core::ptr::null_mut();
--- 
-2.43.0
-

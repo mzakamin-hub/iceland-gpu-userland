@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 16:58:37 +0200
-Subject: [PATCH 8/8] P4 userland: NMAdrenoMetal.bundle / NMAdrenoMetalDevice,
- own system cache root, A840 identity
+Subject: [PATCH 08/22] P4 userland: NMAdrenoMetal.bundle /
+ NMAdrenoMetalDevice, own system cache root, A840 identity
 
 Coexistence with the AdrenoMetal plugin of the iceland GPU add-on (same bundle, class and cache
 root before this commit):
@@ -17,8 +17,10 @@ root before this commit):
   0x44050a31 (A740 / A750 unchanged). featureProfile stays 10002 (reviewed, not changed here).
 sheng: nothing (naming only).
 
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 202221c..757bd97 100644
+index 6ea3685..c085ca2 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -420,14 +420,17 @@ static const char *nm_v2_air_cache_dir(void) {
@@ -66,7 +68,7 @@ index 202221c..757bd97 100644
      if (access(kSysCachePath, R_OK | X_OK) == 0) {
          sState.store(1, std::memory_order_release);
          return kSysCachePath;
-@@ -981,7 +984,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
+@@ -983,7 +986,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
  }
  
  // Bounded (<= 64 KiB) lock-safe runtime diagnostic log (#354) persisted to
@@ -75,7 +77,7 @@ index 202221c..757bd97 100644
  static void nm_v2_diag_logf(const char *fmt, ...) {
      static std::atomic<uint32_t> sBytesWritten{0};
      static std::atomic<bool> sFileDenied{false};
-@@ -1014,7 +1017,7 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
+@@ -1016,7 +1019,7 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
  
      const char *logPath = getenv("NATIVE_METAL_DIAG_LOG");
      if (!logPath || logPath[0] == '\0') {
@@ -84,7 +86,7 @@ index 202221c..757bd97 100644
          // sandboxed processes (Safari, Siri AI, mediaanalysisd, WallpaperAerialsExtension, iconservicesagent)
          // trigger repeated file-write-data / file-write-mode sandbox violations on every log line.
          return;
-@@ -1266,7 +1269,7 @@ static BOOL nm_check_publish_marker(void) {
+@@ -1268,7 +1271,7 @@ static BOOL nm_check_publish_marker(void) {
          return YES;
      }
      NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
@@ -93,7 +95,7 @@ index 202221c..757bd97 100644
      NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
          stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
      NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
-@@ -2473,6 +2476,22 @@ static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
+@@ -2475,6 +2478,22 @@ static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
      return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID;
  }
  
@@ -116,7 +118,7 @@ index 202221c..757bd97 100644
  static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
  }
-@@ -9607,7 +9626,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
+@@ -9672,7 +9691,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
  @end
  
  // Principal discovery shell (`MetalPluginClassName` in Info.plist).
@@ -125,7 +127,7 @@ index 202221c..757bd97 100644
  - (instancetype)initWithAcceleratorPort:(io_service_t)port;
  @end
  
-@@ -14532,7 +14551,7 @@ static MTLDataType nm_v2_unmap_air_fc_type(uint32_t airType) {
+@@ -14660,7 +14679,7 @@ static MTLDataType nm_v2_unmap_air_fc_type(uint32_t airType) {
  }
  
  #if NM_V2_HAS_AIR_CACHE
@@ -134,7 +136,7 @@ index 202221c..757bd97 100644
  // (or optional NATIVE_METAL_SEED_CACHE_DIR override). Never written to; serves cold-boot hits cleanly.
  static const char *nm_v2_bundle_air_seed_cache_dir(void) {
      static char sSeedDir[1024] = {0};
-@@ -14570,7 +14589,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+@@ -14698,7 +14717,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
      return sSeedEnabled ? sSeedDir : nullptr;
  }
  
@@ -143,7 +145,7 @@ index 202221c..757bd97 100644
  // (or optional NATIVE_METAL_SEED_CACHE_PACK override). Shared read-only mmap across all sandboxed processes.
  static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
      static char sPackPath[1024] = {0};
-@@ -28188,9 +28207,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -28941,9 +28960,7 @@ static inline Class nm_v2_device_superclass(void) {
  
  - (NSString *)name {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -154,7 +156,7 @@ index 202221c..757bd97 100644
  }
  - (uint64_t)registryID {
      NMV2DeviceState *st = nm_v2_state(self);
-@@ -28236,9 +28253,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -28989,9 +29006,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (uint64_t)featureProfile { return 10002; }
  - (NSString *)productName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -165,7 +167,7 @@ index 202221c..757bd97 100644
  }
  - (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
  - (id)newGLDrawable {
-@@ -28263,7 +28278,7 @@ static inline Class nm_v2_device_superclass(void) {
+@@ -29016,7 +29031,7 @@ static inline Class nm_v2_device_superclass(void) {
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  - (NSString *)familyName {
      NMV2DeviceState *st = nm_v2_state(self);
@@ -174,7 +176,7 @@ index 202221c..757bd97 100644
  }
  - (BOOL)supportsFeatureSet:(NSUInteger)featureSet {
      return (featureSet >= 10000 && featureSet <= 10005);
-@@ -33964,7 +33979,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+@@ -34760,7 +34775,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
      return deviceObj;
  }
  
@@ -183,7 +185,7 @@ index 202221c..757bd97 100644
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
      // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
-@@ -33986,7 +34001,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+@@ -34782,7 +34797,7 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
      if (!state) {
          return nil;
      }
@@ -193,10 +195,10 @@ index 202221c..757bd97 100644
  
  @end
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index b49effa..67de6b3 100644
+index 844f60e..397f928 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -98,7 +98,7 @@ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTranspor
+@@ -99,7 +99,7 @@ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTranspor
  type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
  
  // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
@@ -205,7 +207,7 @@ index b49effa..67de6b3 100644
  #[allow(dead_code)]
  const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
  #[allow(dead_code)]
-@@ -217,7 +217,7 @@ fn emit_failure_detail(route: Pm4Route, rc: i32, batch: &[u8], as_gen: u64, cfg:
+@@ -241,7 +241,7 @@ fn emit_failure_detail(route: Pm4Route, rc: i32, batch: &[u8], as_gen: u64, cfg:
      let n = DUMPS.fetch_add(1, Ordering::Relaxed);
      if n < 3 && batch.len() <= (8 << 20) {
          let path = format!(
