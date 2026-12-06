@@ -13,12 +13,15 @@
 //   compute  newLibraryWithSource (one kernel: out[i] = in[i] * 3 + k + i), a pipeline, 65536 threads; readback
 //   queue    32 command buffers committed back to back (compute k = n, then a blit copy), wait on the last; every status and
 //            the last result
+//   px-*     (--px LABEL only) pixel checks of Private colour render targets at three sizes: a fresh target, a clear,
+//            partly drawn targets, a scissored draw, the target sampled into a linear IOSurface, a reused allocation;
+//            every readback compared byte for byte, a crc32 per check (see "px" below)
 //   window   (--window S only) an NSWindow whose content view is a CAMetalLayer of this device; clear-only render passes at
 //            30 Hz for S seconds, each drawable presented: frames, nil drawables, completed / presented counts, errors, the
 //            drawable's IOSurface id, and whether WindowServer lists the window on screen
 // A watchdog ends the process (exit 4) when one step takes longer than its limit (--timeout, default 30 s; window S + 30),
 // with "nmm5: step <name> TIMEOUT". Exit 0: all run steps PASS; 1: a step failed; 2: usage; 3: no Metal device; 4: timeout.
-//   nmm5 [--window SECONDS] [--no-compute] [--timeout SECONDS] [--json PATH]
+//   nmm5 [--window SECONDS] [--no-compute] [--px LABEL] [--timeout SECONDS] [--json PATH]
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -466,6 +469,430 @@ static void step_queue_mode(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLBuff
     step(name, ok ? "PASS" : "FAIL", kv);
 }
 
+// ---- px (--px LABEL): pixel checks of owned colour render targets, each read back and compared byte for byte.
+// On the Adreno 840 a Private render target is a UBWC surface (NATIVE_METAL_DISABLE_UBWC=1: linear), and a colour-only
+// pass into one renders in sysmem (NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1: GMEM). The checks are the same in every
+// mode; LABEL only names the run in the output, so that runs under different switches can be compared line by line.
+// Per size, in order (every target BGRA8Unorm, Private, render target + shader read; all of them stay alive until the
+// size is done, so that none is a reused allocation before the "reuse" check):
+//   fresh          a new target, never drawn, copied to a buffer: every byte 0
+//   clear          a pass that only clears (0, 1, 1, 1), copied out: the clear value everywhere
+//   partial-fresh  a new target, two passes with load action Load, each drawing a pattern into one box: the boxes hold
+//                  the pattern, everything else is still 0
+//   partial-clear  the cleared target, one Load pass drawing a box: the box, the clear value around it
+//   scissor        the partial-fresh target, a Load pass drawing the whole target through a scissor box
+//   composite      that target sampled 1:1 into a linear IOSurface texture; the IOSurface read by the CPU
+//   fresh-sample   another new, never drawn target sampled into the same IOSurface: every byte 0
+//   filter         the drawn target sampled with a linear filter into a half-size IOSurface: no CPU value, the crc is
+//                  there to be compared between modes
+//   reuse          the fresh target is released and a new one of the same size made (a pooled allocation where the
+//                  driver pools), cleared and drawn into with one pass: exact
+// One line per check: "nmm5: px mode=LABEL size=WxH check=NAME pixels=N bad=N first_bad=X,Y got=0x.. want=0x.. crc=0x..".
+// At the end small blit command buffers are committed until the process has made 80 of them, so that NativeMetal's
+// nmv2-pass-emit log line (printed at its 16th and 64th submit) carries this run's a840_ubwc= / a840_comp= counts.
+typedef struct { float ndc[4]; uint32_t k[4]; } PxRect;     // px_vs / px_pat_fs buffer(0): the box in NDC, the seed
+typedef struct { float scale[2]; float pad[2]; } PxCopy;   // px_copy_fs / px_lin_fs buffer(0): 1 / the target's size
+typedef struct { NSUInteger x0, y0, x1, y1; } PxBox;        // pixels, x1 / y1 exclusive
+
+static id<MTLDevice> gPxDev;
+static id<MTLCommandQueue> gPxQ;
+static id<MTLRenderPipelineState> gPxPat, gPxCopy, gPxLin;
+static NSUInteger gPxCommits, gPxTargetPasses;
+static const char *gPxMode;
+
+static NSString *const kPxSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct PxV { float4 pos [[position]]; };\n"
+     "struct PxRect { float4 ndc; uint4 k; };\n"
+     "struct PxCopy { float2 scale; float2 pad; };\n"
+     "vertex PxV px_vs(uint vid [[vertex_id]], constant PxRect &r [[buffer(0)]])\n"
+     "{\n"
+     "    uint c = vid < 3u ? vid : vid - 2u;\n"
+     "    PxV o;\n"
+     "    o.pos = float4((c & 1u) != 0u ? r.ndc.z : r.ndc.x, (c & 2u) != 0u ? r.ndc.w : r.ndc.y, 0.5, 1.0);\n"
+     "    return o;\n"
+     "}\n"
+     "fragment float4 px_pat_fs(PxV in [[stage_in]], constant PxRect &r [[buffer(0)]])\n"
+     "{\n"
+     "    uint x = uint(in.pos.x), y = uint(in.pos.y), s = r.k.x;\n"
+     "    uint4 v = uint4((x * 7u + y * 13u + s) & 255u, ((x * 3u) ^ (y * 5u + s)) & 255u,\n"
+     "                    (x + y * 31u + s * 17u) & 255u, (x * 11u + y * 3u + s) & 255u);\n"
+     "    return float4(v) * (1.0 / 255.0);\n"
+     "}\n"
+     "fragment float4 px_copy_fs(PxV in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+     "                           constant PxCopy &p [[buffer(0)]])\n"
+     "{\n"
+     "    constexpr sampler s(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
+     "    return src.sample(s, in.pos.xy * p.scale);\n"
+     "}\n"
+     "fragment float4 px_lin_fs(PxV in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+     "                          constant PxCopy &p [[buffer(0)]])\n"
+     "{\n"
+     "    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+     "    return src.sample(s, in.pos.xy * p.scale);\n"
+     "}\n";
+
+static uint32_t px_crc(uint32_t crc, const uint8_t *p, size_t n)
+{
+    static uint32_t tab[256];
+    static int have;
+    if (!have) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tab[i] = c;
+        }
+        have = 1;
+    }
+    crc = ~crc;
+    for (size_t i = 0; i < n; i++) crc = tab[(crc ^ p[i]) & 0xffu] ^ (crc >> 8);
+    return ~crc;
+}
+
+// the pattern of px_pat_fs as BGRA8 bytes
+static void px_fill(uint8_t *img, NSUInteger W, PxBox b, uint32_t s)
+{
+    for (NSUInteger y = b.y0; y < b.y1; y++) {
+        uint8_t *p = img + (y * W + b.x0) * 4;
+        for (NSUInteger x = b.x0; x < b.x1; x++, p += 4) {
+            const uint32_t xx = (uint32_t)x, yy = (uint32_t)y;
+            p[2] = (uint8_t)((xx * 7u + yy * 13u + s) & 255u);
+            p[1] = (uint8_t)(((xx * 3u) ^ (yy * 5u + s)) & 255u);
+            p[0] = (uint8_t)((xx + yy * 31u + s * 17u) & 255u);
+            p[3] = (uint8_t)((xx * 11u + yy * 3u + s) & 255u);
+        }
+    }
+}
+
+static void px_fill_clear(uint8_t *img, size_t bytes)      // the clear colour (0, 1, 1, 1) as BGRA8 bytes
+{
+    for (size_t i = 0; i + 3 < bytes; i += 4) {
+        img[i] = 255;
+        img[i + 1] = 255;
+        img[i + 2] = 0;
+        img[i + 3] = 255;
+    }
+}
+
+// kind 0: compare with want; 1: every byte must be 0; 2: crc only. Returns the number of bad pixels.
+static unsigned long px_check(const char *size, const char *check, const uint8_t *got, size_t stride,
+                              const uint8_t *want, int kind, NSUInteger W, NSUInteger H)
+{
+    static const uint8_t zero4[4] = {0, 0, 0, 0};
+    uint32_t crc = 0, g0 = 0, w0 = 0;
+    unsigned long bad = 0;
+    long fx = -1, fy = -1;
+    for (NSUInteger y = 0; y < H; y++) {
+        const uint8_t *g = got + y * stride;
+        crc = px_crc(crc, g, W * 4);
+        if (kind == 2) continue;
+        for (NSUInteger x = 0; x < W; x++) {
+            const uint8_t *w = kind == 0 ? want + (y * W + x) * 4 : zero4;
+            if (memcmp(g + x * 4, w, 4) != 0) {
+                if (fx < 0) {
+                    fx = (long)x;
+                    fy = (long)y;
+                    memcpy(&g0, g + x * 4, 4);
+                    memcpy(&w0, w, 4);
+                }
+                bad++;
+            }
+        }
+    }
+    if (kind == 2) {
+        say("px mode=%s size=%s check=%s pixels=%lu bad=na crc=0x%08x", gPxMode, size, check, (unsigned long)(W * H), crc);
+    } else {
+        say("px mode=%s size=%s check=%s pixels=%lu bad=%lu first_bad=%ld,%ld got=0x%08x want=0x%08x crc=0x%08x", gPxMode,
+            size, check, (unsigned long)(W * H), bad, fx, fy, g0, w0, crc);
+    }
+    return bad;
+}
+
+static BOOL px_commit(id<MTLCommandBuffer> cb, const char *size, const char *what)
+{
+    [cb commit];
+    [cb waitUntilCompleted];
+    gPxCommits++;
+    if (cb.status == MTLCommandBufferStatusCompleted && !cb.error) return YES;
+    say("px mode=%s size=%s check=%s error=\"command buffer %s, %s\"", gPxMode, size, what, cbstatus(cb).UTF8String,
+        errstr(cb.error).UTF8String);
+    return NO;
+}
+
+static id<MTLTexture> px_target(NSUInteger W, NSUInteger H)
+{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:W
+                                                                                 height:H
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [gPxDev newTextureWithDescriptor:td];
+}
+
+static IOSurfaceRef px_surface(NSUInteger W, NSUInteger H)   // BGRA, the caller releases it
+{
+    NSDictionary *props = @{
+        (__bridge NSString *)kIOSurfaceWidth : @(W),
+        (__bridge NSString *)kIOSurfaceHeight : @(H),
+        (__bridge NSString *)kIOSurfaceBytesPerElement : @4,
+        (__bridge NSString *)kIOSurfacePixelFormat : @(0x42475241u)
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
+}
+
+static id<MTLTexture> px_surface_texture(IOSurfaceRef s)
+{
+    if (!s) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:IOSurfaceGetWidth(s)
+                                                                                 height:IOSurfaceGetHeight(s)
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [gPxDev newTextureWithDescriptor:td iosurface:s plane:0];
+}
+
+static PxRect px_rect(PxBox b, NSUInteger W, NSUInteger H, uint32_t seed)
+{
+    PxRect r;
+    r.ndc[0] = (float)(2.0 * (double)b.x0 / (double)W - 1.0);
+    r.ndc[1] = (float)(1.0 - 2.0 * (double)b.y0 / (double)H);
+    r.ndc[2] = (float)(2.0 * (double)b.x1 / (double)W - 1.0);
+    r.ndc[3] = (float)(1.0 - 2.0 * (double)b.y1 / (double)H);
+    r.k[0] = seed;
+    r.k[1] = r.k[2] = r.k[3] = 0;
+    return r;
+}
+
+// one render pass in its own command buffer. pipe nil: no draw (a clear). src: the texture px_copy_fs / px_lin_fs sample.
+static BOOL px_pass(const char *size, const char *what, id<MTLTexture> target, MTLLoadAction load, MTLClearColor clear,
+                    id<MTLRenderPipelineState> pipe, id<MTLTexture> src, PxBox box, uint32_t seed,
+                    const MTLScissorRect *sc)
+{
+    @autoreleasepool {
+        const NSUInteger W = target.width, H = target.height;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = load;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.colorAttachments[0].clearColor = clear;
+        id<MTLCommandBuffer> cb = [gPxQ commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!re) {
+            say("px mode=%s size=%s check=%s error=\"no render encoder\"", gPxMode, size, what);
+            return NO;
+        }
+        if (target.storageMode == MTLStorageModePrivate) gPxTargetPasses++;
+        if (pipe) {
+            const PxRect r = px_rect(box, W, H, seed);
+            [re setRenderPipelineState:pipe];
+            [re setVertexBytes:&r length:sizeof(r) atIndex:0];
+            if (src) {
+                const PxCopy c = {{1.0f / (float)W, 1.0f / (float)H}, {0.0f, 0.0f}};
+                [re setFragmentTexture:src atIndex:0];
+                [re setFragmentBytes:&c length:sizeof(c) atIndex:0];
+            } else {
+                [re setFragmentBytes:&r length:sizeof(r) atIndex:0];
+            }
+            if (sc) [re setScissorRect:*sc];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+        [re endEncoding];
+        return px_commit(cb, size, what);
+    }
+}
+
+// the whole texture copied to the buffer (rows of W * 4 bytes); the buffer holds 0xCD where the copy wrote nothing
+static BOOL px_readback(const char *size, const char *what, id<MTLTexture> t, id<MTLBuffer> buf)
+{
+    @autoreleasepool {
+        const NSUInteger W = t.width, H = t.height;
+        memset(buf.contents, 0xCD, W * H * 4);
+        id<MTLCommandBuffer> cb = [gPxQ commandBuffer];
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromTexture:t
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(W, H, 1)
+                            toBuffer:buf
+                   destinationOffset:0
+              destinationBytesPerRow:W * 4
+            destinationBytesPerImage:W * H * 4];
+        [be endEncoding];
+        return px_commit(cb, size, what);
+    }
+}
+
+static unsigned long px_check_surface(const char *size, const char *check, IOSurfaceRef s, const uint8_t *want, int kind)
+{
+    if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+        say("px mode=%s size=%s check=%s error=\"IOSurfaceLock failed\"", gPxMode, size, check);
+        return 1;
+    }
+    const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(s);
+    unsigned long bad = 1;
+    if (base) {
+        bad = px_check(size, check, base, IOSurfaceGetBytesPerRow(s), want, kind, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s));
+    } else {
+        say("px mode=%s size=%s check=%s error=\"IOSurface has no base address\"", gPxMode, size, check);
+    }
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    return bad;
+}
+
+static void step_px_size(const char *name, NSUInteger W, NSUInteger H)
+{
+    const char *size = name + 3;   // "px-WxH"
+    arm(name, 4 * gTimeout);
+    unsigned long bad = 0;
+    NSUInteger fails = 0;
+    const size_t bytes = (size_t)W * H * 4;
+    uint8_t *want = calloc(1, bytes), *want2 = calloc(1, bytes);
+    IOSurfaceRef s1 = px_surface(W, H), s2 = px_surface(W / 2, H / 2);
+    @autoreleasepool {
+        id<MTLBuffer> rb = [gPxDev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLTexture> ta = px_target(W, H), tb = px_target(W, H), tc = px_target(W, H), td = px_target(W, H);
+        id<MTLTexture> x1 = px_surface_texture(s1), x2 = px_surface_texture(s2);
+        if (!want || !want2 || !rb || !rb.contents || !ta || !tb || !tc || !td || !x1 || !x2) {
+            disarm();
+            step(name, "FAIL", @[@"setup", @"an allocation failed", @"buffer", @(rb != nil), @"targets",
+                                 @((ta != nil) + (tb != nil) + (tc != nil) + (td != nil)), @"surface_textures",
+                                 @((x1 != nil) + (x2 != nil))]);
+        } else {
+            const MTLClearColor none = MTLClearColorMake(0, 0, 0, 0), cyan = MTLClearColorMake(0, 1, 1, 1);
+            const PxBox full = {0, 0, W, H}, half = {0, 0, W / 2, H / 2};
+            const PxBox r1 = {0, 0, W / 2, H / 2}, r2 = {W / 2 + 5, H / 2 + 3, W - 7, H - 2};
+            const PxBox r3 = {W / 3 + 1, 1, W / 3 + 1 + W / 5, H - 1};
+            const PxBox r4 = {W / 4 + 3, H / 4 + 1, W / 4 + 3 + W / 3, H / 4 + 1 + H / 3};
+            const MTLScissorRect sc = {r4.x0, r4.y0, r4.x1 - r4.x0, r4.y1 - r4.y0};
+            const uint8_t *got = (const uint8_t *)rb.contents;
+
+            fails += !px_readback(size, "fresh", ta, rb);
+            bad += px_check(size, "fresh", got, W * 4, NULL, 1, W, H);
+
+            fails += !px_pass(size, "clear", tb, MTLLoadActionClear, cyan, nil, nil, full, 0, NULL);
+            px_fill_clear(want2, bytes);
+            fails += !px_readback(size, "clear", tb, rb);
+            bad += px_check(size, "clear", got, W * 4, want2, 0, W, H);
+
+            fails += !px_pass(size, "partial-fresh", tc, MTLLoadActionLoad, none, gPxPat, nil, r1, 1, NULL);
+            fails += !px_pass(size, "partial-fresh", tc, MTLLoadActionLoad, none, gPxPat, nil, r2, 2, NULL);
+            px_fill(want, W, r1, 1);
+            px_fill(want, W, r2, 2);
+            fails += !px_readback(size, "partial-fresh", tc, rb);
+            bad += px_check(size, "partial-fresh", got, W * 4, want, 0, W, H);
+
+            fails += !px_pass(size, "partial-clear", tb, MTLLoadActionLoad, none, gPxPat, nil, r3, 3, NULL);
+            px_fill(want2, W, r3, 3);
+            fails += !px_readback(size, "partial-clear", tb, rb);
+            bad += px_check(size, "partial-clear", got, W * 4, want2, 0, W, H);
+
+            fails += !px_pass(size, "scissor", tc, MTLLoadActionLoad, none, gPxPat, nil, full, 4, &sc);
+            px_fill(want, W, r4, 4);
+            fails += !px_readback(size, "scissor", tc, rb);
+            bad += px_check(size, "scissor", got, W * 4, want, 0, W, H);
+
+            fails += !px_pass(size, "composite", x1, MTLLoadActionDontCare, none, gPxCopy, tc, full, 0, NULL);
+            bad += px_check_surface(size, "composite", s1, want, 0);
+
+            fails += !px_pass(size, "fresh-sample", x1, MTLLoadActionDontCare, none, gPxCopy, td, full, 0, NULL);
+            bad += px_check_surface(size, "fresh-sample", s1, NULL, 1);
+
+            fails += !px_pass(size, "filter", x2, MTLLoadActionDontCare, none, gPxLin, tc, half, 0, NULL);
+            (void)px_check_surface(size, "filter", s2, NULL, 2);
+
+            ta = nil;
+            id<MTLTexture> te = px_target(W, H);
+            if (te) {
+                fails += !px_pass(size, "reuse", te, MTLLoadActionClear, cyan, gPxPat, nil, r1, 5, NULL);
+                px_fill_clear(want2, bytes);
+                px_fill(want2, W, r1, 5);
+                fails += !px_readback(size, "reuse", te, rb);
+                bad += px_check(size, "reuse", got, W * 4, want2, 0, W, H);
+            } else {
+                say("px mode=%s size=%s check=reuse error=\"no texture\"", gPxMode, size);
+                fails++;
+            }
+            disarm();
+            step(name, (bad || fails) ? "FAIL" : "PASS", @[@"mode", @(gPxMode), @"checks", @9, @"bad_pixels", @(bad),
+                                                            @"failed_calls", @(fails)]);
+        }
+    }
+    if (s1) CFRelease(s1);
+    if (s2) CFRelease(s2);
+    free(want);
+    free(want2);
+}
+
+static void step_px(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    static const char *const envs[] = {"NATIVE_METAL_DISABLE_UBWC", "NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM",
+                                       "NATIVE_METAL_A840_SMALL_PASS_PIXELS"};
+    static const char *const names[] = {"px-250x130", "px-1000x600", "px-3392x2400"};
+    static const NSUInteger sizes[][2] = {{250, 130}, {1000, 600}, {3392, 2400}};
+    gPxDev = dev;
+    gPxQ = q;
+    for (size_t i = 0; i < sizeof(envs) / sizeof(envs[0]); i++) {
+        const char *v = getenv(envs[i]);
+        say("px mode=%s env %s=%s", gPxMode, envs[i], v ? v : "(unset)");
+    }
+    if (!q) {
+        step("px-setup", "FAIL", @[@"error", @"no command queue"]);
+        return;
+    }
+    arm("px-setup", 2 * gTimeout);
+    NSError *e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kPxSource options:nil error:&e];
+    if (lib) {
+        NSArray<NSString *> *fs = @[@"px_pat_fs", @"px_copy_fs", @"px_lin_fs"];
+        NSMutableArray<id<MTLRenderPipelineState>> *pipes = [NSMutableArray array];
+        for (NSString *f in fs) {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"px_vs"];
+            pd.fragmentFunction = [lib newFunctionWithName:f];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            id<MTLRenderPipelineState> p = nil;
+            if (pd.vertexFunction && pd.fragmentFunction) p = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
+            if (!p) break;
+            [pipes addObject:p];
+        }
+        if (pipes.count == fs.count) {
+            gPxPat = pipes[0];
+            gPxCopy = pipes[1];
+            gPxLin = pipes[2];
+        }
+    }
+    disarm();
+    if (!gPxLin) {
+        step("px-setup", "FAIL", @[@"stage", lib ? @"pipeline" : @"newLibraryWithSource", @"error", errstr(e)]);
+        return;
+    }
+    step("px-setup", "PASS", @[@"mode", @(gPxMode), @"pipelines", @3]);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) step_px_size(names[i], sizes[i][0], sizes[i][1]);
+    // enough submits for NativeMetal's periodic counter line
+    arm("px-pad", 2 * gTimeout);
+    id<MTLBuffer> pa = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> pb = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    const NSUInteger goal = gPxCommits < 64 ? 80 : 272;
+    while (pa && pb && gPxCommits < goal) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromBuffer:pa sourceOffset:0 toBuffer:pb destinationOffset:0 size:4096];
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            gPxCommits++;
+        }
+    }
+    disarm();
+    say("px mode=%s summary: commits=%lu target_passes=%lu", gPxMode, (unsigned long)gPxCommits,
+        (unsigned long)gPxTargetPasses);
+}
+
 // ---- window: a CAMetalLayer that WindowServer composes
 @interface M5Window : NSObject
 @property(nonatomic, strong) id<MTLDevice> dev;
@@ -615,8 +1042,9 @@ int main(int argc, char **argv)
             else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) gTimeout = atof(argv[++i]);
             else if (!strcmp(argv[i], "--json") && i + 1 < argc) gJsonPath = @(argv[++i]);
             else if (!strcmp(argv[i], "--no-compute")) compute = NO;
+            else if (!strcmp(argv[i], "--px") && i + 1 < argc) gPxMode = argv[++i];
             else {
-                fprintf(stderr, "usage: nmm5 [--window SECONDS] [--no-compute] [--timeout SECONDS] [--json PATH]\n");
+                fprintf(stderr, "usage: nmm5 [--window SECONDS] [--no-compute] [--px LABEL] [--timeout SECONDS] [--json PATH]\n");
                 return 2;
             }
         }
@@ -641,6 +1069,7 @@ int main(int argc, char **argv)
         } else {
             step("compute", "SKIP", @[@"why", compute ? @"no buffer / queue" : @"--no-compute"]);
         }
+        if (gPxMode) step_px(dev, q);
         if (window > 0) {
             arm("window", window + 30);
             M5Window *w = [M5Window new];
