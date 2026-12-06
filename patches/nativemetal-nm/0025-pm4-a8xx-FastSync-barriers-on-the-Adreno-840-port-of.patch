@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:20:05 +0200
+Subject: [PATCH] pm4-a8xx: FastSync barriers on the Adreno 840 (port of
+ upstream pull request 69)
+
+Every pass ends with IbWriter::emit_a740_barrier(true, true, true):
+clean events, CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE, invalidate events,
+a second CP_WAIT_FOR_IDLE. On the A840 the barrier now emits the cleans
+and the invalidates back to back and waits once, and it cleans only the
+cache domains that packets since the last clean may have written
+(CCU colour, CCU depth, blit cache, UCHE).
+
+Origin: the "FastSync" part of UniXNU/NativeMetal pull request 69
+(branch pr/a750-opts-and-fixes, commit bd92010 by breezecz, open, files
+SPDX MIT), written there for the A750: IbWriter::emit_a740_barrier_ex,
+the NmDirtyDomain tracking in IbWriter::emit_pkt7 and the switch
+NATIVE_METAL_DISABLE_FAST_SYNC. That work follows Turnip's tu_cache_state
+and tu6_emit_flushes (Mesa src/freedreno/vulkan/tu_cmd_buffer.cc, MIT).
+This commit is a port to the gen8 instance, not a copy of the pull
+request's commit, which also carries unrelated A750 work:
+- taken over: the dirty-domain model, the single wait, the switch name;
+- gen8: UCHE is cleaned with CACHE_CLEAN (our patch "gen8 cleans UCHE
+  with CACHE_CLEAN"), never CACHE_FLUSH7;
+- narrower: the domain filter applies to cleans only. A requested
+  invalidate is always emitted, and a CCU is cleaned before it is
+  invalidated even when nothing is known dirty in it (Turnip:
+  "invalidating CCU while it still has data in it doesn't work"). The
+  pull request also skips invalidates of domains that are not dirty; a
+  clean leaves the lines valid in the cache, so that can keep stale
+  lines after a barrier that cleaned without invalidating;
+- narrower: packets are counted dirty for all domains unless they are a
+  draw (CCU colour, CCU depth, UCHE), a compute dispatch (UCHE) or one
+  of the cache events; which packets end the coalescing of two barriers
+  is unchanged;
+- not taken: the compute-to-compute path (CP_CCHE_INVALIDATE), the
+  stage / resource hints, the stderr counters, and the change of the
+  segment-end barrier.
+What a barrier is asked to do and when it is coalesced with the
+previous one is decided as before.
+
+The waits of patch "CP_WAIT_FOR_ME before CP_MEMCPY" are separate
+packets after the barrier and are not changed.
+
+A840 only (IbWriter::is_a840()); the A830 on the same instance and the
+A7XX instance keep the two-wait sequence, and the A7XX instance compiles
+none of this (#if NM_PM4_GEN8).
+
+Off switch: NATIVE_METAL_DISABLE_FAST_SYNC=1.
+Counter: nm_pm4_a8xx_get_a840_fast_sync_barriers(), printed as
+a840_fsync= at the end of the nmv2-pass-emit line.
+
+Host test (a8xx_perf_rules_test): on a sysmem pass and a GMEM pass the
+A840 stream has the one-wait barrier and one CP_WAIT_FOR_IDLE fewer
+(4 against 5, 5 against 6); the A830, and the A840 with the switch,
+have the two-wait sequence. Not run on a GPU.
+
+Co-authored-by: breezecz <230929791+breezeczz@users.noreply.github.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index b87a004..44e899a 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -4,6 +4,7 @@
+ // restores cross-IB hardware state + barrier.
+ #pragma once
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <vector>
+@@ -262,6 +263,19 @@ public:
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+ 
++#if NM_PM4_GEN8
++    // FastSync on the Adreno 840: the caches that packets emitted since their last clean may have written
++    // (the per-domain model of UniXNU/NativeMetal pull request 69, after Turnip's tu_cache_state). A barrier
++    // cleans only the domains set here; see emit_a840_fast_sync_barrier.
++    enum NmDirtyDomain : uint32_t {
++        NM_DIRTY_CCU_COLOR  = 1u << 0,
++        NM_DIRTY_CCU_DEPTH  = 1u << 1,
++        NM_DIRTY_BLIT_CACHE = 1u << 2,
++        NM_DIRTY_UCHE_WRITE = 1u << 3,
++        NM_DIRTY_ALL        = 0xFu,
++    };
++#endif
++
+     // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
+     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
+     // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
+@@ -342,6 +356,11 @@ private:
+     // appends exactly `count` words to batch_.words.
+     NmEmitStatus claim_ib1_words(uint32_t count);
+     void append_claimed_words(const uint32_t *words, uint32_t count);
++#if NM_PM4_GEN8
++    // emit_a740_barrier on the Adreno 840 unless NATIVE_METAL_DISABLE_FAST_SYNC=1: same decisions, the cleans
++    // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
++    NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
++#endif
+     void reset_barrier_state() {
+         barrier_uche_flushed_ = false;
+         barrier_ccu_flushed_ = false;
+@@ -364,6 +383,10 @@ private:
+     bool barrier_uche_invalidated_ = false;
+     bool barrier_ccu_invalidated_ = false;
+     bool barrier_wfi_done_ = false;
++#if NM_PM4_GEN8
++    // Unknown until the first clean: an earlier submission may have left any cache dirty.
++    uint32_t dirty_domains_ = NM_DIRTY_ALL;
++#endif
+     uint32_t current_segment_ib2_dwords_ = 0;
+     uint32_t active_pass_id_ = 0;
+     bool pass_unsplittable_ = false;
+@@ -594,6 +617,10 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+ 
+ // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
+ // so every unit test can cross-check emitted PM4 with cffdump.
++#if NM_PM4_GEN8
++extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
++#endif
++
+ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
+                                              uint64_t base_ib_va,
+                                              std::vector<uint8_t> &rd_out);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index e422e76..b5461bd 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6500,6 +6500,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+ #if NM_PM4_GEN8
+     nm::pm4::g_pm4_a840_small_sysmem.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_fast_sync_barriers.store(0ULL, std::memory_order_relaxed);
+ #endif
+ }
+ 
+@@ -6507,6 +6508,10 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void) {
+     return nm::pm4::g_pm4_a840_small_sysmem.load(std::memory_order_relaxed);
+ }
++
++uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void) {
++    return nm::pm4::g_pm4_a840_fast_sync_barriers.load(std::memory_order_relaxed);
++}
+ #endif
+ 
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 0b1912e..de9a19f 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2,10 +2,62 @@
+ #include "pm4_a740/ib_writer.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace nm::pm4 {
+ 
++#if NM_PM4_GEN8
++// Barriers the Adreno 840 FastSync path emitted (nm_pm4_a8xx_get_a840_fast_sync_barriers).
++std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers{0};
++
++namespace {
++// Off switch, the name pull request 69 uses on the A750: NATIVE_METAL_DISABLE_FAST_SYNC=1.
++bool a840_fast_sync_disabled() {
++    static const bool disabled = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return disabled;
++}
++
++// The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and buffers
++// or images through UCHE; a compute dispatch writes through UCHE; the cache events themselves write nothing.
++// Every other packet (blits, resolves, indirect buffers, CP memory writes, events not listed) counts for all
++// domains.
++uint32_t a840_pkt7_dirty_domains(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
++    switch (opcode) {
++        case CP_DRAW_INDX_OFFSET:
++        case CP_DRAW_INDIRECT:
++        case CP_DRAW_INDX_INDIRECT:
++        case CP_DRAW_INDIRECT_MULTI:
++        case CP_DRAW_AUTO:
++            return IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_UCHE_WRITE;
++        case CP_EXEC_CS:
++        case CP_EXEC_CS_INDIRECT:
++            return IbWriter::NM_DIRTY_UCHE_WRITE;
++        case CP_EVENT_WRITE7:
++            if (count == 0u) return IbWriter::NM_DIRTY_ALL;
++            switch ((payload[0] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT) {
++                case CCU_CLEAN_COLOR:
++                case CCU_CLEAN_DEPTH:
++                case CCU_INVALIDATE_COLOR:
++                case CCU_INVALIDATE_DEPTH:
++                case CCU_RESOLVE_CLEAN:
++                case CACHE_CLEAN:
++                case CACHE_INVALIDATE7:
++                    return 0u;
++                default:
++                    return IbWriter::NM_DIRTY_ALL;
++            }
++        default:
++            return IbWriter::NM_DIRTY_ALL;
++    }
++}
++} // namespace
++#endif
++
+ IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
+     if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
+         limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
+@@ -573,6 +625,9 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+                 break;
+             default:
+                 reset_barrier_state();
++#if NM_PM4_GEN8
++                dirty_domains_ |= a840_pkt7_dirty_domains(opcode, payload, count);
++#endif
+                 break;
+         }
+     }
+@@ -644,13 +699,117 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     reset_barrier_state();
++#if NM_PM4_GEN8
++    dirty_domains_ = NM_DIRTY_ALL;
++#endif
+     const NmEmitStatus st = claim_ib1_words(count);
+     if (st != NM_EMIT_OK) return st;
+     append_claimed_words(words, count);
+     return NM_EMIT_OK;
+ }
+ 
++#if NM_PM4_GEN8
++// FastSync barrier for the Adreno 840. Ported from UniXNU/NativeMetal pull request 69 ("FastSync", commit
++// bd92010 by breezecz, MIT: IbWriter::emit_a740_barrier_ex and the dirty-domain tracking, written for the A750),
++// which follows Turnip's tu6_emit_flushes (Mesa src/freedreno/vulkan/tu_cmd_buffer.cc, MIT): each clean event,
++// then the invalidates, then one wait for all of them, instead of clean, wait, invalidate, wait.
++// What is requested and what is coalesced with the previous barrier is decided exactly as in emit_a740_barrier.
++// Differences from the pull request, for gen8:
++//   - UCHE is cleaned with CACHE_CLEAN (patch "gen8 cleans UCHE with CACHE_CLEAN"), never CACHE_FLUSH7;
++//   - a domain filter applies to the clean events only. A requested invalidate is always emitted: a clean
++//     leaves the cache lines valid, so "not dirty" does not mean "holds nothing stale";
++//   - Turnip's order: a CCU is cleaned before it is invalidated ("invalidating CCU while it still has data in
++//     it doesn't work"), also when nothing is known to be dirty in it;
++//   - the compute-to-compute path of the pull request (CP_CCHE_INVALIDATE) is not taken over.
++NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
++    const bool want_ccu_clean = clean_ccu && !barrier_ccu_flushed_;
++    const bool want_uche_clean = flush_writes && !barrier_uche_flushed_;
++    const bool did_clean = want_ccu_clean || want_uche_clean;
++    const bool want_ccu_inv =
++        (clean_ccu && invalidate_reads) && (did_clean || !barrier_ccu_invalidated_);
++    const bool want_uche_inv =
++        (invalidate_reads || want_uche_clean) && (did_clean || !barrier_uche_invalidated_);
++    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
++        return NM_EMIT_OK;
++    }
++
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++
++    NmEmitStatus st = NM_EMIT_OK;
++    if ((want_ccu_clean && (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u) || want_ccu_inv) {
++        st = emit_ev(CCU_CLEAN_COLOR);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if ((want_ccu_clean && (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u) || want_ccu_inv) {
++        st = emit_ev(CCU_CLEAN_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_ccu_inv) {
++        st = emit_ev(CCU_INVALIDATE_COLOR);
++        if (st != NM_EMIT_OK) return st;
++        st = emit_ev(CCU_INVALIDATE_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_uche_clean && (dirty_domains_ & NM_DIRTY_UCHE_WRITE) != 0u) {
++        st = emit_ev(CACHE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_uche_inv) {
++        st = emit_ev(CACHE_INVALIDATE7);
++        if (st != NM_EMIT_OK) return st;
++    }
++    // The blit / resolve cache: emit_a740_barrier cleans it with either kind of clean.
++    if (did_clean && (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u) {
++        st = emit_ev(CCU_RESOLVE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++    }
++    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++
++    if (want_ccu_clean || want_ccu_inv) {
++        dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH);
++    }
++    if (want_ccu_clean) barrier_ccu_flushed_ = true;
++    if (want_uche_clean) {
++        barrier_uche_flushed_ = true;
++        dirty_domains_ &= ~NM_DIRTY_UCHE_WRITE;
++    }
++    if (did_clean) {
++        dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
++        // As in emit_a740_barrier: a fresh clean supersedes invalidates older than it.
++        barrier_ccu_invalidated_ = false;
++        barrier_uche_invalidated_ = false;
++    }
++    if (want_ccu_inv) barrier_ccu_invalidated_ = true;
++    if (want_uche_inv) barrier_uche_invalidated_ = true;
++    barrier_wfi_done_ = true;
++    g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++    return NM_EMIT_OK;
++}
++#endif
++
+ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
++#if NM_PM4_GEN8
++    if (is_a840() && !a840_fast_sync_disabled()) {
++        return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
++    }
++#endif
+     // Coalesce redundant back-to-back barriers when no GPU memory/draw/dispatch/blit work
+     // has been emitted since the previous barrier satisfied the requested clean/invalidate phases.
+     const bool want_ccu_clean = clean_ccu && !barrier_ccu_flushed_;
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index a5af326..0c6b630 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -60,6 +60,8 @@ void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
+ /* Passes the Adreno 840 small-pass rule sent to sysmem (they are also counted in sysmem_emitted). */
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void);
++/* Barriers emitted by the Adreno 840 FastSync path (0 with NATIVE_METAL_DISABLE_FAST_SYNC=1). */
++uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index cf364c6..08ffa91 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -1,15 +1,21 @@
+ // SPDX-License-Identifier: MIT
+-// Host test of the Adreno 840 pass-mode rule on the live emit route (A8XX instance, live config).
++// Host test of the Adreno 840 pass-mode rule and FastSync barriers on the live emit route (A8XX instance, live
++// config).
+ //
+ // Small-pass rule: a 1x pass the planner asked for in GMEM, with fewer than 5 draws and at most 512 x 512 pixels,
+ // is emitted in sysmem on the A840 and counted (nm_pm4_a8xx_get_a840_small_sysmem). Larger passes, passes with 5
+ // or more draws, the A830 on the same instance and the A740 on the A7XX instance keep GMEM.
+ // NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 turns the rule off.
+ //
++// FastSync: on the A840 a barrier emits its cleans and invalidates back to back and waits once (the UCHE
++// invalidate is followed by CP_WAIT_MEM_WRITES; no CCU invalidate follows a wait). The A830 on the same
++// instance, and the A840 with NATIVE_METAL_DISABLE_FAST_SYNC=1, emit the two-wait sequence (clean, wait,
++// invalidate, wait). Checked on a sysmem pass and on a GMEM pass; nm_pm4_a8xx_get_a840_fast_sync_barriers counts.
++//
+ // usage: a8xx_perf_rules_test on|off
+ //   on   built-in defaults (no switch in the environment)
+-//   off  the caller has set the off switch; every pass must keep GMEM
+-// The switch is read once per process, so the two states are two runs.
++//   off  the caller has set both off switches; every pass must keep GMEM, every barrier the two-wait sequence
++// The switches are read once per process, so the two states are two runs.
+ 
+ #include <cstdio>
+ #include <cstdlib>
+@@ -19,6 +25,7 @@
+ 
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
++#include "pm4_a740/mesa_a740_regs.hpp"  // packet and event numbers (adreno_pm4.xml.h)
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a8xx/pm4_a8xx_cabi.h"
+ 
+@@ -376,6 +383,80 @@ void test_small_pass_rule(bool on) {
+     }
+ }
+ 
++// One entry per type-7 packet of an IB1 stream: the opcode, and for CP_EVENT_WRITE7 the event.
++struct Op {
++    uint32_t opcode;
++    uint32_t event;
++};
++
++std::vector<Op> decode_pkt7(const std::vector<uint32_t> &words) {
++    std::vector<Op> ops;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t w = words[i];
++        if ((w >> 28) == 7u) {
++            const uint32_t count = w & 0x7FFFu;
++            Op op{(w >> 16) & 0x7Fu, 0u};
++            if (op.opcode == CP_EVENT_WRITE7 && count > 0u && i + 1u < words.size()) {
++                op.event = (words[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
++            }
++            ops.push_back(op);
++            i += 1u + count;
++        } else if ((w >> 28) == 4u) {
++            i += 1u + (w & 0x7Fu);
++        } else {
++            i += 1u;
++        }
++    }
++    return ops;
++}
++
++void test_fast_sync(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID;
++    struct {
++        const char *name;
++        uint32_t chip;
++        Pass pass;
++    } const cases[] = {
++        {"A840 sysmem 256x256", kA840, {NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}},
++        {"A840 GMEM 1024x768", kA840, {NM_RENDER_MODE_GMEM, 1024, 768, 5, NM_LOAD_ACTION_CLEAR}},
++        {"A830 sysmem 256x256", kA830, {NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}},
++        {"A830 GMEM 1024x768", kA830, {NM_RENDER_MODE_GMEM, 1024, 768, 5, NM_LOAD_ACTION_CLEAR}},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(k.chip, true, make_batch(k.pass), &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const std::vector<Op> ops = decode_pkt7(words);
++        unsigned one_wait = 0, two_wait = 0, wfi = 0;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode == CP_WAIT_FOR_IDLE) ++wfi;
++            // One wait: the UCHE invalidate, then (after the blit cache clean, if any) CP_WAIT_MEM_WRITES.
++            if (ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CACHE_INVALIDATE7) {
++                size_t j = i + 1u;
++                if (j < ops.size() && ops[j].opcode == CP_EVENT_WRITE7 && ops[j].event == CCU_RESOLVE_CLEAN) ++j;
++                if (j < ops.size() && ops[j].opcode == CP_WAIT_MEM_WRITES) ++one_wait;
++            }
++            // Two waits: CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, then the CCU colour invalidate.
++            if (ops[i].opcode == CP_WAIT_FOR_IDLE && i > 0u && ops[i - 1u].opcode == CP_WAIT_MEM_WRITES &&
++                i + 1u < ops.size() && ops[i + 1u].opcode == CP_EVENT_WRITE7 &&
++                ops[i + 1u].event == CCU_INVALIDATE_COLOR) {
++                ++two_wait;
++            }
++        }
++        const uint64_t counted = nm_pm4_a8xx_get_a840_fast_sync_barriers();
++        const bool fast = on && k.chip == kA840;
++        CHECK(fast ? (one_wait >= 1u && two_wait == 0u && counted >= 1u)
++                   : (one_wait == 0u && two_wait >= 1u && counted == 0u),
++              "%s: one-wait barriers=%u two-wait barriers=%u counted=%llu, want %s", k.name, one_wait, two_wait,
++              static_cast<unsigned long long>(counted), fast ? "FastSync" : "the two-wait sequence");
++        std::printf("%-28s words=%u wait_for_idle=%u one-wait=%u two-wait=%u a840_fsync=%llu\n", k.name,
++                    static_cast<unsigned>(words.size()), wfi, one_wait, two_wait,
++                    static_cast<unsigned long long>(counted));
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+@@ -385,12 +466,14 @@ int main(int argc, char **argv) {
+     }
+     const bool on = std::strcmp(argv[1], "on") == 0;
+     test_small_pass_rule(on);
++    test_fast_sync(on);
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+         return 1;
+     }
+-    std::printf("PASS: A840 small-pass rule %s: %s\n", argv[1],
++    std::printf("PASS: A840 small-pass rule %s: %s; FastSync %s: %s\n", argv[1],
+                 on ? "small few-draw passes go to sysmem and are counted; large, 5-draw, A830 and A740 passes keep GMEM"
+-                   : "every pass keeps GMEM");
++                   : "every pass keeps GMEM",
++                argv[1], on ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice");
+     return 0;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6ef7541..a965b82 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6710,6 +6710,7 @@ nmv2_ios_root_unlocked:
+             }
+             const uint64_t msaaGmem = statsGen8 ? nm_pm4_a8xx_get_msaa_gmem_emitted() : nm_pm4_a740_get_msaa_gmem_emitted();
+             const uint64_t a840Small = statsGen8 ? nm_pm4_a8xx_get_a840_small_sysmem() : 0ULL;
++            const uint64_t a840Fsync = statsGen8 ? nm_pm4_a8xx_get_a840_fast_sync_barriers() : 0ULL;
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+@@ -6736,7 +6737,7 @@ nmv2_ios_root_unlocked:
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+-                   "a840_small=%llu",
++                   "a840_small=%llu a840_fsync=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -6760,7 +6761,8 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)transH,
+                    (unsigned long long)transM,
+                    (unsigned long long)slabA,
+-                   (unsigned long long)a840Small);
++                   (unsigned long long)a840Small,
++                   (unsigned long long)a840Fsync);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {

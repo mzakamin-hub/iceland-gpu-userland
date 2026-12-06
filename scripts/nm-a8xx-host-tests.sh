@@ -5,6 +5,8 @@
 #                         metal-plan's example batches planned for the A840 and for the A740
 #   a8xx_pipe_limits_test render-pipeline register limits on both instances (patch 0019: ir3 branchstack 64 binds,
 #                         66 is refused and the refusal names its check)
+#   a8xx_perf_rules_test  the Adreno 840 small-pass sysmem rule and FastSync barriers (patches 0024, 0025), with the
+#                         built-in defaults and with both off switches set; the A830 and the A740 are unchanged
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
 set -euo pipefail
 
@@ -29,9 +31,12 @@ src=("$pm4/src/ib_writer.cpp" "$pm4/src/emitter.cpp" "$pm4/src/sysmem_3d.cpp" "$
 "${cxx[@]}" "${src[@]}" "$N/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp" -o "$W/a8xx_live_route_test" 2>&1 | tee -a "$log"
 
 "${cxx[@]}" "${src[@]}" "$N/cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp" -o "$W/a8xx_pipe_limits_test" 2>&1 | tee -a "$log"
+"${cxx[@]}" "${src[@]}" "$N/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp" -o "$W/a8xx_perf_rules_test" 2>&1 | tee -a "$log"
 
 "$W/a8xx_desc_route_test" "$W/desc.rd" 2>&1 | tee -a "$log"
 "$W/a8xx_pipe_limits_test" 2>&1 | tee -a "$log"
+"$W/a8xx_perf_rules_test" on 2>&1 | tee -a "$log"
+NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_FAST_SYNC=1 "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
 
 # metal-plan's example batches (the same examples the host chain uses), planned for each chip.
 export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-host"

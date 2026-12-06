@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0023` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0025` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 23 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 25 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -34,6 +34,8 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0021 | 0016b | r7's staging pool check follows the texture's layout (test only) |
 | 0022 | 0017 | the GPU status poll after a failed or timed-out wait, with its tests |
 | 0023 | new | ObjC: the pass-level `openGLModeEnabled` probe of upstream pull request 67 reads the method's parameter `desc`; upstream names an undeclared `descriptor` there, so the file did not compile (run 47590434835) |
+| 0024 | new | Adreno 840 only: a 1x pass with fewer than 5 draws and at most 512 x 512 pixels renders in sysmem; counter `a840_small=` in the `nmv2-pass-emit` line; off with `NATIVE_METAL_A840_SMALL_PASS_PIXELS=0` |
+| 0025 | new | Adreno 840 only: FastSync barriers (cleans and invalidates behind one wait, cleans limited to dirty cache domains), a port of upstream pull request 69's A750 work; counter `a840_fsync=`; off with `NATIVE_METAL_DISABLE_FAST_SYNC=1` |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -56,6 +58,8 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0021 | the same test file | none: it states what our own driver does on gen8 (no UBWC, so no staging BO for a linear target) |
 | 0022 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `NativeMetalV2FFI.h`, `tests/nmv2_objc_runtime_test.mm` (each SPDX MIT), `rust/native-metal-v2-ffi/src/lib.rs` (MIT crate) | none: it reads the status record our own kernel answers |
 | 0023 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours: one identifier in two upstream lines |
+| 0024 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (new) (each SPDX MIT) | Turnip's autotuner default for small render passes (`tu_autotune.cc`: fewer than 5 draw calls stay on sysmem; Mesa merge requests 12128, commit `f14cae43ac45`, and 37802, commit `77835f6c21b3`); the area limit is ours |
+| 0025 | `cpp/pm4-a740/src/ib_writer.cpp`, `include/pm4_a740/ib_writer.hpp`, `src/emitter.cpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, the same test file (each SPDX MIT) | UniXNU/NativeMetal pull request 69, commit `bd92010` (`ib_writer.cpp` / `ib_writer.hpp` there carry the SPDX MIT line; `NOTICE` item 6), ported and narrowed for gen8; the event order is Turnip's `tu6_emit_flushes` |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

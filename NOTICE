@@ -56,8 +56,21 @@ LICENSE-BASIS.md.
    "SPDX-License-Identifier: MIT".
    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0023 are by the iceland project, except patch 0013, which is
-item 5's commit by its own author (patch 0001 imports item 2), and are offered under the same MIT terms.
+6. UniXNU/NativeMetal pull request 69 (https://github.com/UniXNU/NativeMetal/pull/69, open), branch
+   pr/a750-opts-and-fixes at commit bd92010, by breezecz: the "FastSync" barrier of
+   cpp/pm4-a740/src/ib_writer.cpp and include/pm4_a740/ib_writer.hpp (per-domain dirty tracking, cleans
+   and invalidates behind one wait), written there for the Adreno 750. Patch 0025 ports it to the
+   Adreno 840; it is this project's port, not that commit, and names its origin in its message and in
+   the code. Both files carry "SPDX-License-Identifier: MIT".
+   Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+   Patches 0024 and 0025 also follow Mesa's Turnip driver (item 3; tu_autotune.cc, Mesa merge requests
+   12128 by Danylo Piliaiev and 37802 by Dhruv Mark Collins: a render pass with fewer than 5 draws stays
+   on sysmem; tu_cmd_buffer.cc tu6_emit_flushes: the order of the cache events); they name the Mesa
+   file in comments and copy no Mesa text.
+
+Changes in patches/nativemetal-nm/0001-0025 are by the iceland project, except patch 0013, which is
+item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
+under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------
 
