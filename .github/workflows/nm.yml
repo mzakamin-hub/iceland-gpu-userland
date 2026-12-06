@@ -239,7 +239,8 @@ jobs:
           mkdir -p pac
           # shellcheck disable=SC2086
           "$objcopy" $renames "$rust_a" pac/libnative_metal_v2_ffi.a
-          xcrun nm -u pac/libnative_metal_v2_ffi.a > $out/rust-imports.txt
+          # Rust's own llvm-nm (same LLVM as rustc): the objects embed LLVM 22 bitcode that Xcode's nm cannot read
+          "${objcopy%/*}/llvm-nm" -u -j pac/libnative_metal_v2_ffi.a > $out/rust-imports.txt
           left=$(for s in $pac_imports; do grep -x -F -- "$s" $out/rust-imports.txt || true; done | sort -u)
           [ -z "$left" ] || { echo "::error::Rust objects still import unwrapped: $left"; exit 1; }
           echo "PAC import wrappers bound by the Rust objects: $(grep -c '^_nmb_pac_' $out/rust-imports.txt || true)" | tee $out/pac-imports.txt
