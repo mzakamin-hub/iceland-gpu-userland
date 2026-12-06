@@ -68,7 +68,22 @@ LICENSE-BASIS.md.
    on sysmem; tu_cmd_buffer.cc tu6_emit_flushes: the order of the cache events); they name the Mesa
    file in comments and copy no Mesa text.
 
-Changes in patches/nativemetal-nm/0001-0025 are by the iceland project, except patch 0013, which is
+7. Patches 0026 and 0027 (UBWC colour render targets on the Adreno 840; UBWC colour passes in sysmem)
+   carry no third-party text. Their sources, each named in the patch message and in the code:
+   - Mesa (item 3): src/freedreno/fdl/fd6_layout.c (one UBWC layout for a6xx..a8xx) and fd6_view.cc
+     (fdl6_view_init, the A8XX texture descriptor's flag-buffer fields). MIT.
+   - NativeMetal itself (item 1): the UBWC route of its A7XX chips, and its Adreno 750 pass rule
+     (commit 795f122 by huanmeng, merged with pull request 64), which patch 0027 follows for the
+     Adreno 840. MIT.
+   - UniXNU-caihong (https://github.com/breezeczz/UniXNU-caihong, BSD-2-Clause-Patent;
+     drivers/PadNativeMetal carries NativeMetal's SPDX MIT lines) was read as a second example of the
+     same two choices on an Adreno 750. Nothing of it is carried.
+   - The Adreno 840's UBWC mode (UBWC 6.0, highest bank bit 16, for the SM8850) is a fact read from the
+     Linux kernel (drivers/soc/qcom/ubwc_config.c, drivers/gpu/drm/msm/adreno/a8xx_gpu.c). No kernel
+     code is carried, and the patches send none of these values: the GPU's mode registers are the
+     kernel's.
+
+Changes in patches/nativemetal-nm/0001-0027 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
 under the same MIT terms.
 

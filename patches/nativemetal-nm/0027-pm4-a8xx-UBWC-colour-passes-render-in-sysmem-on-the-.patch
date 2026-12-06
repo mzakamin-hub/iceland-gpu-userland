@@ -1,0 +1,431 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:08:14 +0200
+Subject: [PATCH] pm4-a8xx: UBWC colour passes render in sysmem on the Adreno
+ 840
+
+With UBWC targets a compositor pass no longer needs GMEM to be fast.
+On the Adreno 840 a pass the planner asked for in GMEM is now emitted in
+sysmem when it is 1x, has no framebuffer fetch and no raster-order
+feedback, no depth or stencil attachment, no transient colour
+attachment, and every colour attachment is a persistent UBWC surface.
+Such a pass then has no tile load and no resolve; it draws straight
+into the compressed target.
+
+Method: the Adreno 750 rule that is next to it in the same block
+("is_a750_chip": every 1x pass without framebuffer fetch in sysmem;
+UniXNU/NativeMetal commit 795f122 by huanmeng, merged with pull request
+64, SPDX MIT), which UniXNU-caihong keeps for its A750
+(drivers/PadNativeMetal emitter.cpp). Two differences, both ours:
+- it is held to UBWC colour-only passes. A pass into a linear target
+  (an imported IOSurface, the drawable) or with a depth attachment keeps
+  the mode it had;
+- it also takes a pass that sets a viewport or scissor (the A750 rule
+  does not), as the small-pass rule does.
+The small-pass rule (fewer than 5 draws, at most 512 x 512 pixels) stays
+and is checked after this one, so it still takes small passes into
+linear and tiled targets.
+
+Off switch: NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 (UBWC targets
+then render in GMEM, as on upstream's A740).
+
+Counters, at the end of the nmv2-pass-emit line after a840_fsync=:
+a840_ubwc=  render passes begun with a UBWC colour or depth target
+            (nm_pm4_a8xx_get_a840_ubwc_passes), whatever their mode;
+a840_comp=  passes this rule moved to sysmem
+            (nm_pm4_a8xx_get_a840_compositor_sysmem); they are also
+            counted in sysmem=.
+
+A840 only; the A830 on the same instance is unchanged and the A7XX
+instance compiles none of it (#if NM_PM4_GEN8).
+
+Host test (a8xx_perf_rules_test): UBWC passes of 3392 x 2400 with 9
+draws, 1024 x 768 with a clear and 256 x 256 go to sysmem by this rule;
+a linear 3392 x 2400 pass and an A740 UBWC pass keep GMEM; with the
+switch set no pass is taken by it and the small UBWC pass falls to the
+small-pass rule; with the three switches set every pass keeps GMEM.
+Not run on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b5461bd..1d00aa4 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -64,6 +64,20 @@ uint64_t a840_small_pass_pixels() {
+     }();
+     return limit;
+ }
++
++// Adreno 840 compositor rule (see the early pass-mode block in emit_batch_impl): passes it sent to sysmem, and
++// render passes begun with a UBWC colour or depth target.
++std::atomic<uint64_t> g_pm4_a840_compositor_sysmem{0};
++std::atomic<uint64_t> g_pm4_a840_ubwc_passes{0};
++
++// NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 turns the compositor rule off.
++bool a840_compositor_sysmem_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
+ #endif
+ // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
+ std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
+@@ -799,6 +813,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_msaa_gmem_emitted = 0ULL;
+ #if NM_PM4_GEN8
+     uint64_t batch_a840_small_sysmem = 0ULL;
++    uint64_t batch_a840_compositor_sysmem = 0ULL;
++    uint64_t batch_a840_ubwc_passes = 0ULL;
+ #endif
+     auto invalidate_lrz_va = [&](uint64_t va) {
+         if (!limits.lrz_tracker || va == 0ULL) return;
+@@ -2010,6 +2026,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         return true;
+                     };
+ 
++#if NM_PM4_GEN8
++                    if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
++                        bool ubwc_target = rp.has_depth_stencil && rp.depth_stencil.layout == NM_LAYOUT_UBWC_4;
++                        for (uint32_t k = 0; k < rp.color_count && !ubwc_target; ++k) {
++                            ubwc_target = rp.colors[k].pixel_format != NM_FMT_NONE &&
++                                          rp.colors[k].layout == NM_LAYOUT_UBWC_4;
++                        }
++                        if (ubwc_target) batch_a840_ubwc_passes += 1ULL;
++                    }
++#endif
+                     NmA740GmemTilePlan plan{};
+                     uint32_t gmem_end_ci = hdr.command_count;
+                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
+@@ -2188,16 +2214,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // f14cae43ac45, names the shape "color attachment load, single fullscreen draw,
+                                 // color attachment store"; the draw limit is from merge request 37802 by Dhruv
+                                 // Mark Collins, commit 77835f6c21b3). In GMEM such a pass pays a load and a store
+-                                // of its area plus two CCU mode switches for almost no rendering. The gen8 route
+-                                // has no UBWC, so its sysmem targets are linear and fill slower than GMEM: the
+-                                // rule is held to small areas, where the fixed GMEM cost dominates.
++                                // of its area plus two CCU mode switches for almost no rendering. A linear
++                                // sysmem target fills slower than GMEM, so the rule is held to small areas, where
++                                // the fixed GMEM cost dominates. Passes into UBWC targets are taken by the
++                                // compositor rule below, whatever their size.
+                                 const bool a840_small_pass =
+                                     limits.chip_id == NM_ADRENO840_CHIP_ID &&
+                                     (early_draw_count < 5u) &&
+                                     !has_transient_color && !has_memoryless_ds &&
+                                     (static_cast<uint64_t>(rp.render_width) * rp.render_height <=
+                                      a840_small_pass_pixels());
+-                                if (a840_small_pass) {
++                                // Adreno 840 compositor rule: a 1x colour-only pass without framebuffer fetch
++                                // whose targets are all persistent UBWC surfaces renders in sysmem. This is the
++                                // Adreno 750 rule a few lines down (upstream pull request 64; UniXNU-caihong
++                                // keeps it for its A750, drivers/PadNativeMetal emitter.cpp, MIT), held to UBWC
++                                // targets: compressed sysmem targets are what that rule relies on, and a pass
++                                // into a linear target (an imported IOSurface) or with a depth attachment keeps
++                                // its mode. In sysmem such a pass has no tile load and no resolve. Unlike the
++                                // A750 rule it also takes a pass that sets a viewport or scissor, as the small-pass
++                                // rule above does: a sysmem pass writes only the pixels its draws cover.
++                                bool a840_compositor_pass =
++                                    limits.chip_id == NM_ADRENO840_CHIP_ID && a840_compositor_sysmem_enabled() &&
++                                    !has_transient_color && !rp.has_depth_stencil && any_persistent_color;
++                                for (uint32_t k = 0; k < rp.color_count && a840_compositor_pass; ++k) {
++                                    const auto &att = rp.colors[k];
++                                    if (att.pixel_format == NM_FMT_NONE) continue;
++                                    a840_compositor_pass = att.layout == NM_LAYOUT_UBWC_4 && att.va != 0ULL;
++                                }
++                                if (a840_compositor_pass) {
++                                    batch_a840_compositor_sysmem += 1ULL;
++                                    rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                } else if (a840_small_pass) {
+                                     batch_a840_small_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                 } else
+@@ -5978,6 +6025,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         if (batch_a840_small_sysmem > 0ULL) {
+             g_pm4_a840_small_sysmem.fetch_add(batch_a840_small_sysmem, std::memory_order_relaxed);
+         }
++        if (batch_a840_compositor_sysmem > 0ULL) {
++            g_pm4_a840_compositor_sysmem.fetch_add(batch_a840_compositor_sysmem, std::memory_order_relaxed);
++        }
++        if (batch_a840_ubwc_passes > 0ULL) {
++            g_pm4_a840_ubwc_passes.fetch_add(batch_a840_ubwc_passes, std::memory_order_relaxed);
++        }
+ #endif
+     }
+     return st;
+@@ -6501,6 +6554,8 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+ #if NM_PM4_GEN8
+     nm::pm4::g_pm4_a840_small_sysmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fast_sync_barriers.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
+ #endif
+ }
+ 
+@@ -6512,6 +6567,14 @@ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void) {
+ uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void) {
+     return nm::pm4::g_pm4_a840_fast_sync_barriers.load(std::memory_order_relaxed);
+ }
++
++uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void) {
++    return nm::pm4::g_pm4_a840_compositor_sysmem.load(std::memory_order_relaxed);
++}
++
++uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
++    return nm::pm4::g_pm4_a840_ubwc_passes.load(std::memory_order_relaxed);
++}
+ #endif
+ 
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 0c6b630..d100b94 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -62,6 +62,11 @@ uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void);
+ /* Barriers emitted by the Adreno 840 FastSync path (0 with NATIVE_METAL_DISABLE_FAST_SYNC=1). */
+ uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void);
++/* Passes the Adreno 840 compositor rule sent to sysmem (also counted in sysmem_emitted; 0 with
++ * NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1). */
++uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void);
++/* Render passes begun on the Adreno 840 with a UBWC colour or depth target (0 with NATIVE_METAL_DISABLE_UBWC=1). */
++uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 08ffa91..257e387 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -7,14 +7,23 @@
+ // or more draws, the A830 on the same instance and the A740 on the A7XX instance keep GMEM.
+ // NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 turns the rule off.
+ //
++// Compositor rule: a 1x colour-only pass the planner asked for in GMEM whose colour targets are all persistent UBWC
++// surfaces is emitted in sysmem on the A840, whatever its size and draw count, and counted
++// (nm_pm4_a8xx_get_a840_compositor_sysmem); it is checked before the small-pass rule. A pass into a linear target
++// keeps its mode. Every pass begun with a UBWC target is counted (nm_pm4_a8xx_get_a840_ubwc_passes).
++// NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 turns the rule off; a small UBWC pass then falls to the small-pass
++// rule.
++//
+ // FastSync: on the A840 a barrier emits its cleans and invalidates back to back and waits once (the UCHE
+ // invalidate is followed by CP_WAIT_MEM_WRITES; no CCU invalidate follows a wait). The A830 on the same
+ // instance, and the A840 with NATIVE_METAL_DISABLE_FAST_SYNC=1, emit the two-wait sequence (clean, wait,
+ // invalidate, wait). Checked on a sysmem pass and on a GMEM pass; nm_pm4_a8xx_get_a840_fast_sync_barriers counts.
+ //
+-// usage: a8xx_perf_rules_test on|off
+-//   on   built-in defaults (no switch in the environment)
+-//   off  the caller has set both off switches; every pass must keep GMEM, every barrier the two-wait sequence
++// usage: a8xx_perf_rules_test on|off|comp-off [batch-dir]
++//   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
++//   on        built-in defaults (no switch in the environment)
++//   comp-off  the caller has set only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
++//   off  the caller has set the three off switches; every pass must keep GMEM, every barrier the two-wait sequence
+ // The switches are read once per process, so the two states are two runs.
+ 
+ #include <cstdio>
+@@ -27,6 +36,7 @@
+ #include "native_metal/resource_contract.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"  // packet and event numbers (adreno_pm4.xml.h)
+ #include "pm4_a740/pm4_a740_cabi.h"
++#include "pm4_a740/ubwc_a740.h"
+ #include "pm4_a8xx/pm4_a8xx_cabi.h"
+ 
+ // Defined by the A7XX instance (emitter.cpp); pm4_a740_cabi.h does not declare it.
+@@ -80,7 +90,7 @@ std::vector<uint8_t> build_batch(const std::vector<NmCommandRecord> &cmds, const
+     hdr.header_bytes = sizeof(NmCommandBatchHeader);
+     hdr.feature_bits = 1;
+     hdr.backend_kind = NM_BACKEND_LINUX_MSM;
+-    hdr.flags = NM_BATCH_FLAG_RELEASE_NO_SAMPLING;
++    hdr.flags = NM_BATCH_FLAG_RELEASE_NO_SAMPLING | NM_BATCH_FLAG_ALLOW_UBWC;
+     hdr.address_space_generation = kAsGen;
+     hdr.batch_id = 25;
+     hdr.command_count = static_cast<uint32_t>(cmds.size());
+@@ -208,18 +218,31 @@ struct Pass {
+     uint32_t w, h;
+     uint32_t draws;
+     uint32_t load;   // NmLoadAction
++    bool ubwc = false; // the colour target is a UBWC surface (flag plane first)
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR, `draws` x DRAW (triangle strip, 4 vertices), END_PASS.
+ std::vector<uint8_t> make_batch(const Pass &k) {
+     const Pipe p = blend_pipe();
+-    const uint32_t stride = k.w * 4u;
++    uint32_t stride = k.w * 4u;
++    uint64_t color_bytes = static_cast<uint64_t>(stride) * k.h;
++    uint64_t layer_bytes = color_bytes;
++    if (k.ubwc) {
++        NmA740Ubwc4Layout u{};
++        CHECK(nm_a740_compute_ubwc4_layout(k.w, k.h, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
++        stride = u.pixel_pitch;
++        color_bytes = u.total_bo_bytes;
++        layer_bytes = u.pixel_layer_size;
++    }
+     std::vector<NmResourceDescriptor> ress = {
+-        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(stride) * k.h, NM_FMT_BGRA8_UNORM, k.w, k.h,
+-                 stride),
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, NM_FMT_BGRA8_UNORM, k.w, k.h, stride),
+         make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
+         make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
+     };
++    if (k.ubwc) {
++        ress[0].layout = NM_LAYOUT_UBWC_4;
++        ress[0].visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++    }
+     std::vector<uint8_t> payload;
+     auto push = [&](const void *v, size_t n) -> uint32_t {
+         const uint32_t off = static_cast<uint32_t>(payload.size());
+@@ -238,9 +261,9 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+     rp.colors[0].width = k.w;
+     rp.colors[0].height = k.h;
+     rp.colors[0].stride_bytes = stride;
+-    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(stride) * k.h;
++    rp.colors[0].array_pitch_bytes = layer_bytes;
+     rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+-    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].layout = k.ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+     rp.colors[0].load_action = k.load;
+     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+     const uint32_t rp_off = push(&rp, sizeof(rp));
+@@ -348,9 +371,12 @@ struct ModeCase {
+     bool gen8;
+     Pass pass;
+     bool small_when_on;
++    bool comp_when_on = false;       // taken by the compositor rule with the defaults
++    bool small_when_comp_off = false; // with only the compositor switch set, the small-pass rule takes it
+ };
+ 
+-void test_small_pass_rule(bool on) {
++// on: no switch set. comp_off: only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 is set.
++void test_pass_mode_rules(bool on, bool comp_off, const char *batch_dir) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
+     const ModeCase cases[] = {
+         {"A840 256x256 1 draw load", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, true},
+@@ -361,25 +387,51 @@ void test_small_pass_rule(bool on) {
+         {"A840 1024x768 1 draw clear", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR}, false},
+         {"A830 256x256 1 draw load", kA830, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
+         {"A740 256x256 1 draw load", kA740, false, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
++        {"A840 UBWC 3392x2400 9 draws", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD, true},
++         false, true, false},
++        {"A840 UBWC 1024x768 1 clear", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR, true},
++         false, true, false},
++        {"A840 UBWC 256x256 1 draw", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD, true},
++         false, true, true},
++        {"A840 linear 3392x2400 9 draws", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD},
++         false},
++        {"A740 UBWC 1024x768 9 draws", kA740, false, {NM_RENDER_MODE_GMEM, 1024, 768, 9, NM_LOAD_ACTION_LOAD, true},
++         false},
+     };
+     for (const auto &k : cases) {
+         nm_pm4_a8xx_reset_pass_emit_stats();
+         nm_pm4_a740_reset_pass_emit_stats();
+-        const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass), nullptr);
++        const std::vector<uint8_t> batch = make_batch(k.pass);
++        const NmEmitStatus st = emit(k.chip, k.gen8, batch, nullptr);
+         CHECK(st == NM_EMIT_OK, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
+               k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        if (batch_dir && k.pass.ubwc && k.chip == kA840) {
++            const std::string path = std::string(batch_dir) + "/ubwc_" + std::to_string(k.pass.w) + "x" +
++                                     std::to_string(k.pass.h) + ".batch";
++            std::FILE *f = std::fopen(path.c_str(), "wb");
++            CHECK(f && std::fwrite(batch.data(), 1, batch.size(), f) == batch.size(), "write %s", path.c_str());
++            if (f) std::fclose(f);
++        }
+         NmPm4PassEmitStats ps{};
+         if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
+         const uint64_t small = nm_pm4_a8xx_get_a840_small_sysmem();
+-        const bool want_small = on && k.small_when_on;
+-        CHECK(ps.gmem_emitted == (want_small ? 0u : 1u) && ps.sysmem_emitted == (want_small ? 1u : 0u) &&
+-                  small == (want_small ? 1u : 0u),
+-              "%s: gmem=%llu sysmem=%llu a840_small=%llu, want %s", k.name,
++        const uint64_t comp = nm_pm4_a8xx_get_a840_compositor_sysmem();
++        const uint64_t ubwc = nm_pm4_a8xx_get_a840_ubwc_passes();
++        const bool want_comp = on && k.comp_when_on;
++        const bool want_small = (on && k.small_when_on) || (comp_off && (k.small_when_on || k.small_when_comp_off));
++        const bool want_sysmem = want_comp || want_small;
++        const bool want_ubwc = k.pass.ubwc && k.chip == kA840;
++        CHECK(ps.gmem_emitted == (want_sysmem ? 0u : 1u) && ps.sysmem_emitted == (want_sysmem ? 1u : 0u) &&
++                  small == (want_small ? 1u : 0u) && comp == (want_comp ? 1u : 0u) && ubwc == (want_ubwc ? 1u : 0u),
++              "%s: gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu, want %s", k.name,
+               static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
+-              static_cast<unsigned long long>(small), want_small ? "sysmem by the rule" : "GMEM");
+-        std::printf("%-28s gmem=%llu sysmem=%llu a840_small=%llu\n", k.name,
++              static_cast<unsigned long long>(small), static_cast<unsigned long long>(comp),
++              static_cast<unsigned long long>(ubwc),
++              want_comp ? "sysmem by the compositor rule" : want_small ? "sysmem by the small-pass rule" : "GMEM");
++        std::printf("%-30s gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu\n", k.name,
+                     static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
+-                    static_cast<unsigned long long>(small));
++                    static_cast<unsigned long long>(small), static_cast<unsigned long long>(comp),
++                    static_cast<unsigned long long>(ubwc));
+     }
+ }
+ 
+@@ -460,20 +512,24 @@ void test_fast_sync(bool on) {
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+-    if (argc != 2 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0)) {
+-        std::fprintf(stderr, "usage: %s on|off\n", argv[0]);
++    if (argc < 2 || argc > 3 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0 &&
++                                 std::strcmp(argv[1], "comp-off") != 0)) {
++        std::fprintf(stderr, "usage: %s on|off|comp-off [batch-dir]\n", argv[0]);
+         return 2;
+     }
++    const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool on = std::strcmp(argv[1], "on") == 0;
+-    test_small_pass_rule(on);
+-    test_fast_sync(on);
++    test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
++    test_fast_sync(on || comp_off);
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+         return 1;
+     }
+-    std::printf("PASS: A840 small-pass rule %s: %s; FastSync %s: %s\n", argv[1],
+-                on ? "small few-draw passes go to sysmem and are counted; large, 5-draw, A830 and A740 passes keep GMEM"
+-                   : "every pass keeps GMEM",
+-                argv[1], on ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice");
++    std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s\n", argv[1],
++                on ? "UBWC colour passes go to sysmem by the compositor rule, small few-draw passes by the small-pass "
++                     "rule, both counted; large linear, 5-draw, A830 and A740 passes keep GMEM"
++                   : comp_off ? "no pass is taken by the compositor rule; small few-draw passes (UBWC too) go to sysmem"
++                              : "every pass keeps GMEM",
++                (on || comp_off) ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice");
+     return 0;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 298fa0a..e8b8584 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6719,6 +6719,8 @@ nmv2_ios_root_unlocked:
+             const uint64_t msaaGmem = statsGen8 ? nm_pm4_a8xx_get_msaa_gmem_emitted() : nm_pm4_a740_get_msaa_gmem_emitted();
+             const uint64_t a840Small = statsGen8 ? nm_pm4_a8xx_get_a840_small_sysmem() : 0ULL;
+             const uint64_t a840Fsync = statsGen8 ? nm_pm4_a8xx_get_a840_fast_sync_barriers() : 0ULL;
++            const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
++            const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+@@ -6745,7 +6747,7 @@ nmv2_ios_root_unlocked:
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+-                   "a840_small=%llu a840_fsync=%llu",
++                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -6770,7 +6772,9 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)transM,
+                    (unsigned long long)slabA,
+                    (unsigned long long)a840Small,
+-                   (unsigned long long)a840Fsync);
++                   (unsigned long long)a840Fsync,
++                   (unsigned long long)a840Ubwc,
++                   (unsigned long long)a840Comp);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {

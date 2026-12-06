@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:08:14 +0200
+Subject: [PATCH] pm4-a8xx: UBWC colour render targets on the Adreno 840
+
+The gen8 route ran without UBWC: every owned render target was linear,
+so a GMEM pass loaded from and resolved to a linear surface and a sysmem
+pass drew into one. On the Adreno 840 an owned colour render target
+(Private or Memoryless, 1x, one level, one layer, at least 16 pixels
+wide, a format with UBWC) is now a UBWC surface, as on the A7XX chips.
+
+No new layout code. Mesa computes one fdl6 UBWC layout for a6xx..a8xx
+(src/freedreno/fdl/fd6_layout.c, MIT; it reads no UBWC version), so
+nm_a740_compute_ubwc4_layout / metal-plan's compute_ubwc4_layout is the
+A840's layout as well, and NM_LAYOUT_UBWC_4 names it. The UBWC version
+(6.0 on this chip), the highest bank bit, the macrotile mode and the
+swizzle levels are values of the GPU's mode registers
+(GRAS/RB_CCU/RB_CMP/SP/TPL1_NC_MODE_CNTL), which the kernel programs
+at GPU start; user space sends none of them. NativeMetal never reads or
+writes compressed pixels on the CPU.
+
+What kept UBWC off on gen8, changed for the A840 only (the A830 keeps
+all of it):
+- native-metal-v2-ffi xnu_batch_flags_for_chip: ALLOW_UBWC stays set;
+- backend-xnu-adreno allocate_or_import: an owned UBWC surface is
+  accepted (flag plane first, filled with 0xFF, as on A7XX). A UBWC
+  request for an imported surface is refused as before, so IOSurfaces
+  and what is scanned out stay linear;
+- NativeAdrenoMetalV2.mm nm_v2_chip_uses_ubwc4: the A840 is in. Two
+  limits for this chip (nm_v2_chip_ubwc_color_targets_only): depth keeps
+  TILED_6_3, and a colour texture without the render-target usage keeps
+  its layout. Switch: the existing NATIVE_METAL_DISABLE_UBWC=1;
+- pm4-a8xx descriptors: nm_a8xx_texture_descriptor_from_a6xx refused a
+  UBWC texture; it now writes the A8XX flag fields the way Mesa's
+  fdl6_view_init does for CHIP >= A8XX (src/freedreno/fdl/fd6_view.cc,
+  MIT; no text copied): FLAG and FLAG_LO in word 4, FLAG_HI and
+  FLAG_BUFFER_PITCH in word 5, FLAG_ARRAY_PITCH (4 KiB units) and
+  FLAG_BUFFER_LOGW / LOGH in word 8. A two-plane YCbCr texture with UBWC
+  is refused.
+The emitter already wrote the render-target, resolve and A2D flag-buffer
+registers for gen8.
+
+Method: the same switch-on the A7XX chips have upstream (owned private
+render targets are UBWC, 8 bits per pixel are not, imports stay
+linear), which UniXNU-caihong (breezeczz, drivers/PadNativeMetal) also
+runs on its A750. Mesa's Turnip uses UBWC colour targets on the A840
+(its A840 trace in the Mesa test corpus shows the same registers), and
+Mesa's device table has no 8-bpp UBWC for it (has_8bpp_ubwc unset), as
+NativeMetal's layout code already assumes.
+
+Host tests: a8xx_desc_route_test packs five UBWC textures for the A840
+and compares them with the pm4-a830 packer (an independent A8XX
+implementation) and field by field; backend-xnu-adreno's A840 mock test
+allocates an owned UBWC surface; the ffi flag tests expect ALLOW_UBWC on
+the A840 and not on the A830. The ObjC runtime test's three A840-mock
+expectations now expect UBWC like the A740 ones. Not run on a GPU: what
+a 0xFF flag byte means to the A840's UBWC 6.0 decoder is taken from the
+A7XX route, not from a source for this chip.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+index c08928f..7211e2b 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -8,8 +8,9 @@
+  *    array pitch / 3D min layer size / BC / depth / YCbCr: everything the front end relies on), then each
+  *    field is re-encoded in the A8XX_TEX_MEMOBJ layout (Mesa fd6_view.cc fdl6_view_init / fdl6_buffer_view_init,
+  *    `CHIP >= A8XX`). The fdl6 layout math is chip-neutral (fd6_layout.c reads no per-chip property outside
+- *    UBWC), so the A740 TILE6_3 / linear layouts are the A8XX ones. UBWC (flag buffer) descriptors are refused
+- *    on gen8: UBWC is off there until the UBWC 6 layout math is ported.
++ *    UBWC), so the A740 TILE6_3 / linear layouts are the A8XX ones. The UBWC layout is chip-neutral as well
++ *    (one fdl6 layout for a6xx..a8xx; the UBWC version only sets the kernel's mode registers), so a UBWC
++ *    descriptor is the A740 one with its flag buffer fields moved to the A8XX words 4, 5 and 8.
+  * Same 64-byte slot (16 dwords) as A7XX. */
+ #ifndef NATIVE_METAL_DESCRIPTORS_A8XX_H
+ #define NATIVE_METAL_DESCRIPTORS_A8XX_H
+diff --git a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+index 546ffdd..6326662 100644
+--- a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
++++ b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+@@ -37,8 +37,9 @@ NmEmitStatus nm_a8xx_texture_descriptor_from_a6xx(const uint32_t a6[16], uint64_
+     if (!a6 || !out) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const uint32_t w0 = a6[0], w1 = a6[1], w2 = a6[2], w3 = a6[3];
+ 
+-    // UBWC (flag buffer) is off on gen8 until the UBWC 6 layout math exists.
+-    if ((w3 & A6XX_TEX_MEMOBJ_3_FLAG) != 0u) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    // UBWC: the flag buffer fields move to words 4, 5 and 8 (below). Mesa computes one fdl6 UBWC layout for
++    // every a6xx..a8xx chip (fd6_layout.c reads no UBWC version), so the A6XX words carry the A8XX values.
++    const bool ubwc = (w3 & A6XX_TEX_MEMOBJ_3_FLAG) != 0u;
+ 
+     const uint32_t tile = field(w0, A6XX_TEX_MEMOBJ_0_TILE_MODE__MASK, A6XX_TEX_MEMOBJ_0_TILE_MODE__SHIFT);
+     const bool srgb = (w0 & A6XX_TEX_MEMOBJ_0_SRGB) != 0u;
+@@ -102,6 +103,7 @@ NmEmitStatus nm_a8xx_texture_descriptor_from_a6xx(const uint32_t a6[16], uint64_
+     out[5] = mutableen;
+ 
+     const bool two_plane = (fmt == FMT6_R8_G8B8_2PLANE_420_UNORM || fmt == FMT6_P010);
++    if (two_plane && ubwc) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;  // the A740 packer never builds this
+     if (two_plane) {
+         // DESC multi-plane: no DEPTH / MIN_LINE_OFFSET / array slice / LOD clamp; chroma offsets in word 7.
+         const uint64_t plane1 = (static_cast<uint64_t>(a6[8] & A6XX_TEX_MEMOBJ_8_BASE_U_HI__MASK) << 32u) |
+@@ -145,6 +147,33 @@ NmEmitStatus nm_a8xx_texture_descriptor_from_a6xx(const uint32_t a6[16], uint64_
+                    A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET__MASK);
+     }
+     out[9] = (min_lod_raw << A8XX_TEX_MEMOBJ_9_MIN_LOD_CLAMP__SHIFT) & A8XX_TEX_MEMOBJ_9_MIN_LOD_CLAMP__MASK;
++    if (ubwc) {
++        // Mesa fd6_view.cc fdl6_view_init, CHIP >= A8XX, ubwc_enabled (MIT): FLAG + FLAG_LO in word 4, FLAG_HI +
++        // FLAG_BUFFER_PITCH in word 5, FLAG_ARRAY_PITCH + FLAG_BUFFER_LOGW / LOGH in word 8. The A6XX words hold
++        // the flag address in 7 / 8, the flag layer size in 64-byte units in 9 (A8XX: 4 KiB units), and the flag
++        // pitch (64-byte units in both) with LOGW / LOGH in 10.
++        const uint64_t flag = (static_cast<uint64_t>(a6[8] & A6XX_TEX_MEMOBJ_8_FLAG_HI__MASK) << 32u) |
++                              static_cast<uint64_t>(a6[7]);
++        const uint32_t flag_pitch_raw =
++            field(a6[10], A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH__MASK, A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_PITCH__SHIFT);
++        const uint32_t flag_layer_raw = field(a6[9], A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH__MASK,
++                                              A6XX_TEX_MEMOBJ_9_FLAG_BUFFER_ARRAY_PITCH__SHIFT);
++        if ((flag & 0x3FULL) != 0ULL || (flag_layer_raw & 0x3Fu) != 0u) return NM_EMIT_ERR_INVALID_ALIGNMENT;
++        if (flag_pitch_raw >
++                (A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH__MASK >> A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH__SHIFT) ||
++            (flag_layer_raw >> 6u) >
++                (A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__MASK >> A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__SHIFT)) {
++            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        }
++        out[4] |= A8XX_TEX_MEMOBJ_4_FLAG | A8XX_TEX_MEMOBJ_4_FLAG_LO(static_cast<uint32_t>(flag & 0xFFFFFFFFULL));
++        out[5] |= A8XX_TEX_MEMOBJ_5_FLAG_HI(static_cast<uint32_t>((flag >> 32u) & 0x1FFFFULL)) |
++                  A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH(flag_pitch_raw << 6u);
++        out[8] |= A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH(flag_layer_raw << 6u) |
++                  A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW(field(a6[10], A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW__MASK,
++                                                           A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGW__SHIFT)) |
++                  A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGH(field(a6[10], A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH__MASK,
++                                                           A6XX_TEX_MEMOBJ_10_FLAG_BUFFER_LOGH__SHIFT));
++    }
+     return NM_EMIT_OK;
+ }
+ 
+@@ -153,7 +182,6 @@ NmEmitStatus nm_a8xx_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+                                                 float min_lod_clamp,
+                                                 uint32_t out_dwords[16]) {
+     if (!params || !out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-    if (params->layout == NM_LAYOUT_UBWC_4) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     uint32_t a6[16];
+     const NmEmitStatus st = nm_a740_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, a6);
+     if (st != NM_EMIT_OK) return st;
+diff --git a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+index 27d3c8f..7359ee3 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+@@ -4,7 +4,7 @@
+ //  2. Gen8: the A8XX texture encoding of the A740 packer's descriptor equals Elden's pm4-a830 packer
+ //     (an independent A8XX implementation) on the cases both cover; the known, documented differences
+ //     are asserted field by field (Mesa fd6_view.cc is the reference for each of them).
+-//  3. Gen8 samplers / UBOs / SSBOs are the pm4-a830 packers; UBWC is refused on gen8.
++//  3. Gen8 samplers / UBOs / SSBOs are the pm4-a830 packers; a UBWC texture carries the A8XX flag fields.
+ //  4. Every gen8 descriptor goes into a Mesa .rd (RD_CHIP_ID 0x44050a31) for cffdump.
+ // usage: a8xx_desc_route_test <out.rd>
+ 
+@@ -293,12 +293,59 @@ int main(int argc, char **argv) {
+         rd_tex.insert(rd_tex.end(), a, a + 16);
+     }
+ 
+-    // ---- UBWC refused on gen8; GMEM read patch ----
++    // ---- UBWC on gen8 (flag fields of Mesa fd6_view.cc, CHIP >= A8XX); GMEM read patch ----
+     {
+-        NmA740TextureDescParams p = tex2d(NM_FMT_BGRA8_UNORM, 256, 256, 4, 0x1'5000'0000ULL);
+-        p.layout = NM_LAYOUT_UBWC_4;
+-        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
+-              "UBWC refused on gen8");
++        const struct { uint16_t fmt; uint32_t w, h; } ub[] = {
++            {NM_FMT_BGRA8_UNORM, 256, 256}, {NM_FMT_BGRA8_UNORM, 3392, 2400}, {NM_FMT_RGBA8_UNORM, 1000, 600},
++            {NM_FMT_RGBA16_FLOAT, 1024, 768}, {NM_FMT_RGB10A2_UNORM, 640, 360},
++        };
++        for (const auto &k : ub) {
++            NmA740Ubwc4Layout u{};
++            if (nm_a740_compute_ubwc4_layout(k.w, k.h, k.fmt, 1, 1, 1, &u) != NM_EMIT_OK) {
++                CHECK(false, "UBWC layout fmt %u %ux%u", k.fmt, k.w, k.h);
++                continue;
++            }
++            NmA740TextureDescParams p = tex2d(k.fmt, k.w, k.h, u.cpp, 0x1'5000'0000ULL);
++            p.layout = NM_LAYOUT_UBWC_4;
++            p.stride_bytes = u.pixel_pitch;
++            p.array_pitch_bytes = u.pixel_layer_size;
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "UBWC pack fmt %u", k.fmt);
++            const uint64_t base = (static_cast<uint64_t>(a[1] & A8XX_TEX_MEMOBJ_1_BASE_HI__MASK) << 32u) | a[0];
++            const uint64_t flag_va = (static_cast<uint64_t>((a[5] & A8XX_TEX_MEMOBJ_5_FLAG_HI__MASK) >>
++                                                            A8XX_TEX_MEMOBJ_5_FLAG_HI__SHIFT) << 32u) |
++                                     (a[4] & A8XX_TEX_MEMOBJ_4_FLAG_LO__MASK);
++            CHECK((a[4] & A8XX_TEX_MEMOBJ_4_FLAG) != 0u, "UBWC FLAG fmt %u", k.fmt);
++            CHECK((a[4] & A8XX_TEX_MEMOBJ_4_TILE_MODE__MASK) >> A8XX_TEX_MEMOBJ_4_TILE_MODE__SHIFT == TILE6_3,
++                  "UBWC TILE6_3 fmt %u", k.fmt);
++            CHECK(flag_va == p.gpu_va, "UBWC flag address %llx", static_cast<unsigned long long>(flag_va));
++            CHECK(base == p.gpu_va + u.pixel_offset, "UBWC pixel address %llx", static_cast<unsigned long long>(base));
++            CHECK(((a[5] & A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH__MASK) >> A8XX_TEX_MEMOBJ_5_FLAG_BUFFER_PITCH__SHIFT) ==
++                      (u.flag_pitch >> 6u), "UBWC flag pitch %u", u.flag_pitch);
++            CHECK(((a[8] & A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__MASK) >> A8XX_TEX_MEMOBJ_8_FLAG_ARRAY_PITCH__SHIFT) ==
++                      (u.flag_layer_size >> 12u), "UBWC flag layer size %u", u.flag_layer_size);
++            CHECK(((a[8] & A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW__MASK) >> A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGW__SHIFT) ==
++                      u.flag_logw &&
++                  ((a[8] & A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGH__MASK) >> A8XX_TEX_MEMOBJ_8_FLAG_BUFFER_LOGH__SHIFT) ==
++                      u.flag_logh, "UBWC flag logw / logh");
++            CHECK((a[6] & A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK) == u.pixel_pitch * 8u, "UBWC line offset");
++            // Elden's pm4-a830 packer, an independent A8XX implementation, on the same surface.
++            const NmA830TextureDescParams q = to_a830(p);
++            CHECK(nm_a830_pack_texture_descriptor(&q, b) == NM_EMIT_OK, "UBWC a830 pack fmt %u", k.fmt);
++            // MIN_LINE_OFFSET is Mesa's fdl6 pitchalign (log2 of the bytes per pixel on a UBWC surface); the A830
++            // packer has 2 for every format (the known difference of the cases above).
++            const uint32_t mlo = (a[6] & A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__MASK) >> A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__SHIFT;
++            CHECK((1u << mlo) == u.cpp, "UBWC MIN_LINE_OFFSET %u for %u bytes per pixel", mlo, u.cpp);
++            b[6] = (b[6] & ~A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__MASK) | (a[6] & A8XX_TEX_MEMOBJ_6_MIN_LINE_OFFSET__MASK);
++            CHECK(!std::memcmp(a, b, 64), "UBWC fmt %u %ux%u equals a830", k.fmt, k.w, k.h);
++            if (std::memcmp(a, b, 64)) { print_words("route", a); print_words("a830 ", b); }
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++        }
++        // Two-plane YCbCr stays linear: a UBWC one is refused.
++        NmA740TextureDescParams y{};
++        y.gpu_va = 0x1'2200'0000ULL; y.plane1_gpu_va = 0x1'2220'0000ULL; y.width = 1920; y.height = 1080;
++        y.depth_or_layers = 1; y.stride_bytes = 1920; y.plane1_stride_bytes = 1920; y.mip_levels = 1;
++        y.sample_count = 1; y.pixel_format = NM_FMT_YCBCR_420V; y.layout = NM_LAYOUT_UBWC_4; y.tex_type = NM_A740_TEX_2D;
++        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &y, a) != NM_EMIT_OK, "UBWC YCbCr refused");
+         NmA740TextureDescParams g = tex2d(NM_FMT_BGRA8_UNORM, 300, 200, 4, NM_ADRENO740_GMEM_BASE + 0x40000u);
+         g.stride_bytes = 96u * 4u;
+         CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &g, a) == NM_EMIT_OK, "gmem pack");
+@@ -366,7 +413,7 @@ int main(int argc, char **argv) {
+         return 1;
+     }
+     std::printf("PASS: A7XX routing identical; %d A8XX textures equal the pm4-a830 packer; 3D / mip array / YCbCr / "
+-                "texbuf / BC / GMEM / UBWC-refusal checks; %zu texture + %zu sampler descriptors -> %s\n",
++                "texbuf / BC / GMEM / UBWC checks; %zu texture + %zu sampler descriptors -> %s\n",
+                 compared, rd_tex.size() / 16u, rd_samp.size() / 4u, argv[1]);
+     return 0;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a965b82..298fa0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2511,10 +2511,18 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+     return nm_v2_is_window_server_proc() ? 256u : 128u;
+ }
+-// Owned textures may pick UBWC 4.0 only on A7XX (0 = host mock default A740). Gen8 first light
+-// (A840, UBWC 6) runs with UBWC off: linear + TILED_6_3 only until the UBWC 6 layout math is ported.
++// Owned textures may pick the UBWC layout on A7XX (0 = host mock default A740) and on the A840. The layout
++// (NM_LAYOUT_UBWC_4, nm_a740_compute_ubwc4_layout) is Mesa's fdl6 one, the same for a6xx..a8xx; the A840's
++// UBWC 6.0 / highest bank bit 16 are mode-register values our kernel programs (hakios_iceland_gpu.c, from
++// Linux a8xx_set_ubwc_config for kaanapali). The A830 stays linear + TILED_6_3.
+ static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
+-    return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID;
++    return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
++           chip_id == NM_ADRENO840_CHIP_ID;
++}
++// On the A840 only colour render targets are UBWC: depth keeps TILED_6_3 and a colour texture that is not a
++// render target keeps LINEAR, the layouts they have run with on the tablet.
++static inline BOOL nm_v2_chip_ubwc_color_targets_only(uint32_t chip_id) {
++    return chip_id == NM_ADRENO840_CHIP_ID;
+ }
+ 
+ // MTLDevice identity strings keyed on the chip id from GetDeviceInfo (A740 when unknown / host mock).
+@@ -30049,8 +30057,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         mips == 1 && layers == 1 &&
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
++          !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) &&
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
+          (!isDepthStencil && sampleCount == 1 &&
++          (!nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
++           (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 055e434..dfc34f0 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2568,9 +2568,9 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+         uDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+         id<MTLTexture> uTex = [dev newTextureWithDescriptor:uDesc];
+         assert(uTex != nil && uTex.allocatedSize > 0);
+-        // M3b: gen8 (A840 mock) runs with UBWC off (UBWC 6 not ported): the layout must survive purge / restore.
++        // The A840 mock takes an owned colour render target as UBWC like the A740 one.
+         const uint16_t uLayout = nm_v2_host_test_texture_layout(uTex);
+-        assert(nmv2_mock_is_a840() ? uLayout != NM_LAYOUT_UBWC_4 : uLayout == NM_LAYOUT_UBWC_4);
++        assert(uLayout == NM_LAYOUT_UBWC_4);
+         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+         SEL gaSel = sel_registerName("gpuAddress");
+@@ -2966,13 +2966,8 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     assert(msTex.sampleCount == 4);
+     assert(msTex.textureType == MTLTextureType2DMultisample);
+     assert(nm_v2_host_test_texture_hw_sample_count(msTex) == 1u);
+-    // M3b: gen8 (A840 mock) runs with UBWC off; the 1x backing then has the resolve texture's layout.
+-    if (nmv2_mock_is_a840()) {
+-        assert(nm_v2_host_test_texture_layout(msTex) != NM_LAYOUT_UBWC_4);
+-        assert(nm_v2_host_test_texture_layout(msTex) == nm_v2_host_test_texture_layout(resTex));
+-    } else {
+-        assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
+-    }
++    assert(nm_v2_host_test_texture_layout(msTex) == NM_LAYOUT_UBWC_4);
++    assert(nm_v2_host_test_texture_layout(msTex) == nm_v2_host_test_texture_layout(resTex));
+     assert(msTex.allocatedSize == resTex.allocatedSize);
+     // Guardrail 3: Packed A740 descriptor encodes MSAA_ONE & A6XX_TEX_2D identically to resTex (aside from VA).
+     uint32_t msDw[16]{}, resDw[16]{};
+@@ -3159,9 +3154,8 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+ 
+     // --- Part C: Fix 2 pooled staging BO reuse + Shared vs Private RT zeroing ---
+     // The staging BOs belong to tiled / UBWC textures: an unaligned upload is packed into a 64B-pitch staging
+-    // BO and A2D-blitted in, a sub-rect copy goes detile -> staging BO -> tile. On gen8 (A840 mock) UBWC is off
+-    // (nm_v2_chip_uses_ubwc4), so this Private 1x single-level color target is LINEAR: the upload is a deferred
+-    // CPU row copy and the sub-rect copy one direct blit, with no staging BO at all. Both are checked below.
++    // BO and A2D-blitted in, a sub-rect copy goes detile -> staging BO -> tile. This Private 1x single-level colour
++    // render target is UBWC on the A740 and the A840 mock.
+     MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:256
+                                                                                      height:256
+@@ -3177,9 +3171,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+ 
+     const uint16_t srcLayout = nm_v2_host_test_texture_layout(srcUbwc);
+     assert(srcLayout == nm_v2_host_test_texture_layout(dstUbwc));
+-    assert(nmv2_mock_is_a840() ? srcLayout == NM_LAYOUT_LINEAR : srcLayout == NM_LAYOUT_UBWC_4);
+-    uint64_t stageAWarm = 0;
+-    nm_v2_host_test_owned_pool_stats(dev, nullptr, nullptr, &stageAWarm, nullptr);
++    assert(srcLayout == NM_LAYOUT_UBWC_4);
+ 
+     // Warm-up CB allocates staging BOs (unaligned buffer->UBWC + UBWC sub-rect) and recycles them on drain.
+     @autoreleasepool {
+@@ -3198,11 +3190,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     }
+     uint64_t hits0 = 0, misses0 = 0, stageA0 = 0, idleBuf0 = 0;
+     nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &stageA0, &idleBuf0);
+-    if (srcLayout == NM_LAYOUT_LINEAR) {
+-        assert(stageA0 == stageAWarm); // linear target: no staging BO was made
+-    } else {
+-        assert(idleBuf0 >= 2);
+-    }
++    assert(idleBuf0 >= 2);
+ 
+     // Second CB with identical staging dimensions MUST reuse both pooled BOs (zero new cold stage allocs!).
+     @autoreleasepool {
+@@ -3221,9 +3209,7 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     }
+     uint64_t hits1 = 0, misses1 = 0, stageA1 = 0, idleBuf1 = 0;
+     nm_v2_host_test_owned_pool_stats(dev, &hits1, &misses1, &stageA1, &idleBuf1);
+-    if (srcLayout != NM_LAYOUT_LINEAR) {
+-        assert(hits1 >= hits0 + 2);
+-    }
++    assert(hits1 >= hits0 + 2);
+     assert(stageA1 == stageA0);
+ 
+     // Shared linear texture pool hit MUST still zero previous owner's pixels!
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index ff4438e..a2ddb20 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -2728,13 +2728,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+             } else {
+                 // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
+                 // BEFORE allocating kernel BO (#228.2).
+-                // Gen8 first light: UBWC off (linear + TILED_6_3 only); this is UBWC 4.0 (A740) math and
+-                // the A840 compresses with UBWC 6.
++                // The A840 takes owned UBWC surfaces with the same layout math: Mesa's fdl6 UBWC layout is
++                // one for a6xx..a8xx (flag plane first, 4 KiB planes); the flag plane is filled with 0xFF
++                // below as on A7XX. Its UBWC 6.0 mode is set in the kernel's mode registers. The A830 stays
++                // without UBWC (linear + TILED_6_3).
+                 if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+                     && native_metal_schema::is_gen8_adreno_chip(self.device_info().chip_id)
++                    && self.device_info().chip_id != native_metal_schema::ADRENO840_CHIP_ID
+                 {
+                     return Err(XnuAdrenoError::InvalidArgument(
+-                        "UBWC is off on gen8 (first light: linear and TILED_6_3 only)",
++                        "UBWC is off on the A830 (linear and TILED_6_3 only)",
+                     ));
+                 }
+                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+@@ -4227,7 +4230,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn nm0b_iceland_a840_mock_opens_without_optional_abi_and_refuses_ubwc() {
++    fn nm0b_iceland_a840_mock_opens_without_optional_abi_and_takes_owned_ubwc() {
+         // Our A840 kernel: chip 0x44050a31, 18 MiB GMEM, UBWC 6; Query flags HostImport | OwnedCoherent only.
+         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::iceland_a840(), 1).unwrap();
+         let di = backend.device_info();
+@@ -4256,8 +4259,16 @@ mod tests {
+             },
+             external_handle: None,
+         };
+-        assert!(backend.allocate_or_import(&req).is_err(), "gen8 first light: UBWC off");
++        // An owned UBWC surface: approved, flag plane first and filled with 0xFF.
++        let u = metal_plan::compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
++        req.size_bytes = u.total_bo_bytes;
++        req.stride_bytes = u.pixel_pitch;
++        let ubwc = backend.allocate_or_import(&req).expect("A840 owned UBWC surface");
++        assert_ne!(ubwc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
++        assert_eq!(ubwc.visibility.capability_flags & visibility_flags::SCANOUT_COMPATIBLE, 0);
+         req.layout = ImageLayout::Linear as u16;
++        req.size_bytes = 256 * 256 * 4 + 16384;
++        req.stride_bytes = 256 * 4;
+         let lin = backend.allocate_or_import(&req).unwrap();
+         assert_eq!(lin.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
+         // The 2-slice A840 and the Linux-reported id stay refused at open.
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 69dcb3c..9acdb36 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -571,11 +571,12 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+     | native_metal_schema::batch_flags::ALLOW_UBWC;
+ 
+-/// Batch flags for a chip: gen8 first light plans without UBWC (linear + TILED_6_3 only; the A840's
+-/// UBWC 6 layout math is not ported). A7XX keeps the upstream flags unchanged.
++/// Batch flags for a chip. A7XX keeps the upstream flags unchanged, and so does the A840: its owned
++/// render targets may be UBWC (the fdl6 UBWC layout is the same for a6xx..a8xx; UBWC 6.0, highest bank
++/// bit 16 are mode-register values our kernel programs). The A830 plans without UBWC as before.
+ #[must_use]
+ pub const fn xnu_batch_flags_for_chip(chip_id: u32) -> u32 {
+-    if native_metal_schema::is_gen8_adreno_chip(chip_id) {
++    if native_metal_schema::is_gen8_adreno_chip(chip_id) && chip_id != native_metal_schema::ADRENO840_CHIP_ID {
+         XNU_BATCH_FLAGS & !native_metal_schema::batch_flags::ALLOW_UBWC
+     } else {
+         XNU_BATCH_FLAGS
+@@ -9025,8 +9026,12 @@ mod tests {
+         assert_eq!(info.gmem_bytes, 18 << 20);
+         assert_eq!(info.owned_coherent, 1);
+         assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
+-        // Gen8 first light plans without UBWC; A7XX keeps the upstream flags.
+-        assert_eq!(xnu_batch_flags_for_chip(0x4405_0A31) & native_metal_schema::batch_flags::ALLOW_UBWC, 0);
++        // The A840 plans with UBWC like A7XX (upstream flags); the A830 plans without.
++        assert_eq!(xnu_batch_flags_for_chip(0x4405_0A31), XNU_BATCH_FLAGS);
++        assert_eq!(
++            xnu_batch_flags_for_chip(native_metal_schema::ADRENO830_CHIP_ID) & native_metal_schema::batch_flags::ALLOW_UBWC,
++            0
++        );
+         assert_eq!(xnu_batch_flags_for_chip(ADRENO740_CHIP_ID), XNU_BATCH_FLAGS);
+         assert_eq!(xnu_batch_flags_for_chip(0x4305_1401), XNU_BATCH_FLAGS);
+ 
+@@ -9100,9 +9105,14 @@ mod tests {
+             assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+             assert_eq!(info.chip_id, chip, "{mock:?}");
+             assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
+-            // Gen8 plans without UBWC; the A8XX live config never carries LRZ (lrz_on = route == A7xx).
++            // Of the gen8 chips only the A840 plans with UBWC; the A8XX live config never carries LRZ
++            // (lrz_on = route == A7xx).
+             let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;
+-            assert_eq!(ubwc == 0, route == Pm4Route::A8xx, "{mock:?}");
++            assert_eq!(
++                ubwc == 0,
++                route == Pm4Route::A8xx && chip != native_metal_schema::ADRENO840_CHIP_ID,
++                "{mock:?}"
++            );
+             nm_v2_device_destroy(dev);
+         }
+     }
