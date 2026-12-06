@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0022` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0023` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 22 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 23 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -33,6 +33,7 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0020 | 0016 | the host test compares the gen8 texture descriptor at its own words (test only) |
 | 0021 | 0016b | r7's staging pool check follows the texture's layout (test only) |
 | 0022 | 0017 | the GPU status poll after a failed or timed-out wait, with its tests |
+| 0023 | new | ObjC: the pass-level `openGLModeEnabled` probe of upstream pull request 67 reads the method's parameter `desc`; upstream names an undeclared `descriptor` there, so the file did not compile (run 47590434835) |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -54,6 +55,7 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0020 | `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` | `a8xx_descriptors.xml`: the VA is words 0 / 1 of `A8XX_TEX_MEMOBJ` |
 | 0021 | the same test file | none: it states what our own driver does on gen8 (no UBWC, so no staging BO for a linear target) |
 | 0022 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `NativeMetalV2FFI.h`, `tests/nmv2_objc_runtime_test.mm` (each SPDX MIT), `rust/native-metal-v2-ffi/src/lib.rs` (MIT crate) | none: it reads the status record our own kernel answers |
+| 0023 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours: one identifier in two upstream lines |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

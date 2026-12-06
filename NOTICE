@@ -56,7 +56,7 @@ LICENSE-BASIS.md.
    "SPDX-License-Identifier: MIT".
    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0022 are by the iceland project, except patch 0013, which is
+Changes in patches/nativemetal-nm/0001-0023 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2), and are offered under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------
