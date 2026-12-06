@@ -83,7 +83,20 @@ LICENSE-BASIS.md.
      code is carried, and the patches send none of these values: the GPU's mode registers are the
      kernel's.
 
-Changes in patches/nativemetal-nm/0001-0027 are by the iceland project, except patch 0013, which is
+8. Patch 0028 (hardware LRZ in sysmem depth passes on the Adreno 840) carries no third-party text. Its
+   sources, each named in the patch message and in the code:
+   - NativeMetal itself (item 1): its "Sysmem Hardware LRZ" route for the A7XX chips (commit c2df896 by
+     breezecz), which the patch opens for the Adreno 840 unchanged. MIT.
+   - Mesa (item 3): src/freedreno/fdl/freedreno_lrz_layout.h (fdl6_lrz_layout_init and
+     fdl6_lrz_get_fc_size for A8XX; merge request 45918, commits bd817119b8a3 and 6837664cd9ad),
+     src/freedreno/common/freedreno_lrz.h (the size of fd_lrzfc_layout for A8XX),
+     src/freedreno/common/freedreno_devices.py (three slices on the Adreno 840) and
+     src/freedreno/vulkan/tu_lrz.cc (GRAS_LRZ_BUFFER_SLICE_PITCH; merge request 46456, commit
+     3093e6d9f9ff). The patch computes the same values and names the files in comments. MIT.
+   - UniXNU-caihong (item 7) was read as a second example of LRZ on this route, on an Adreno 750.
+     Nothing of it is carried.
+
+Changes in patches/nativemetal-nm/0001-0028 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
 under the same MIT terms.
 
