@@ -8,6 +8,11 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
 #
+# NMBF (6 Dec): the bundle's C++ and ObjC++ are compiled the way sheng's and caihong's builds compile them (-O3, no
+# C++ / ObjC exceptions, no RTTI, direct objc_msgSend calls, -dead_strip at the link); the Rust archive, its PAC import
+# renames and their gate, the trampoline rewrite, the hygiene checks and the 4 KiB signing are as before. The dispatch
+# input rust_lto builds the Rust archive with the LTO its Cargo profile names (off = as before).
+#
 # Cost: one job on a standard macos-26 runner (public repository: free), cap 60 min; a push to nm-a840 or a dispatch
 # starts it, a newer run cancels an older one.
 
@@ -25,6 +30,11 @@ on:
         type: choice
         options: ['yes', 'no']
         default: 'yes'
+      rust_lto:
+        description: 'Rust archive: off = cargo build as before (no LTO is run); thin / fat = the staticlib alone, with that LTO'
+        type: choice
+        options: ['off', 'thin', 'fat']
+        default: 'off'
 
 permissions:
   contents: read
@@ -183,12 +193,30 @@ jobs:
           for l in $MESA_LIBS; do test -s "build-mesa/$l"; done
 
       - name: Rust FFI staticlib for arm64e (build-std)
+        env:
+          RUST_LTO: ${{ inputs.rust_lto || 'off' }}
         run: |
           set -euo pipefail
           export RUSTC_BOOTSTRAP=1 MACOSX_DEPLOYMENT_TARGET=27.0
+          # NativeMetal's release profile says lto = "thin", but the crate's types are staticlib + rlib and cargo runs
+          # LTO only when every crate type of a target can take it: `cargo build` passes rustc no -C lto at all (the
+          # same holds for sheng's and caihong's cargo commands). thin / fat build the staticlib alone
+          # (cargo rustc --crate-type staticlib), where the LTO runs; the step fails if rustc was not given it.
+          case "$RUST_LTO" in
+            off) build="build" ;;
+            thin|fat) build="rustc --lib --crate-type staticlib"; export CARGO_PROFILE_RELEASE_LTO="$RUST_LTO" ;;
+            *) echo "::error::rust_lto is '$RUST_LTO'"; exit 1 ;;
+          esac
           # --print native-static-libs: the system libraries the staticlib needs at the bundle link
-          RUSTFLAGS="--print native-static-libs" cargo "+$RUST" build --manifest-path nm/Cargo.toml -p native-metal-v2-ffi \
-            --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind 2>&1 | tee rust-build.log
+          # shellcheck disable=SC2086
+          RUSTFLAGS="--print native-static-libs" cargo "+$RUST" $build --manifest-path nm/Cargo.toml -p native-metal-v2-ffi \
+            --release --target arm64e-apple-darwin -Z build-std=std,panic_unwind -v 2>&1 | tee rust-build.log
+          ffi_lto=$(grep -e '--crate-name native_metal_v2_ffi ' rust-build.log | grep -o -e '-C lto=[a-z]*' | sort -u | tr '\n' ' ' || true)
+          mkdir -p artifacts/nm
+          echo "rust_lto=$RUST_LTO: cargo $build; rustc got: ${ffi_lto:-no -C lto}" | tee artifacts/nm/rust-lto.txt
+          if [ "$RUST_LTO" != off ] && [ "$ffi_lto" != "-C lto=$RUST_LTO " ]; then
+            echo "::error::rust_lto=$RUST_LTO, but rustc was not given -C lto=$RUST_LTO"; exit 1
+          fi
           sed -n 's/.*native-static-libs: //p' rust-build.log | tail -n 1 > rust-native-libs.txt
           echo "rust native libs: $(cat rust-native-libs.txt)"
           ls -la nm/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
@@ -198,7 +226,12 @@ jobs:
           set -euo pipefail
           N=nm; M=mesa; B=build-mesa; o=objs; mkdir -p $o
           # warnings are reported, not fatal, in the bundle build (the host test step below builds with -Werror)
-          cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -DNDEBUG -Wall -Wno-unused-function -fexceptions"
+          # Release flags as sheng's build-native-metal-plugin.py has them for these files: -O3, no C++ exceptions, no
+          # RTTI, hidden inlines. None of the sources throws or uses RTTI; the emitter's two try blocks (bad_alloc ->
+          # emit status) are compiled only with exceptions on, so an allocation failure there now ends the process.
+          # Unwind tables and the stack protector stay as the SDK's clang sets them (sheng turns both off).
+          cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O3 -DNDEBUG -Wall -Wno-unused-function
+               -fno-exceptions -fno-cxx-exceptions -fno-rtti -fvisibility-inlines-hidden"
           inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include -I$N/cpp/pm4-a830/include"
           for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
           for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
@@ -220,7 +253,12 @@ jobs:
           set -euo pipefail
           N=nm; B=build-mesa; out=artifacts/nm; mkdir -p $out
           xcrun clang -target $TARGET -isysroot $SDK_PATH -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o objs/pac.o
-          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O2 -fobjc-arc -fexceptions -Wno-deprecated-declarations \
+          # The ObjC++ front end: sheng's flags for it (caihong's has the two exception ones). Without exceptions ARC
+          # emits no cleanup path around its temporaries and the lock scopes; the file has no @try, try or throw.
+          # -fno-objc-msgsend-selector-stubs: each message send calls objc_msgSend itself, not a per-selector stub.
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O3 -DNDEBUG -fobjc-arc -fno-exceptions \
+            -fno-cxx-exceptions -fno-objc-exceptions -fno-objc-arc-exceptions -fno-rtti -fvisibility-inlines-hidden \
+            -fno-objc-msgsend-selector-stubs -Wno-deprecated-declarations \
             -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
             -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include \
             -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o 2>&1 | tee $out/objc-compile.txt
@@ -261,7 +299,10 @@ jobs:
           for l in $MESA_LIBS; do libs="$libs $B/$l"; done
           bin=$out/NMAdrenoMetal
           # shellcheck disable=SC2046
-          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -bundle -Wl,-undefined,error -Wl,-map,$out/link.map \
+          # -dead_strip as sheng and caihong link (and UniXNU's AdrenoMetal plug-in, with the same map-driven rewriter):
+          # the bundle's exported symbols and its ObjC classes are roots; the map lists what was dropped after
+          # "# Dead Stripped Symbols", which rust-pac-rewrite.py skips.
+          xcrun clang++ -target $TARGET -isysroot $SDK_PATH -bundle -Wl,-undefined,error -Wl,-dead_strip -Wl,-map,$out/link.map \
             -F$SDK_PATH/System/Library/PrivateFrameworks -framework IOGPU -framework Metal -framework IOSurface \
             -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs $(cat rust-native-libs.txt) \
             -o $bin
@@ -277,6 +318,10 @@ jobs:
           echo "forbidden libraries: $(wc -l < $out/forbidden-libs.txt), forbidden symbols: $(wc -l < $out/forbidden-syms.txt)" | tee $out/hygiene.txt
           [ $bad = 0 ] || { head -n 40 $out/forbidden-*.txt; echo "::error::Vulkan / Turnip / LLVM in the image"; exit 1; }
           echo "A8XX entry points: $(grep -c 'nm_pm4_a8xx_' $out/nm-all.txt || true)" | tee -a $out/hygiene.txt
+          # recorded, not gated (sheng's build refuses all three; Mesa's and Rust's objects are not built by this job's flags)
+          echo "exception personality imports: $(grep -c -E '\(undefined\).* (___gxx_personality_v0|___objc_personality_v0) ' $out/nm-all.txt || true)," \
+            "objc_sync imports: $(grep -c -E '\(undefined\).* _objc_sync_(enter|exit) ' $out/nm-all.txt || true)," \
+            "selector stubs: $(grep -c ' _objc_msgSend\$' $out/nm-all.txt || true)" | tee -a $out/hygiene.txt
           bundle=$out/NMAdrenoMetal.bundle
           mkdir -p $bundle/Contents/MacOS && mv $bin $bundle/Contents/MacOS/NMAdrenoMetal
           cat > $bundle/Contents/Info.plist <<EOF
