@@ -239,10 +239,23 @@ jobs:
           mkdir -p pac
           # shellcheck disable=SC2086
           "$objcopy" $renames "$rust_a" pac/libnative_metal_v2_ffi.a
-          # Rust's own llvm-nm (same LLVM as rustc): the objects embed LLVM 22 bitcode that Xcode's nm cannot read
-          "${objcopy%/*}/llvm-nm" -u -j pac/libnative_metal_v2_ffi.a > $out/rust-imports.txt
-          left=$(for s in $pac_imports; do grep -x -F -- "$s" $out/rust-imports.txt || true; done | sort -u)
-          [ -z "$left" ] || { echo "::error::Rust objects still import unwrapped: $left"; exit 1; }
+          # Rust's own llvm-nm with --no-llvm-bc. The members embed LLVM bitcode (Cargo.toml lto = "thin"); Xcode's nm
+          # cannot read LLVM 22 bitcode, and llvm-nm by default lists that bitcode's symbols in place of the Mach-O
+          # symbol table. objcopy renames the Mach-O symbols (what ld binds) and leaves the bitcode as it was, so only
+          # the Mach-O table says what the link will import.
+          nm="${objcopy%/*}/llvm-nm --no-llvm-bc -u -j"
+          $nm "$rust_a" | sort -u > $out/rust-imports-before.txt
+          $nm pac/libnative_metal_v2_ffi.a | sort -u > $out/rust-imports.txt
+          left=""
+          for s in $pac_imports; do
+            w=${s#_}; w=${w#_}; w=${w#_}
+            if grep -q -x -F -- "$s" $out/rust-imports.txt; then left="$left $s"; fi
+            # an import the Rust objects had must now be the wrapper's
+            if grep -q -x -F -- "$s" $out/rust-imports-before.txt && ! grep -q -x -F -- "_nmb_pac_$w" $out/rust-imports.txt; then
+              left="$left $s(wrapper-unbound)"
+            fi
+          done
+          [ -z "$left" ] || { echo "::error::Rust objects still import unwrapped:$left"; exit 1; }
           echo "PAC import wrappers bound by the Rust objects: $(grep -c '^_nmb_pac_' $out/rust-imports.txt || true)" | tee $out/pac-imports.txt
           libs="libpm4_a740.a libair_to_nir.a pac/libnative_metal_v2_ffi.a"
           for l in $MESA_LIBS; do libs="$libs $B/$l"; done
