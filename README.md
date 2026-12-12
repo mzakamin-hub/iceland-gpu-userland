@@ -51,8 +51,12 @@ Pinned sources: UniXNU `d8210e08` (main, 14 Nov 2026) with `AdrenoMetal` `73d582
 `GopFramebuffer`, `AdrenoPM4` and `AdrenoFirmware`; the Mesa mirror at `85fda3b` plus UniXNU's 23 recorded patches and our
 six; the metal2vulkan bridge at `555b13d` plus its own 12.
 
-1. `python3 scripts/build-turnip-darwin.py --target macos27` — Mesa's freedreno Vulkan driver (Turnip) with UniXNU's
-   Darwin kernel backend, `arm64e-apple-macos27.0`.
+1. `python3 scripts/build-turnip-darwin.py --target macos27 --builtin-pack=../packs/a840-builtin.pack` — Mesa's
+   freedreno Vulkan driver (Turnip) with UniXNU's Darwin kernel backend, `arm64e-apple-macos27.0`, with the A840
+   builtin shader pack embedded (`packs/a840-builtin.pack`, sha256 `201d54302cb0…`, 63,040 B, 17 variants,
+   source_id `dfe2eda8f829…` — the packless pass-1 profile of run 48991032584, regenerated host-side with the
+   same id; the build script refuses a pack whose source_id is not the run's computed profile, so an Xcode
+   drift fails loudly and the pack must be regenerated, never relabelled).
 2. `python3 scripts/build-adreno-metal-plugin.py --target macos27 --no-replay` — the Metal plugin bundle
    (`NativeAdrenoMetal.bundle`, macOS `Contents/` layout) and the `adrenoprobed` probe daemon, both ad-hoc signed with
    4 KiB pages by Apple's own `codesign`.
