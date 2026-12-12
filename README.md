@@ -33,6 +33,8 @@ MIT upstream file under that file's licence. Each file's header says why it exis
 | `mesa-iceland-2-ir3-round-default.patch` | Mesa, after UniXNU's record | `cov` rounds to nearest even when no rounding mode is declared (it truncated) |
 | `mesa-iceland-4-macos-service.patch` | Mesa, after UniXNU's record | Turnip's own default service on macOS is `AGXAccelerator` |
 | `mesa-iceland-5-dsb-submit.patch` | Mesa, after UniXNU's record | `dsb sy` before every Submit and at the end of `vkEndCommandBuffer` |
+| `mesa-c1-tu-cs-failed-stream-pr206.patch` | Mesa, after UniXNU's + iceland record | failed-stream machinery backport to the c1 pin (no `tu_cs.status` at `85fda3b3`) + PR206 `tu_cs_reset` clears status before the EXTERNAL early-return and drops the fail-sink cursor |
+| `mesa-c1-tu-builtin-pack-pr134-delta.patch` | Mesa, after the above | PR134-final builtin shader pack as a delta over UniXNU's old pack patch: atomic validate-or-JIT decode, eligibility gates, empty-FS cached variants; c1 blob adaptations (17 variants, not 23) |
 
 The Mesa patches are appended to UniXNU's own record (`scripts/data/adreno-compiler-inputs.json`) in the checkout, so
 UniXNU's build guard (`scripts/mesa_patch_identity.py`) checks them with the rest. Not carried, on purpose:
@@ -47,7 +49,7 @@ The compile fix this repository carried for AdrenoMetal `c1351337` (`adrenometal
 
 Pinned sources: UniXNU `d8210e08` (main, 14 Nov 2026) with `AdrenoMetal` `73d582f`, `Adreno740` `54b41b8`,
 `GopFramebuffer`, `AdrenoPM4` and `AdrenoFirmware`; the Mesa mirror at `85fda3b` plus UniXNU's 23 recorded patches and our
-four; the metal2vulkan bridge at `555b13d` plus its own 12.
+six; the metal2vulkan bridge at `555b13d` plus its own 12.
 
 1. `python3 scripts/build-turnip-darwin.py --target macos27` — Mesa's freedreno Vulkan driver (Turnip) with UniXNU's
    Darwin kernel backend, `arm64e-apple-macos27.0`.

@@ -84,6 +84,14 @@
     "mesa_iceland_5": {
       "path": "patches/mesa-iceland-5-dsb-submit.patch",
       "sha256": "9c2f9d9cab90b0ddd54db998dae6e5240fbdc26942f21461127af50af032215e"
+    },
+    "mesa_c1_tu_cs_pr206": {
+      "path": "patches/mesa-c1-tu-cs-failed-stream-pr206.patch",
+      "sha256": "2b3ff4531ad3cc2e299ee841b491b014740ebb8ef304b1e6a1983e6563988808"
+    },
+    "mesa_c1_tu_builtin_pack_delta": {
+      "path": "patches/mesa-c1-tu-builtin-pack-pr134-delta.patch",
+      "sha256": "136e4cf384ad0f918fc55957517e96a009d90d0343a81e2670a8bf3cb0a37808"
     }
   },
   "shader_check": {

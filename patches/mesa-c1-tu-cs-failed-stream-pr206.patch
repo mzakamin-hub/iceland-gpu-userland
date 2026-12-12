@@ -1,0 +1,315 @@
+# mesa-c1-tu-cs-failed-stream-pr206 (MESAGPUINT, 12 Dec 2026; MIT like the Mesa files it changes).
+# c1 adaptation of yz PR206 (f7046e40) + upstream failed-stream machinery backport.
+# Base: Mesa 85fda3b3 + UniXNU d8210e08 recorded patches (tu_cs.* untouched by them) + mesa_iceland 1,2,4,5.
+# At 85fda3b3 struct tu_cs has NO status field and no tu_cs_fail/fail-sink (checked: tu_cs.h has no
+# status member; tu_cs_reserve asserts success) - the machinery added upstream between 85fda3b3 and
+# 1b7dfc3d is backported here (status, tu_cs_fail sink, guards), then PR206's tu_cs_reset failed-capture
+# and tu_cs_add_entries propagation are applied in c1 cast style. Excludes upstream ib1 flag and
+# static_cast churn. Host proof: PR206 ASan test on this tree pre (machinery only) rc=-6
+# check_empty_reset assert, post (this patch) rc=0. See mesagpu/INTEGRATE.md.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 3581ad3..c02ac03 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4665,6 +4665,9 @@ tu_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       switch (cmd_buffer->queue_family_index) {
+       case TU_QUEUE_GENERAL:
+          TU_CALLX(cmd_buffer->device, tu_init_hw)(cmd_buffer, &cmd_buffer->cs);
++         result = tu_cs_get_status(&cmd_buffer->cs);
++         if (result != VK_SUCCESS)
++            return vk_command_buffer_set_error(&cmd_buffer->vk, result);
+          break;
+       default:
+          break;
+@@ -5629,6 +5632,15 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    tu_cs_end(&cmd_buffer->draw_cs);
+    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
+ 
++   for (struct tu_cs *cs : { &cmd_buffer->cs, &cmd_buffer->draw_cs, &cmd_buffer->draw_epilogue_cs,
++                             &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs }) {
++      VkResult result = tu_cs_get_status(cs);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd_buffer->vk, result);
++         break;
++      }
++   }
++
+ #if defined(__APPLE__) && defined(__aarch64__)
+    /* iceland (mesa-iceland-5): the command stream was written through write-combined views on this core and may be submitted
+     * from another; complete these stores before the command buffer can be handed over (darwin_submit_chunk issues the other). */
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index 47e1939..92839d6 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -9,6 +9,8 @@
+ #include "tu_rmv.h"
+ #include "tu_suballoc.h"
+ 
++uint32_t tu_cs_fail_sink[TU_CS_FAIL_SINK_SIZE];
++
+ /* There is a limit to IB size supported by HW,
+  * which appears to be 0x0fffff.
+  */
+@@ -128,6 +130,9 @@ tu_cs_get_offset(const struct tu_cs *cs)
+ uint64_t
+ tu_cs_get_cur_iova(const struct tu_cs *cs)
+ {
++   if (unlikely(cs->status != VK_SUCCESS))
++      return 0;
++
+    if (cs->mode == TU_CS_MODE_EXTERNAL)
+       return cs->external_iova + ((char *) cs->cur - (char *) cs->start);
+    return tu_cs_current_bo(cs)->iova + ((char *) cs->cur - (char *) tu_cs_current_bo(cs)->map);
+@@ -256,6 +261,17 @@ tu_cs_add_entries(struct tu_cs *cs, struct tu_cs *target)
+    assert(cs->mode == TU_CS_MODE_GROW);
+    assert(target->mode == TU_CS_MODE_GROW);
+ 
++   /* A stream whose allocation failed has its cursor in the fail sink (tu_cs_fail): its start and
++    * cursor no longer bound commands of its own BO, so it has no entry to add, and the target's
++    * entries are not whole. Pass the failure on instead; tu_EndCommandBuffer reports it.
++    */
++   if (unlikely(cs->status != VK_SUCCESS))
++      return cs->status;
++   if (unlikely(target->status != VK_SUCCESS)) {
++      tu_cs_fail(cs, target->status);
++      return cs->status;
++   }
++
+    if (!tu_cs_is_empty(cs))
+       tu_cs_add_entry(cs);
+ 
+@@ -277,7 +293,7 @@ void
+ tu_cs_begin(struct tu_cs *cs)
+ {
+    assert(cs->mode != TU_CS_MODE_SUB_STREAM);
+-   assert(tu_cs_is_empty(cs));
++   assert(tu_cs_is_empty(cs) || cs->status != VK_SUCCESS);
+ }
+ 
+ /**
+@@ -289,6 +305,9 @@ tu_cs_end(struct tu_cs *cs)
+ {
+    assert(cs->mode != TU_CS_MODE_SUB_STREAM);
+ 
++   if (unlikely(cs->status != VK_SUCCESS))
++      return;
++
+    if (cs->mode == TU_CS_MODE_GROW && !tu_cs_is_empty(cs))
+       tu_cs_add_entry(cs);
+ }
+@@ -298,6 +317,9 @@ tu_cs_set_writeable(struct tu_cs *cs, bool writeable)
+ {
+    assert(cs->mode == TU_CS_MODE_GROW || cs->mode == TU_CS_MODE_SUB_STREAM);
+ 
++   if (unlikely(cs->status != VK_SUCCESS))
++      return;
++
+    if (cs->writeable != writeable) {
+       assert(!cs->cond_stack_depth);
+       if (cs->mode == TU_CS_MODE_GROW && !tu_cs_is_empty(cs))
+@@ -344,16 +366,19 @@ tu_cs_begin_sub_stream_aligned(struct tu_cs *cs, uint32_t count,
+       result = tu_cs_reserve_space(cs, count * size + (size - tu_cs_get_offset(cs)) % size);
+       cs->start += (size - tu_cs_get_offset(cs)) % size;
+    }
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      /* Freshly declared, nothing owned yet so safe to zero. */
++      memset(sub_cs, 0, sizeof(*sub_cs));
++      tu_cs_fail(sub_cs, result);
+       return result;
++   }
+ 
+    cs->cur = cs->start;
+ 
+    tu_cs_init_external(sub_cs, cs->device, cs->cur, cs->reserved_end,
+                        tu_cs_get_cur_iova(cs), cs->writeable);
+    tu_cs_begin(sub_cs);
+-   result = tu_cs_reserve_space(sub_cs, count * size);
+-   assert(result == VK_SUCCESS);
++   tu_cs_reserve_space(sub_cs, count * size);
+ 
+    return VK_SUCCESS;
+ }
+@@ -411,6 +436,14 @@ struct tu_cs_entry
+ tu_cs_end_sub_stream(struct tu_cs *cs, struct tu_cs *sub_cs)
+ {
+    assert(cs->mode == TU_CS_MODE_SUB_STREAM);
++
++   /* Most callers of tu_cs_begin_sub_stream() don't check its VkResult and
++    * call us unconditionally afterwards. So, we need to handle the case
++    * where cs/sub_cs is invalid due to a prior failure.
++    */
++   if (unlikely(cs->status != VK_SUCCESS || sub_cs->status != VK_SUCCESS))
++      return (struct tu_cs_entry) {};
++
+    assert(sub_cs->start == cs->cur && sub_cs->end == cs->reserved_end);
+    tu_cs_sanity_check(sub_cs);
+ 
+@@ -436,10 +469,14 @@ tu_cs_end_sub_stream(struct tu_cs *cs, struct tu_cs *sub_cs)
+ VkResult
+ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ {
++   if (unlikely(cs->status != VK_SUCCESS))
++      return cs->status;
++
+    if (tu_cs_get_space(cs) < reserved_size) {
+       if (cs->mode == TU_CS_MODE_EXTERNAL) {
+          UNREACHABLE("cannot grow external buffer");
+-         return VK_ERROR_OUT_OF_HOST_MEMORY;
++         cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
++         return cs->status;
+       }
+ 
+       /* add an entry for the exiting command packets */
+@@ -461,8 +498,10 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+       /* switch to a new BO */
+       uint32_t new_size = MAX2(cs->next_bo_size, reserved_size);
+       VkResult result = tu_cs_add_bo(cs, new_size);
+-      if (result != VK_SUCCESS)
+-         return result;
++      if (result != VK_SUCCESS) {
++         tu_cs_fail(cs, result);
++         return cs->status;
++      }
+ 
+       if (cs->cond_stack_depth) {
+          cs->reserved_end = cs->cur + reserved_size;
+@@ -490,7 +529,10 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ 
+    if (cs->mode == TU_CS_MODE_GROW) {
+       /* reserve an entry for the next call to this function or tu_cs_end */
+-      return tu_cs_reserve_entry(cs);
++      VkResult result = tu_cs_reserve_entry(cs);
++      if (result != VK_SUCCESS)
++         tu_cs_fail(cs, result);
++      return cs->status;
+    }
+ 
+    return VK_SUCCESS;
+@@ -503,6 +545,9 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+ void
+ tu_cs_reset(struct tu_cs *cs)
+ {
++   bool failed = cs->status != VK_SUCCESS;
++   cs->status = VK_SUCCESS;
++
+    if (cs->mode == TU_CS_MODE_EXTERNAL) {
+       assert(!cs->read_only.bo_count && !cs->read_write.bo_count &&
+              !cs->refcount_bo && !cs->entry_count);
+@@ -520,6 +565,9 @@ tu_cs_reset(struct tu_cs *cs)
+       tu_bo_finish(cs->device, cs->read_write.bos[i]);
+    }
+ 
++   /* tu_cs_set_writeable() ignores the switch back after an error. */
++   if (failed)
++      cs->writeable = false;
+    assert(!cs->writeable);
+ 
+    if (cs->read_only.bo_count) {
+@@ -529,11 +577,16 @@ tu_cs_reset(struct tu_cs *cs)
+       cs->start = cs->cur = cs->reserved_end = (uint32_t *) cs->read_only.bos[0]->map;
+       cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
+                                                 sizeof(uint32_t));
++   } else if (failed) {
++      /* Drop the tu_cs_fail_sink cursor when no read-only BO exists. */
++      cs->start = cs->cur = cs->reserved_end = cs->end = NULL;
+    }
+ 
+    if (cs->read_write.bo_count) {
+       cs->read_write.bos[0] = cs->read_write.bos[cs->read_write.bo_count - 1];
+       cs->read_write.bo_count = 1;
++
++      cs->read_write.start = (uint32_t *) cs->read_write.bos[0]->map;
+    }
+ 
+    cs->entry_count = 0;
+@@ -545,6 +598,9 @@ tu_cs_emit_data_nop(struct tu_cs *cs,
+                     uint32_t size,
+                     uint32_t align_dwords)
+ {
++   if (unlikely(cs->status != VK_SUCCESS))
++      return 0;
++
+    uint32_t total_size = size + (align_dwords - 1);
+    tu_cs_emit_pkt7(cs, CP_NOP, total_size);
+ 
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 6a66de1..9530b31 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -95,6 +95,7 @@ struct tu_cs
+    enum tu_cs_mode mode;
+    bool writeable;
+    uint32_t next_bo_size;
++   VkResult status;
+ 
+    struct tu_cs_entry *entries;
+    uint32_t entry_count;
+@@ -187,6 +188,22 @@ tu_cs_end_draw_state(struct tu_cs *cs, struct tu_cs *sub_cs)
+ VkResult
+ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size);
+ 
++/* Write sink for OOM state: tu_cs_emit writes here harmlessly instead of
++ * needing a per-dword status branch that would prevent vectorization.
++ * Sized to the PM4 maximum (14-bit count field + header = 16384 dwords) so
++ * no single tu_cs_reserve call can overflow it.
++ */
++#define TU_CS_FAIL_SINK_SIZE 16384
++extern uint32_t tu_cs_fail_sink[TU_CS_FAIL_SINK_SIZE];
++
++static inline void
++tu_cs_fail(struct tu_cs *cs, VkResult result)
++{
++   cs->status = result;
++   cs->cur = tu_cs_fail_sink;
++   cs->reserved_end = tu_cs_fail_sink + ARRAY_SIZE(tu_cs_fail_sink);
++}
++
+ uint64_t
+ tu_cs_get_cur_iova(const struct tu_cs *cs);
+ 
+@@ -195,8 +212,13 @@ tu_cs_draw_state(struct tu_cs *sub_cs, struct tu_cs *cs, uint32_t size)
+ {
+    struct tu_cs_memory memory;
+ 
+-   /* TODO: clean this up */
+-   tu_cs_alloc(sub_cs, size, 1, &memory);
++   VkResult result = tu_cs_alloc(sub_cs, size, 1, &memory);
++   if (result != VK_SUCCESS) {
++      /* Freshly declared, nothing owned yet so safe to zero. */
++      memset(cs, 0, sizeof(*cs));
++      tu_cs_fail(cs, result);
++      return (struct tu_draw_state) {};
++   }
+    tu_cs_init_external(cs, sub_cs->device, memory.map, memory.map + size,
+                        memory.iova, memory.writeable);
+    tu_cs_begin(cs);
+@@ -311,6 +333,11 @@ tu_cs_get_space(const struct tu_cs *cs)
+ static inline void
+ tu_cs_reserve(struct tu_cs *cs, uint32_t reserved_size)
+ {
++   if (unlikely(cs->status != VK_SUCCESS)) {
++      tu_cs_fail(cs, cs->status);
++      return;
++   }
++
+    if (cs->mode != TU_CS_MODE_GROW) {
+       assert(tu_cs_get_space(cs) >= reserved_size);
+       assert(cs->reserved_end == cs->end);
+@@ -323,9 +350,13 @@ tu_cs_reserve(struct tu_cs *cs, uint32_t reserved_size)
+       return;
+    }
+ 
+-   ASSERTED VkResult result = tu_cs_reserve_space(cs, reserved_size);
+-   /* TODO: set this error in tu_cs and use it */
+-   assert(result == VK_SUCCESS);
++   tu_cs_reserve_space(cs, reserved_size);
++}
++
++static inline VkResult
++tu_cs_get_status(const struct tu_cs *cs)
++{
++   return cs->status;
+ }
+ 
+ /**
