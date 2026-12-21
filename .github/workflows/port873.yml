@@ -1,0 +1,181 @@
+name: UniXNU port873 userland (macOS 27, arm64e + pure-arm64 corefp)
+
+# PORT873 (21 Dec 2026): port of UniXNU upstream commit 873c1c89a6e08e1f25ad4f048ec32c7ff0d05789
+# ("userspace: add Apple ID, IDS, AirDrop, Music, 16K-hardened CoreFP, PowerBridge and iOS auth
+# suites", rpone, BSD-2-Clause-Patent) into our stack. Sources under userland/port873/ are verbatim
+# upstream scripts/<component>/ copies with the minimal adaptations listed in
+# userland/port873/README-PORT.md (apple-auth macos27 target; stage-corefp/gate0 paths; test
+# UNIXNU_ROOT override). Builds use upstream build.py invocation shapes:
+#   xcrun --sdk macosx clang(-++) -target arm64e-apple-macos27.0 ... codesign --pagesize 4096
+# the same macos27-from-macos-26-runner pattern the turnip/metal jobs of gpu-userland.yml use
+# (gpu-userland.yml probes: xcrun clang -target arm64e-apple-macos27.0 on macos-26).
+#
+# Codesign pagesize is 4096, NOT 16384: every existing add-on member is signed 4096
+# (scripts/package-userland.py, gpu-userland.yml turnip/absentd lines) and our trust
+# verification asserts page size == 4096 (gpu-ci/verify-macho-signature.py). The kernel VM
+# page on SM8850 boots is 16K; that is the ELF loader's concern (corefp-helper is
+# "16K-hardened"), not the Mach-O codesign page.
+#
+# Nothing here is default-on on the tablet: dylibs are inert until kern.exec_inject names
+# them for a target daemon (kern_exec.c exec_inject_env), and org.unixnu.anisetted only
+# starts when /private/var/db/unixnu-auth/anisette_url.txt exists (plist PathState).
+# The unixnu-anisetted BINARY is not built: it needs an MIT apple-auth checkout
+# (apple-auth-store-v1-md.patch applied) + an MbedTLS prefix, which upstream does not
+# vendor either (build.py builds it only when both dirs are passed).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: port873
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build port873 suite
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: bash scripts/select-xcode.sh
+
+      - name: Build components (upstream build.py shapes)
+        env:
+          UNIXNU_PAGE_SIZE: "4096"
+        run: |
+          set -euo pipefail
+          P=userland/port873
+          mkdir -p artifacts
+          for spec in \
+            "airdrop-compat/build.py airdrop-compat macos27" \
+            "ids-compat/build.py ids-compat macos27" \
+            "music-bridge/build.py music-bridge macos27" \
+            "power-bridge/build.py power-bridge macos27" \
+            "corefp-helper/build.py corefp-helper macos27" \
+            "apple-auth-compat/build.py apple-auth-compat macos27" \
+            ; do
+            set -- $spec
+            echo "::group::$2"
+            python3 "$P/$1" "artifacts/$2" "$3"
+            python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["built"], r; print(sys.argv[1], "cdhash", r.get("cdhash"))' "artifacts/$2/report.json"
+            echo "::endgroup::"
+          done
+          echo "PROBE xcrun:"; xcrun --sdk macosx clang --version | head -n 2
+
+      - name: Verify Mach-O shapes (arch + install_name)
+        run: |
+          set -euo pipefail
+          for f in artifacts/*/lib/*.dylib artifacts/power-bridge/bin/unixnu-power-bridge artifacts/apple-auth-compat/lib/*.dylib; do
+            echo "$f: $(lipo -archs "$f") install=$(otool -D "$f" | tail -n 1 | tr -d ' \t')"
+            [ "$(lipo -archs "$f")" = arm64e ] || { echo "::error::$f is not arm64e"; exit 1; }
+          done
+          echo "artifacts/corefp-helper/bin/unixnu-corefp-helper: $(lipo -archs artifacts/corefp-helper/bin/unixnu-corefp-helper)"
+          [ "$(lipo -archs artifacts/corefp-helper/bin/unixnu-corefp-helper)" = arm64 ] || { echo "::error::corefp-helper must be pure arm64"; exit 1; }
+          codesign -dv --verbose=4 artifacts/corefp-helper/bin/unixnu-corefp-helper 2>&1 | grep -E '^(Identifier|CDHash)=' || true
+
+      - name: Optional macOS host tools (apns mint, nac relay)
+        continue-on-error: true
+        run: |
+          set -x
+          P=userland/port873/apple-auth-compat/tools
+          mkdir -p artifacts/host-tools
+          bash "$P/build_macos_nac_relay.sh" --out "$PWD/artifacts/host-tools/macos_nac_relay" || true
+          xcrun --sdk macosx clang -fobjc-arc -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework Security \
+            "$P/macos_apns_mint.m" -o "$PWD/artifacts/host-tools/macos_apns_mint" || true
+          ls -la artifacts/host-tools || true
+
+      - name: Pack members + manifest (NGPUADD2 member mapping)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, subprocess
+          A = pathlib.Path("artifacts")
+          # upstream staging path -> our add-on member path (kernel installer:
+          # Library/... -> Data /Library, GPUBundles/... -> /Library/GPUBundles,
+          # everything else -> /private/var/ngpu/<path>; daemons/<label>.plist ->
+          # /private/var/ngpu/daemons, shown to launchd when gpu-addon-daemons=1)
+          MAP = {
+            "airdrop-compat/lib/libunixnu_airdrop_compat.dylib": "lib/libunixnu_airdrop_compat.dylib",
+            "ids-compat/lib/libunixnu_ids_compat.dylib": "lib/libunixnu_ids_compat.dylib",
+            "music-bridge/lib/libunixnu_music_bridge.dylib": "lib/libunixnu_music_bridge.dylib",
+            "apple-auth-compat/lib/libunixnu_ios_auth_compat.dylib": "lib/libunixnu_ios_auth_compat.dylib",
+            "corefp-helper/bin/unixnu-corefp-helper": "bin/unixnu-corefp-helper",
+            "power-bridge/bin/unixnu-power-bridge": "bin/unixnu-power-bridge",
+            "apple-auth-compat/daemons/org.unixnu.anisetted.plist": "daemons/org.unixnu.anisetted.plist",
+            "power-bridge/daemons/org.unixnu.power-bridge.plist": "daemons/org.unixnu.power-bridge.plist",
+            "corefp-helper/daemons/org.unixnu.corefp-helper.plist": "daemons/org.unixnu.corefp-helper.plist",
+            "music-bridge/agents/org.unixnu.music-sidecar.plist": "Library/LaunchAgents/org.unixnu.music-sidecar.plist",
+          }
+          def cdhash(p):
+              out = subprocess.run(["codesign","--display","--verbose=4",str(p)],capture_output=True,text=True)
+              m = re.search(r"^CDHash=([0-9a-f]{40})$", out.stderr+out.stdout, re.M)
+              return m.group(1) if m else None
+          members = []
+          for src, member in sorted(MAP.items(), key=lambda kv: kv[1]):
+              p = A/src
+              assert p.is_file(), src
+              data = p.read_bytes()
+              is_macho = data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+              e = {"member": member, "src": src, "mode": "0755" if is_macho else "0644",
+                   "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+              if is_macho:
+                  e["cdhash"] = cdhash(p); assert e["cdhash"], src
+                  e["arch"] = subprocess.check_output(["lipo","-archs",str(p)],text=True).strip()
+                  e["install_name"] = subprocess.check_output(["otool","-D",str(p)],text=True).strip().splitlines()[-1].strip()
+              members.append(e); print(member, e["sha256"][:16], e.get("cdhash","-")[:8], e.get("arch",""))
+          man = {"port873": "UniXNU 873c1c89a6e08e1f25ad4f048ec32c7ff0d05789 port",
+                 "pagesize": 4096, "members": members,
+                 "notes": ["unixnu-anisetted binary NOT built (needs MIT apple-auth + MbedTLS prefix, not vendored upstream)",
+                           "no proprietary .so bundled; stage-corefp.py stages user-provided Android libs on the host/device only"]}
+          (A/"port873-manifest.json").write_text(json.dumps(man, indent=2)+"\n")
+          # flat member tree for the add-on recipe (mk-addon-*) to consume verbatim
+          M = A/"members"; M.mkdir(exist_ok=True)
+          for e in members:
+              d = M/e["member"]; d.parent.mkdir(parents=True, exist_ok=True); d.write_bytes((A/e["src"]).read_bytes())
+          print("wrote", len(members), "members")
+          PY
+          tar -czf artifacts/port873-members.tar.gz -C artifacts members port873-manifest.json
+          ls -la artifacts
+
+      - name: Upstream macOS tests (shadow layout, non-blocking)
+        continue-on-error: true
+        run: |
+          set -x
+          S="$RUNNER_TEMP/port873-shadow"
+          mkdir -p "$S/scripts" "$S/UniXNU"
+          for c in airdrop-compat apple-auth-compat corefp-helper ids-compat music-bridge power-bridge; do
+            ln -s "$PWD/userland/port873/$c" "$S/scripts/$c"
+          done
+          ln -s "$PWD/userland/port873/gate0-music-fairplay-smoke.py" "$S/scripts/gate0-music-fairplay-smoke.py"
+          ln -s "$PWD/userland/port873/stage-corefp.py" "$S/scripts/stage-corefp.py"
+          ln -s "$S/scripts" "$S/UniXNU/scripts"
+          ln -s "$S" "$S/UniXNU-root-link" 2>/dev/null || true
+          export UNIXNU_ROOT="$S"
+          mkdir -p artifacts/test-logs
+          for t in test_airdrop_compat test_ids_compat test_unixnu_power_bridge test_corefp_helper test_music_bridge test_music_sidecar; do
+            echo "=== $t ==="
+            python3 "userland/port873/tests/$t.py" -v 2>&1 | tee "artifacts/test-logs/$t.log" || true
+          done
+          true
+
+      - name: Upload the port873 artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: port873
+          path: artifacts
+          retention-days: 7
+          if-no-files-found: error
