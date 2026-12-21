@@ -104,12 +104,12 @@ kern_exec.c native_owner_macos_gpu_addon):
 
 ## External / proprietary inputs register
 
-- `unixnu-anisetted` binary: needs an MIT **apple-auth** checkout
-  (`include/apple_auth/core.hpp`, patch: `anisetted/apple-auth-store-v1-md.patch`)
-  built to `libapple_auth.a` + an **MbedTLS** prefix (`lib/libmbedcrypto.a`).
-  Neither is vendored upstream at 873c89 nor here; `build.py` only builds the
-  daemon when `--apple-auth-dir`/`--mbedtls-dir` are passed. Status:
-  **blocked-on-inputs** (dylib + plist ported and built).
+- `unixnu-anisetted` binary: built in CI from pinned fetched inputs (not
+  vendored as source here; see `apple-auth-compat/THIRD-PARTY-PINS.md`):
+  MIT **apple-auth** v0.1.3 (`98c862f7...`, `apple-auth-store-v1-md.patch`
+  applied exactly) + **MbedTLS** v3.6.2 (`107ea89d...`, Apache-2.0 static).
+  `build.py --apple-auth-dir/--mbedtls-dir` produces `bin/unixnu-anisetted`
+  (arm64e macos27, codesign 4096). Status: **built** (AUTHSIGNIN, 21 Dec 2026).
 - CoreFP `.so`s (`libCoreFP.so` etc.): proprietary Android Apple Music
   libraries. Obtain legally from a device/APK you own (`stage-corefp.py
   --from-adb/--from-apk`, default package `com.apple.android.music`), stage
