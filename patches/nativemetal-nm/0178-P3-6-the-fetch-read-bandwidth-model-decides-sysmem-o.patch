@@ -1,0 +1,571 @@
+From 9c3f0f637b2ca6e7e4bd3591fd1b5fe1ac17818a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:35:37 +0200
+Subject: [PATCH 178/179] P3-6: the fetch-read bandwidth model decides sysmem
+ or GMEM for small clear / blend and framebuffer-fetch passes (nm-gmem-bw,
+ default 0)
+
+Method of yzddmr6's Turnip patches c4a2e89, 6d66a80 and c0f4136 (MIT; a fetching
+draw's read of its target counts in the pass's per-draw bandwidth, and a small pass
+enters the weighing when (sysmem + draws) * 10 > gmem * 11 + draws) and of
+UniXNU 3540496, 159eb82 and ed59941 (the compositor's small clear and blend
+passes), written fresh. The GMEM size, bin size and tile alignment are this tree's
+Adreno 840 profile: decide_render_mode_*_for_chip still decides first whether
+GMEM can hold the pass at all; the model only chooses between the two legal modes.
+
+The autotune_note_fetch_pass counters of NM-P2 only counted. With the word on, on
+the A840 (1x, one layer, no resolve, every attachment backed):
+- per pixel an attachment costs GMEM cpp * (load + store) (a clear is free in tile
+  memory) and sysmem cpp * clear outside the draws; a draw costs sysmem
+  sum(cpp) plus, for a fetching draw, the colour sum again (the read-back), at
+  1x coverage; GMEM draws are free (batch_builder.rs gmem_bw_costs /
+  gmem_bw_prefers_gmem);
+- a small (1 to 4 draws) pass the encoder asked GMEM for, whose model says sysmem
+  moves less, is rendered in sysmem when sysmem is legal for it (reason "gmem
+  downgraded: bandwidth model prefers sysmem"); the other rules that send a pass
+  to sysmem are unchanged;
+- a framebuffer-fetch pass the encoder gave sysmem goes back to the GMEM decision
+  when the model prefers GMEM, on the conditions of nm-fbf-gmem (1x, a colour
+  attachment, no general mid-pass barrier). nm-fbf-gmem is untouched: with both
+  words on its unconditional return wins;
+- a pass with an unbacked (memoryless, va 0) attachment is not weighed: it has no
+  sysmem path and stays in GMEM, as before; the model adds no forced-GMEM rule of
+  its own (the Turnip rule for lazily allocated targets was measured slower than
+  sysmem for backed ones and is not taken);
+- self-feedback passes (a texture sampled from the pass's own attachment) cannot
+  be GMEM and are not touched; an explicit NATIVE_METAL_FORCE_SYSMEM=1 wins.
+
+Not taken: measured per-draw coverage (the planner has none; yz's autotuner
+learns it), blend read-back (a pipeline property the planner does not see here),
+and the 5-draw and larger passes (left to the emitter's own cost model).
+
+Default off: boot word nm-gmem-bw=1 -> NM_A840_GMEM_BW=1 at dylib load (the planner
+reads that), or that env var for one process. Off, no pass is weighed and every
+decision is the old one.
+
+Log (subsystem org.unixnu.nativemetal, at most one block every 10 s): nmv2-p3-gmembw
+gmem_bw= weighed= to_gmem= to_sysmem= kept_gmem= unbacked= (new FFI call
+nm_v2_get_p3_stats). Tests: metal-plan p3_gmem_bw_model_small_passes (the model on
+the shapes of the Turnip comments and the switch) and
+p3_gmem_bw_planner_decides_small_passes (an A840 plan with the word off and on:
+two Load+Store draws, three, clear + draw, five, an unbacked depth target, and
+two fetching passes).
+---
+ .../NativeAdrenoMetalV2.mm                    |  19 ++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   4 +
+ rust/metal-plan/src/batch_builder.rs          | 202 +++++++++++++++++-
+ rust/metal-plan/src/lib.rs                    | 148 +++++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs           |  18 ++
+ 5 files changed, 388 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fda9ebe..1374a4c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3975,6 +3975,14 @@ __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
+     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
+         setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+ }
++// P3-6 nm-gmem-bw (yzddmr6 c4a2e89 / 6d66a80 / c0f4136 and UniXNU 3540496 / 159eb82 / ed59941, method): the planner weighs small
++// clear / blend and framebuffer-fetch passes by the bandwidth they move and picks sysmem or GMEM, instead of the fixed rules.
++// Default off: boot word nm-gmem-bw=1 -> NM_A840_GMEM_BW=1 at dylib load (the planner reads that), or that env var for one
++// process. Off: the planner's decision is unchanged.
++__attribute__((constructor)) static void nm_v2_gmem_bw_bridge(void) {
++    if (getenv("NM_A840_GMEM_BW") == nullptr && nm_v2_boot_word_present("nm-gmem-bw=1"))
++        setenv("NM_A840_GMEM_BW", "1", 0);
++}
+ // P3-5 nm-lrz12 (UniXNU/NativeMetal PR #73 / #74, LRZ 4 to 12 slots, method; the slot count and the scratch size come from our A840
+ // LRZ layout, see lrz_scratch_bytes_for_slots in the FFI): twelve cross-pass LRZ slots for the A840 in an 8 MiB scratch instead of
+ // four in 4 MiB, so more depth targets keep their LRZ from one pass to the next. Default off: boot word nm-lrz12=1 ->
+@@ -9020,6 +9028,17 @@ nmv2_ios_root_unlocked:
+                                     os_log(nm_v2_os_log(), "nmv2-p3-lrz12 lrz12=%u slots=%u high_slot_uses=%llu",
+                                            p3l.lrz12_enabled, p3l.lrz_slots_active, (unsigned long long)p3l.lrz_high_slot_uses);
+                                 }
++                                // P3-6 nm-gmem-bw: weighed = passes the model looked at, to_gmem = fb-fetch passes it moved from sysmem to GMEM,
++                                // to_sysmem = small GMEM passes it moved to sysmem, kept_gmem = small GMEM passes it left in GMEM, unbacked = passes
++                                // with a memoryless target it did not weigh.
++                                {
++                                    uint64_t p3b[6] = {0, 0, 0, 0, 0, 0};
++                                    if (nm_v2_get_p3_stats(p3b, 6) == 6) {
++                                        os_log(nm_v2_os_log(), "nmv2-p3-gmembw gmem_bw=%llu weighed=%llu to_gmem=%llu to_sysmem=%llu kept_gmem=%llu unbacked=%llu",
++                                               (unsigned long long)p3b[0], (unsigned long long)p3b[1], (unsigned long long)p3b[2],
++                                               (unsigned long long)p3b[3], (unsigned long long)p3b[4], (unsigned long long)p3b[5]);
++                                    }
++                                }
+                                 // P3 next
+                             }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index db1b763..9c2486f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -148,6 +148,10 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
+ int32_t nm_v2_device_get_w6_stats(NmV2Device *dev, uint64_t *out, uint32_t cap);
+ /* T1 path counters (lifetime, process wide): [0] NATIVE_METAL_COMMIT_WAIT on, [1] commits refused with a render pass open. */
+ int32_t nm_v2_get_t1_stats(uint64_t *out, uint32_t cap);
++/* P3 planner counters (lifetime, process wide): [0] nm-gmem-bw on, [1] passes the bandwidth model weighed, [2] sysmem passes
++ * it sent to GMEM, [3] small GMEM passes it sent to sysmem, [4] small GMEM passes it kept in GMEM, [5] passes with an
++ * unbacked attachment it left to GMEM. */
++int32_t nm_v2_get_p3_stats(uint64_t *out, uint32_t cap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 04d94b2..cd2f3e1 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -49,6 +49,34 @@ fn fbf_gmem_enabled() -> bool {
+     })
+ }
+ 
++/// P3-6 (nm-gmem-bw): the fetch-read bandwidth model decides sysmem vs GMEM for small clear / blend and framebuffer-fetch
++/// passes on the A840. Default off: on with `NM_A840_GMEM_BW=1` (the ObjC boot word `nm-gmem-bw=1` sets it at dylib load);
++/// an explicit `NATIVE_METAL_FORCE_SYSMEM=1` wins, as for nm-fbf-gmem.
++fn gmem_bw_enabled_from(on: Option<&str>, force_sysmem: Option<&str>) -> bool {
++    matches!(on, Some("1")) && !matches!(force_sysmem, Some("1"))
++}
++
++#[cfg(test)]
++thread_local! {
++    /// Test override of the nm-gmem-bw switch (the real one is read once per process).
++    pub(crate) static GMEM_BW_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++#[inline]
++fn gmem_bw_enabled() -> bool {
++    #[cfg(test)]
++    if let Some(v) = GMEM_BW_TEST.with(std::cell::Cell::get) {
++        return v;
++    }
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| {
++        gmem_bw_enabled_from(
++            std::env::var("NM_A840_GMEM_BW").ok().as_deref(),
++            std::env::var("NATIVE_METAL_FORCE_SYSMEM").ok().as_deref(),
++        )
++    })
++}
++
+ /// Compute-texture membarrier off-switch (`NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER`;
+ /// the ObjC boot word `nm-cstex-membarrier=0` sets it to "1" at dylib load).
+ #[inline]
+@@ -4530,13 +4558,47 @@ impl CommandPlan {
+                         // 1x passes with a colour attachment, no general mid-pass barrier; everything else keeps
+                         // the encoder's sysmem. Default off, on with the boot word nm-fbf-gmem=1
+                         // (NM_A840_FBF_GMEM=1 in the environment); an explicit NATIVE_METAL_FORCE_SYSMEM=1 wins.
+-                        let fbf_gmem_override = rp.render_mode == RenderMode::Sysmem
+-                            && fbf_gmem_enabled()
++                        // P3-6 nm-gmem-bw: the bandwidth model of the pass (A840, 1x, one layer, no resolve, every
++                        // attachment backed; an unbacked memoryless target has no sysmem path and is left to GMEM, the
++                        // model is not asked). Word off: `bw_prefers_gmem` is None and nothing below differs.
++                        let gmem_bw_on = gmem_bw_enabled() && self.chip_id == 0x4405_0a31;
++                        let pass_draws = pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0);
++                        let bw_prefers_gmem: Option<bool> = if gmem_bw_on
++                            && samples <= 1
++                            && array_len <= 1
++                            && resolve_descs.is_empty()
++                            && !gmem_checks.is_empty()
++                        {
++                            if gmem_checks.iter().all(|c| c.desc.gpu_addr.va != 0) {
++                                let atts: Vec<GmemBwAtt> = gmem_checks
++                                    .iter()
++                                    .map(|c| GmemBwAtt {
++                                        cpp: bytes_per_pixel(c.desc.pixel_format),
++                                        load: c.needs_load,
++                                        store: c.needs_store,
++                                        clear: c.is_cleared,
++                                        color: c.is_color,
++                                    })
++                                    .collect();
++                                Some(gmem_bw_prefers_gmem(&gmem_bw_costs(&atts, pass_draws, has_fb_fetch_barrier)))
++                            } else {
++                                GMEM_BW_UNBACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                                None
++                            }
++                        } else {
++                            None
++                        };
++                        let fbf_gmem_eligible = rp.render_mode == RenderMode::Sysmem
+                             && self.chip_id == 0x4405_0a31
+                             && has_fb_fetch_barrier
+                             && samples <= 1
+                             && rp.color_attachments.iter().any(|a| a.texture.id != 0)
+                             && !has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
++                        let bw_flip = fbf_gmem_eligible && bw_prefers_gmem == Some(true) && !fbf_gmem_enabled();
++                        let fbf_gmem_override = fbf_gmem_eligible && (fbf_gmem_enabled() || bw_flip);
++                        if bw_prefers_gmem.is_some() && (rp.render_mode == RenderMode::Gmem || fbf_gmem_eligible) {
++                            GMEM_BW_EVALUATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        }
+                         if rp.render_mode == RenderMode::Gmem || fbf_gmem_override {
+                             let has_feedback =
+                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
+@@ -4587,6 +4649,13 @@ impl CommandPlan {
+                                 ));
+                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                             }
++                            // P3-6: a small (1 to 4 draws) pass the encoder asked GMEM for, whose bandwidth model says
++                            // sysmem moves less, renders in sysmem when sysmem is legal for it.
++                            let bw_demote = rp.render_mode == RenderMode::Gmem
++                                && bw_prefers_gmem == Some(false)
++                                && (1..=4).contains(&pass_draws)
++                                && !sysmem_illegal_ds
++                                && sep_stencil_att_pl.is_none();
+                             pl.render_mode = match decision {
+                                 RenderModeDecision::Gmem {
+                                     bin_width,
+@@ -4611,6 +4680,7 @@ impl CommandPlan {
+                                         || ((has_midpass_barrier || fb_fetch_gmem_unsupported)
+                                             && !sysmem_illegal_ds)
+                                         || single_draw_load_store
++                                        || bw_demote
+                                     {
+                                         sysmem_reason = if tiles > 1 && has_uav_write {
+                                             "gmem downgraded: several bins with storage writes"
+@@ -4618,8 +4688,10 @@ impl CommandPlan {
+                                             "gmem downgraded: msaa or depth-only fb-fetch"
+                                         } else if has_midpass_barrier && !sysmem_illegal_ds {
+                                             "gmem downgraded: mid-pass barrier"
+-                                        } else {
++                                        } else if single_draw_load_store {
+                                             "gmem downgraded: single-draw load+store pass"
++                                        } else {
++                                            "gmem downgraded: bandwidth model prefers sysmem"
+                                         };
+                                         RenderMode::Sysmem as u32
+                                     } else {
+@@ -4631,6 +4703,19 @@ impl CommandPlan {
+                                     RenderMode::Sysmem as u32
+                                 }
+                             };
++                            if bw_flip && pl.render_mode == RenderMode::Gmem as u32 {
++                                GMEM_BW_TO_GMEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            } else if bw_demote && pl.render_mode == RenderMode::Sysmem as u32 {
++                                if sysmem_reason == "gmem downgraded: bandwidth model prefers sysmem" {
++                                    GMEM_BW_TO_SYSMEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                                }
++                            } else if bw_prefers_gmem == Some(true)
++                                && rp.render_mode == RenderMode::Gmem
++                                && (1..=4).contains(&pass_draws)
++                                && pl.render_mode == RenderMode::Gmem as u32
++                            {
++                                GMEM_BW_KEPT_GMEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            }
+                             if pl.render_mode == RenderMode::Sysmem as u32 {
+                                 static LOG_VSC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                 static SYSMEM_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -7813,6 +7898,85 @@ pub(crate) fn autotune_note_fetch_pass(
+     })
+ }
+ 
++/// P3-6 nm-gmem-bw: the bandwidth model that turns the fetch-read cost above into a mode decision.
++///
++/// Method: Turnip's autotuner as patched by yzddmr6 c4a2e89 / 6d66a80 / c0f4136 (MIT, written fresh): a draw that reads its
++/// own colour targets (framebuffer fetch) counts that read in the pass's per-draw bandwidth like blending's destination read,
++/// and a small pass enters the weighing when `(sysmem_bpp + draw_sum) * 10 > gmem_bpp * 11 + draw_sum` (the bandwidth
++/// algorithm's own inequality at 1x coverage: 10 % in favour of the cheaper sysmem). UniXNU 3540496 / 159eb82 / ed59941 give
++/// the matching rule for the clear and blend passes of the compositor. Adapted to this planner:
++/// - per pixel, an attachment costs GMEM `cpp * (load + store)` (a clear is free in tile memory), and costs sysmem
++///   `cpp * clear` outside the draws (a clear blit writes the surface; a load or store is the render target itself);
++/// - each draw costs sysmem `sum(cpp) * (1 + fetch)` (the colour write, plus the read-back of a fetching draw) at 1x coverage,
++///   and the depth / stencil attachment's `cpp` once; GMEM draws are free;
++/// - the values are this tree's: `cpp` is the attachment format's bytes per pixel, and whether GMEM can hold the pass at all
++///   (the A840's usable GMEM, bin size and tile alignment) is still decided by `decide_render_mode_*` first, the model only
++///   chooses between the two modes that are legal.
++/// An unbacked (memoryless) attachment has no sysmem path, so a pass with one is not weighed: it stays in GMEM as before.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct GmemBwAtt {
++    pub cpp: u32,
++    pub load: bool,
++    pub store: bool,
++    pub clear: bool,
++    pub color: bool,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct GmemBwCosts {
++    pub sysmem_bpp: u64,
++    pub gmem_bpp: u64,
++    pub draw_sum: u64,
++}
++
++pub(crate) fn gmem_bw_costs(atts: &[GmemBwAtt], draws: u32, fetch: bool) -> GmemBwCosts {
++    let mut sysmem_bpp = 0u64;
++    let mut gmem_bpp = 0u64;
++    let mut draw_bpp = 0u64;
++    for a in atts {
++        let cpp = u64::from(a.cpp);
++        sysmem_bpp = sysmem_bpp.saturating_add(cpp * u64::from(a.clear));
++        gmem_bpp = gmem_bpp.saturating_add(cpp * (u64::from(a.load) + u64::from(a.store)));
++        draw_bpp = draw_bpp.saturating_add(cpp);
++        // The read-back of a fetching draw is of the colour targets only.
++        if fetch && a.color {
++            draw_bpp = draw_bpp.saturating_add(cpp);
++        }
++    }
++    GmemBwCosts {
++        sysmem_bpp,
++        gmem_bpp,
++        draw_sum: draw_bpp.saturating_mul(u64::from(draws)),
++    }
++}
++
++pub(crate) fn gmem_bw_prefers_gmem(c: &GmemBwCosts) -> bool {
++    c.sysmem_bpp
++        .saturating_add(c.draw_sum)
++        .saturating_mul(10)
++        > c.gmem_bpp.saturating_mul(11).saturating_add(c.draw_sum)
++}
++
++static GMEM_BW_EVALUATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static GMEM_BW_TO_GMEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static GMEM_BW_TO_SYSMEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static GMEM_BW_KEPT_GMEM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static GMEM_BW_UNBACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// nm-gmem-bw counters (process lifetime): `[enabled, passes weighed, sysmem passes sent to GMEM, small GMEM passes sent to
++/// sysmem, small GMEM passes the model kept in GMEM, passes with an unbacked attachment left to GMEM]`.
++pub fn gmem_bw_stats() -> [u64; 6] {
++    use std::sync::atomic::Ordering::Relaxed;
++    [
++        u64::from(gmem_bw_enabled()),
++        GMEM_BW_EVALUATED.load(Relaxed),
++        GMEM_BW_TO_GMEM.load(Relaxed),
++        GMEM_BW_TO_SYSMEM.load(Relaxed),
++        GMEM_BW_KEPT_GMEM.load(Relaxed),
++        GMEM_BW_UNBACKED.load(Relaxed),
++    ]
++}
++
+ pub fn autotune_fetch_pass_count() -> u64 {
+     AUTOTUNE_FETCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+ }
+@@ -10939,6 +11103,38 @@ mod occlusion_query_tests {
+         );
+     }
+ 
++    #[test]
++    fn p3_gmem_bw_model_small_passes() {
++        // 4 bytes per pixel colour, 1x coverage: the shapes of yz 0047's comment.
++        let c = |load: bool, store: bool, clear: bool| GmemBwAtt { cpp: 4, load, store, clear, color: true };
++        let pref = |a: &[GmemBwAtt], draws: u32, fetch: bool| gmem_bw_prefers_gmem(&gmem_bw_costs(a, draws, fetch));
++        // Single-draw LOAD -> STORE blit: GMEM would copy the target in and out for one draw.
++        assert!(!pref(&[c(true, true, false)], 1, false));
++        // Single-draw DONT_CARE -> STORE overwrite: no load to save, but nothing for GMEM to save either.
++        assert!(!pref(&[c(false, true, false)], 1, false));
++        // CLEAR + one draw + STORE: sysmem clears through DDR and writes again, GMEM clears on chip and stores once.
++        assert!(pref(&[c(false, true, true)], 1, false));
++        // A fetching draw reads its target back: DONT_CARE -> STORE with one fetching draw prefers GMEM, and
++        // LOAD -> STORE with one fetching draw does not.
++        assert!(pref(&[c(false, true, false)], 1, true));
++        assert!(!pref(&[c(true, true, false)], 1, true));
++        // More draws move more sysmem traffic: the same LOAD -> STORE pass flips to GMEM from the third draw.
++        assert!(!pref(&[c(true, true, false)], 2, false));
++        assert!(pref(&[c(true, true, false)], 3, false));
++        // An unstored attachment (depth DONT_CARE -> DONT_CARE) costs GMEM nothing and sysmem its draws' writes.
++        let d = GmemBwAtt { cpp: 4, load: false, store: false, clear: true, color: false };
++        assert!(pref(&[c(false, true, true), d], 1, false));
++        // Saturating arithmetic: nothing overflows.
++        let big = GmemBwAtt { cpp: u32::MAX, load: true, store: true, clear: true, color: true };
++        let _ = pref(&[big, big], u32::MAX, true);
++        // The switch: only "1", and an explicit force-sysmem wins.
++        assert!(gmem_bw_enabled_from(Some("1"), None));
++        assert!(!gmem_bw_enabled_from(Some("1"), Some("1")));
++        assert!(!gmem_bw_enabled_from(None, None));
++        assert!(!gmem_bw_enabled_from(Some("0"), None));
++        assert!(!gmem_bw_enabled_from(Some(""), None));
++    }
++
+     #[test]
+     fn explicit_barrier_fbf_elidable_tag() {
+         // P3-8 (nm-fbf-elide): the tagged barrier is the general barrier of today (flush + invalidate, untracked
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 3403f43..f4bddfa 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -2027,6 +2027,154 @@ mod tests {
+         );
+     }
+ 
++    /// P3-6 (nm-gmem-bw): with the word on the Adreno 840 planner weighs the bandwidth of a small pass and picks the cheaper
++    /// mode; with it off every pass keeps today's mode. Memoryless (unbacked) attachments are not weighed.
++    #[test]
++    fn p3_gmem_bw_planner_decides_small_passes() {
++        use crate::batch_builder::GMEM_BW_TEST;
++        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
++
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut cache = CacheOwnershipTracker::default();
++        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING
++            | batch_flags::ALLOW_GMEM_BINNING
++            | batch_flags::ALLOW_UBWC;
++        let ubwc_c = compute_ubwc4_layout(1024, 768, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).unwrap();
++        let mk_desc = |id: u64, va: u64, size: u64, layout: ImageLayout, fmt: PixelFormat, stride: u32, caps: u32| {
++            NmResourceDescriptor {
++                token: NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 },
++                gpu_addr: NmGpuAddress { va, address_space_generation: 1, size_bytes: size, align_bytes: 4096, flags: 0 },
++                visibility: NmVisibilityContract {
++                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                    cpu_access_mask: 0,
++                    gpu_access_mask: 3,
++                    capability_flags: caps,
++                },
++                layout: layout as u16,
++                pixel_format: fmt as u16,
++                width: 1024,
++                height: 768,
++                stride_bytes: stride,
++            }
++        };
++        let color_caps = visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::UBWC_APPROVED_BY_BACKEND;
++        let rt0 = reg
++            .register_resource(
++                mk_desc(
++                    830,
++                    ADRENO740_VA_START + 0x4800_0000,
++                    ubwc_c.total_bo_bytes,
++                    ImageLayout::Ubwc4,
++                    PixelFormat::Bgra8Unorm,
++                    ubwc_c.pixel_pitch,
++                    color_caps,
++                ),
++                None,
++                None,
++            )
++            .unwrap();
++        let ds_t63 = compute_tiled63_layout(1024, 768, PixelFormat::Depth32Float as u16, 1, 1).unwrap();
++        let ds_memless = reg
++            .register_resource(
++                mk_desc(
++                    833,
++                    0,
++                    0,
++                    ImageLayout::Tiled6_3,
++                    PixelFormat::Depth32Float,
++                    0,
++                    visibility_flags::GMEM_APPROVED_BY_BACKEND,
++                ),
++                None,
++                None,
++            )
++            .unwrap();
++        let _ = ds_t63;
++        let mk_att = |texture, load_action, store_action| RenderPassAttachment {
++            texture,
++            resolve_texture: None,
++            load_action,
++            store_action,
++            clear_value: [0; 4],
++        };
++        let run = |id: u64,
++                   mode: RenderMode,
++                   colors: Vec<RenderPassAttachment>,
++                   ds: Option<RenderPassAttachment>,
++                   draws: u32,
++                   fetch: bool,
++                   cache: &mut CacheOwnershipTracker| {
++            let mut p = CommandPlan::new(id, BackendKind::XnuAdreno, 0, flags_gmem);
++            p.set_chip_id(0x4405_0a31);
++            p.begin_render_pass_with_desc(
++                RenderPassDescriptor {
++                    color_attachments: colors,
++                    depth_stencil_attachment: ds,
++                    render_width: 1024,
++                    render_height: 768,
++                    sample_count: 1,
++                    render_mode: mode,
++                    stencil_clear_value: 0,
++                    stencil_flags: 0,
++                },
++                true,
++            )
++            .unwrap();
++            for i in 0..draws {
++                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++                if fetch && i + 1 < draws {
++                    // A framebuffer-fetch-only barrier between the draws: the pass reads its own colour.
++                    p.explicit_barrier_ex(true, true, true);
++                }
++            }
++            p.end_render_pass().unwrap();
++            let t = p.freeze_to_batch(&reg, cache, 1).unwrap().telemetry;
++            (t.gmem_pass_count, t.sysmem_pass_count)
++        };
++        let load_store = || vec![mk_att(rt0, LoadAction::Load, StoreAction::Store)];
++        let clear_store = || vec![mk_att(rt0, LoadAction::Clear, StoreAction::Store)];
++        let dc_store = || vec![mk_att(rt0, LoadAction::DontCare, StoreAction::Store)];
++
++        for (word, label) in [(false, "off"), (true, "on")] {
++            GMEM_BW_TEST.with(|c| c.set(Some(word)));
++            let g = RenderMode::Gmem;
++            let s = RenderMode::Sysmem;
++            // Two Load+Store draws: GMEM today; the model sends it to sysmem when on (2 draws move less than a copy in
++            // and out), and three draws are enough for GMEM again.
++            let two = run(850, g, load_store(), None, 2, false, &mut cache);
++            let three = run(851, g, load_store(), None, 3, false, &mut cache);
++            assert_eq!(three, (1, 0), "{label}: three Load+Store draws");
++            assert_eq!(two, if word { (0, 1) } else { (1, 0) }, "{label}: two Load+Store draws");
++            // Clear + draw + Store stays in GMEM either way; so does a Load+Store pass past four draws.
++            assert_eq!(run(852, g, clear_store(), None, 1, false, &mut cache), (1, 0), "{label}: clear + one draw");
++            assert_eq!(run(853, g, load_store(), None, 5, false, &mut cache), (1, 0), "{label}: five draws are not small");
++            // A pass with an unbacked memoryless depth attachment is not weighed: GMEM as before.
++            assert_eq!(
++                run(
++                    854,
++                    g,
++                    load_store(),
++                    Some(mk_att(ds_memless, LoadAction::DontCare, StoreAction::DontCare)),
++                    2,
++                    false,
++                    &mut cache
++                ),
++                (1, 0),
++                "{label}: memoryless depth stays in GMEM"
++            );
++            // A framebuffer-fetch pass the encoder gave sysmem: sysmem today; with the word on GMEM when the model says so
++            // (two fetching draws read their target back twice in sysmem, more than one copy in and out of GMEM).
++            let fetch_dc = run(855, s, dc_store(), None, 2, true, &mut cache);
++            let fetch_ls = run(856, s, load_store(), None, 2, true, &mut cache);
++            assert_eq!(fetch_dc, if word { (1, 0) } else { (0, 1) }, "{label}: fetch DontCare -> Store");
++            assert_eq!(fetch_ls, if word { (1, 0) } else { (0, 1) }, "{label}: fetch Load -> Store, two draws");
++        }
++        GMEM_BW_TEST.with(|c| c.set(None));
++        // The counters moved with the word on and only then.
++        let st = crate::batch_builder::gmem_bw_stats();
++        assert!(st[1] > 0 && st[2] >= 1 && st[3] >= 1 && st[5] >= 1, "{st:?}");
++    }
++
+     #[test]
+     fn phase3_layer4_and_layer5_msaa4x_resolve_vp16_present_edr() {
+         use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index cf19d9a..27d41f1 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3704,6 +3704,24 @@ pub extern "C" fn nm_v2_get_t1_stats(out: *mut u64, cap: u32) -> i32 {
+     })
+ }
+ 
++/// P3 planner counters (lifetime), for the ObjC periodic log. Writes up to `cap` values, returns how many:
++/// [0] nm-gmem-bw on, [1] passes the bandwidth model weighed, [2] sysmem passes it sent to GMEM, [3] small GMEM passes it
++/// sent to sysmem, [4] small GMEM passes it kept in GMEM, [5] passes with an unbacked attachment it left to GMEM.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_get_p3_stats(out: *mut u64, cap: u32) -> i32 {
++    guard_ffi(|| {
++        if out.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let vals = metal_plan::gmem_bw_stats();
++        let n = vals.len().min(cap as usize);
++        for (i, v) in vals.iter().take(n).enumerate() {
++            unsafe { *out.add(i) = *v };
++        }
++        n as i32
++    })
++}
++
+ /// W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), the switch the A840 PM4
+ /// instance reads; read once here for the host mock and the W6 stats line.
+ fn binvs_strip_env() -> bool {
+-- 
+2.43.0
+

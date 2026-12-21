@@ -400,6 +400,13 @@ LICENSE-BASIS.md.
     is copied.
     Copyright (c) 2026, UniXNU contributors.
 
+42. Patch 0178 (P3-6) takes the methods of the OnePlus Pad 2 Pro Turnip patches c4a2e89, 6d66a80 and c0f4136 (yzddmr6,
+    MIT) and of UniXNU commits 3540496, 159eb82 and ed59941 (BSD-2-Clause-Patent, text below): a fetching draw's
+    read counts in the pass's bandwidth, a small pass is weighed by (sysmem + draws) * 10 > gmem * 11 + draws, and an
+    unbacked attachment is not weighed. Written fresh for the planner of the A840; GMEM and bin sizes stay those of
+    this project's chip profile; default off (nm-gmem-bw=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
