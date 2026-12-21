@@ -287,6 +287,7 @@ LRZ slot, tile formats) are those of this project's Adreno 840 profile.
 | Patch | Files | Basis |
 |---|---|---|
 | 0176 P3-8 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/{include,tests}`, `.mm`, `rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs` (SPDX MIT / crate licence MIT) | the methods of UniXNU/NativeMetal 74 ade6b0b and 73 e82098e (BSD-2-Clause-Patent) and of the Pad 2 Pro Turnip patch 0029 (MIT): a sysmem pass holds its framebuffer-fetch render-target barrier for the next reading draw's drain, a draw behind a disjoint 128-pixel-aligned scissor skips the drain, a GMEM pass with no draw goes to sysmem; written fresh, A840 only, default off (`nm-fbf-elide=1`) |
+| 0177 P3-5 | `cpp/pm4-a740/{include/pm4_a740/pm4_a740_cabi.h,src/emitter.cpp}`, `cpp/pm4-a8xx/{include,tests}`, `.mm`, `rust/native-metal-v2-ffi/src/lib.rs` (SPDX MIT / crate licence MIT) | the methods of UniXNU/NativeMetal 73 / 74 (BSD-2-Clause-Patent): LRZ tracker slots 4 to 12 and a VSC stress test; slot size, scratch size and test sizes from our A8XX layout; written fresh, A840 only, default off (`nm-lrz12=1`) |
 
 ## UniXNU/NativeMetal at f884d7ea60
 

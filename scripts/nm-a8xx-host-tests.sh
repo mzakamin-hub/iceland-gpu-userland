@@ -88,6 +88,10 @@ NATIVE_METAL_BINDLESS_SAFE=1 "$W/a8xx_perf_rules_test" bsafe-on 2>&1 | tee -a "$
 # Patch 0176 (P3-8): barrier elision on sysmem passes and the 0-draw demote, word off and on.
 "$W/a8xx_perf_rules_test" fbfe-off 2>&1 | tee -a "$log"
 NM_A840_FBF_ELIDE=1 "$W/a8xx_perf_rules_test" fbfe-on 2>&1 | tee -a "$log"
+# Patch 0177 (P3-5): the LRZ tracker with four and with twelve slots, and the host-side VSC stress.
+"$W/a8xx_perf_rules_test" lrz12-off 2>&1 | tee -a "$log"
+"$W/a8xx_perf_rules_test" lrz12-on 2>&1 | tee -a "$log"
+"$W/a8xx_perf_rules_test" vscstress 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

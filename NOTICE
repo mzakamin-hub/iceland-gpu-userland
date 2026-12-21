@@ -393,6 +393,13 @@ LICENSE-BASIS.md.
     (nm-fbf-elide=1). No text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
+41. Patch 0177 (P3-5) takes the methods of UniXNU/NativeMetal pull requests 73 and 74 (LRZ tracker 4 to 12
+    slots; the nm-a740-vsc-smoke stress tool), BSD-2-Clause-Patent (text below). Written fresh for the A840: the
+    slot size and the 8 MiB scratch come from this project's A8XX LRZ layout (a slot must hold the panel-size depth
+    target's 616256 bytes), the stress test runs the A8XX emitter on the PC only; default off (nm-lrz12=1). No text
+    is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

@@ -1,0 +1,747 @@
+From 494e2c2b9268fde1c5d94821fb700a6d1e8f7bcf Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:30:45 +0200
+Subject: [PATCH 177/179] P3-5: twelve cross-pass LRZ slots on the A840, and a
+ host-side VSC stress test (nm-lrz12, default 0)
+
+Method of UniXNU/NativeMetal PR #73 / #74 (LRZ slots 4 to 12), written fresh; the
+slot size and the scratch size come from our A840 LRZ layout, not from that
+repo.
+
+The LRZ tracker kept four slots, so a fifth depth target that is cleared and
+stored evicts the oldest one and its next LOAD pass gets no LRZ. The tracker
+now has a capacity of 12 (NM_PM4_LRZ_MAX_SLOTS) and a slot_count in use
+(NM_PM4_LRZ_DEFAULT_SLOTS, 4, when it is 0), read through nm_pm4_lrz_slots()
+in every slot loop of the emitter. The Rust side carves the slots out of the
+LRZ scratch BO with the same count.
+
+Sizing: one A840 slot must hold the two LRZ images and the fast-clear block of
+the panel depth target (3392 x 2400: 616 256 bytes; emit_sysmem_lrz_begin gives
+that pass no LRZ when slot_bytes is smaller). The A840 scratch is 4 MiB, which
+is 348 160 bytes a slot at 12 and holds six slots at most. So with the word on
+the A840 gets an 8 MiB scratch (696 320 bytes a slot, one more 4 MiB
+allocation); with the word off the scratch and the four slots are as before.
+The unit test p3_lrz12_slot_count_and_scratch_sizing pins these numbers, and
+the host mode checks that 12 slots in the old 4 MiB would drop the panel LRZ.
+
+Host tests (PC only):
+- a8xx_perf_rules_test lrz12-on / lrz12-off: the panel pass writes its LRZ in a
+  slot; six depth targets are cleared and stored, then loaded again: four slots
+  reuse four, twelve reuse all six; the p3 stats count the slots in use and the
+  passes that took a slot of index 4 or more.
+- a8xx_perf_rules_test vscstress: A840 GMEM passes from 1024 x 768 to 8192 x 8192
+  and 16384 x 2400 with a VSC BO of 0, 64 KiB, 1 MiB and 8 MiB (every emit must
+  succeed under ASan / UBSan; a binned pass has one binning pass, 5-dword bin
+  data and visibility draws; the passes the planner keeps for sysmem or without
+  enough BO are not binned), and scissors over the 8192 x 4096 pass (full, left
+  half, one tile row, a 64 x 64 corner) whose bin data count falls with the
+  scissor, the corner pass skipping the binning pass altogether.
+
+Default off: boot word nm-lrz12=1 -> NM_A840_LRZ12=1 at dylib load (the FFI reads
+that), or that env var for one process. Off, every path is the old path.
+
+Log (subsystem org.unixnu.nativemetal, at most one block every 10 s): nmv2-p3-lrz12
+lrz12= slots= high_slot_uses=.
+---
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |  12 +-
+ cpp/pm4-a740/src/emitter.cpp                  |  43 ++--
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   7 +-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 210 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  16 ++
+ rust/native-metal-v2-ffi/src/lib.rs           |  86 ++++++-
+ 6 files changed, 341 insertions(+), 33 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 957d689..9f48c40 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -26,7 +26,10 @@ extern "C" {
+  * any kernel that does not advertise it: the full final close is emitted. */
+ #define NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE (1u << 2)
+ 
+-#define NM_PM4_LRZ_MAX_SLOTS 4u
++/* NmPm4LrzTracker.slots capacity. The slots in use are NmPm4LrzTracker.slot_count (P3-5 nm-lrz12: 12 on the Adreno 840 with the
++ * word on, in an 8 MiB scratch; NM_PM4_LRZ_DEFAULT_SLOTS, 4, in every other case and when slot_count is 0). */
++#define NM_PM4_LRZ_MAX_SLOTS 12u
++#define NM_PM4_LRZ_DEFAULT_SLOTS 4u
+ #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
+ 
+ typedef struct NmPm4LrzSlot {
+@@ -48,9 +51,16 @@ typedef struct NmPm4LrzTracker {
+     uint64_t seq;
+     uint32_t slot_bytes; /* per-slot byte capacity (e.g. 512 KiB inside 2 MiB lrz_scratch_bo) */
+     uint32_t flags;      /* bitmask of NM_PM4_LRZ_TRACKER_FLAG_* */
++    uint32_t slot_count; /* slots in use, 1..NM_PM4_LRZ_MAX_SLOTS; 0 (or out of range) = NM_PM4_LRZ_DEFAULT_SLOTS */
++    uint32_t reserved;
+     NmPm4LrzSlot slots[NM_PM4_LRZ_MAX_SLOTS];
+ } NmPm4LrzTracker;
+ 
++static inline uint32_t nm_pm4_lrz_slots(const NmPm4LrzTracker *t) {
++    const uint32_t n = t ? t->slot_count : 0u;
++    return (n == 0u || n > NM_PM4_LRZ_MAX_SLOTS) ? NM_PM4_LRZ_DEFAULT_SLOTS : n;
++}
++
+ typedef struct NmPm4EmitConfig {
+     uint32_t max_dwords_per_ib;
+     uint32_t max_bo_refs_per_ib;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index a3d0855..a6674af 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -161,6 +161,13 @@ std::atomic<uint64_t> g_pm4_gmem_emitted{0};
+ std::atomic<uint64_t> g_pm4_sysmem_emitted{0};
+ std::atomic<uint64_t> g_pm4_a740_high_tile_demoted{0};
+ std::atomic<uint64_t> g_pm4_msaa_gmem_emitted{0};
++// P3-5 nm-lrz12 (read by nm_pm4_a8xx_get_p3_stats): the LRZ tracker slots in use by the last emit config that carried a tracker,
++// and the LRZ passes that took a slot of index 4 or more (the slots only the word adds).
++std::atomic<uint32_t> g_pm4_p3_lrz_active{0};
++std::atomic<uint64_t> g_pm4_p3_lrz_high{0};
++inline void p3_lrz_note_slot(int32_t slot) {
++    if (slot >= static_cast<int32_t>(NM_PM4_LRZ_DEFAULT_SLOTS)) g_pm4_p3_lrz_high.fetch_add(1u, std::memory_order_relaxed);
++}
+ #if NM_PM4_GEN8
+ // Adreno 840 small-pass rule (see the early pass-mode block in emit_batch_impl): passes it sent to sysmem.
+ std::atomic<uint64_t> g_pm4_a840_small_sysmem{0};
+@@ -1543,7 +1550,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     };
+     auto invalidate_lrz_va = [&](uint64_t va) {
+         if (!limits.lrz_tracker || va == 0ULL) return;
+-        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++        for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+             if (limits.lrz_tracker->slots[si].valid && limits.lrz_tracker->slots[si].depth_va == va) {
+                 limits.lrz_tracker->slots[si].valid = 0u;
+             }
+@@ -1558,7 +1565,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             if (rd.visibility.gpu_access_mask != 0u && (rd.visibility.gpu_access_mask & 2u) == 0u) continue;
+             const uint64_t lo = rd.gpu_addr.va;
+             const uint64_t hi = lo + rd.gpu_addr.size_bytes;
+-            for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++            for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                 const uint64_t dva = limits.lrz_tracker->slots[si].depth_va;
+                 if (limits.lrz_tracker->slots[si].valid && dva >= lo && dva < hi) {
+                     limits.lrz_tracker->slots[si].valid = 0u;
+@@ -3465,7 +3472,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             } else if (ds.load_action == NM_LOAD_ACTION_LOAD &&
+                                        !sDisableCrossPassLrzGmem &&
+                                        (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
+-                                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                     const auto &s = limits.lrz_tracker->slots[si];
+                                     if (s.valid && s.depth_va == ds.va &&
+                                         s.width == rp.render_width && s.height == rp.render_height &&
+@@ -5054,14 +5061,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 const auto &ds = rp.depth_stencil;
+                                 if (!gmem_lrz_is_reuse) {
+                                     int32_t chosen = -1;
+-                                    for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                    for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                         if (limits.lrz_tracker->slots[si].depth_va == ds.va) {
+                                             chosen = static_cast<int32_t>(si);
+                                             break;
+                                         }
+                                     }
+                                     if (chosen < 0) {
+-                                        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                        for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                             if (!limits.lrz_tracker->slots[si].valid) {
+                                                 chosen = static_cast<int32_t>(si);
+                                                 break;
+@@ -5070,7 +5077,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     }
+                                     if (chosen < 0) {
+                                         uint64_t best_seq = UINT64_MAX;
+-                                        for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                        for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                             if (limits.lrz_tracker->slots[si].last_use_seq < best_seq) {
+                                                 best_seq = limits.lrz_tracker->slots[si].last_use_seq;
+                                                 chosen = static_cast<int32_t>(si);
+@@ -5078,6 +5085,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         }
+                                     }
+                                     auto &slot = limits.lrz_tracker->slots[chosen];
++                                    p3_lrz_note_slot(chosen);
+                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                                limits.lrz_tracker->slot_bytes, rp,
+                                                                gmem_lrz_state, false, 0u);
+@@ -5104,7 +5112,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         invalidate_lrz_va(ds.va);
+                                     }
+                                 } else if (gmem_lrz_reuse_slot >= 0 &&
+-                                           gmem_lrz_reuse_slot < static_cast<int32_t>(NM_PM4_LRZ_MAX_SLOTS)) {
++                                           gmem_lrz_reuse_slot < static_cast<int32_t>(nm_pm4_lrz_slots(limits.lrz_tracker))) {
+                                     auto &slot = limits.lrz_tracker->slots[gmem_lrz_reuse_slot];
+                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                                limits.lrz_tracker->slot_bytes, rp,
+@@ -5258,7 +5266,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 st = emit_sysmem_lrz_end(writer, gmem_lrz_state);
+                                 if (st != NM_EMIT_OK) return st;
+                                 if (limits.lrz_tracker && gmem_lrz_slot >= 0 &&
+-                                    gmem_lrz_slot < static_cast<int32_t>(NM_PM4_LRZ_MAX_SLOTS)) {
++                                    gmem_lrz_slot < static_cast<int32_t>(nm_pm4_lrz_slots(limits.lrz_tracker))) {
+                                     auto &slot = limits.lrz_tracker->slots[gmem_lrz_slot];
+                                     if (keep_next && lrz_remained_valid) {
+                                         slot.valid = 1u;
+@@ -5625,14 +5633,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const auto &ds = rp.depth_stencil;
+                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+                                 int32_t chosen = -1;
+-                                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                     if (limits.lrz_tracker->slots[si].depth_va == ds.va) {
+                                         chosen = static_cast<int32_t>(si);
+                                         break;
+                                     }
+                                 }
+                                 if (chosen < 0) {
+-                                    for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                    for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                         if (!limits.lrz_tracker->slots[si].valid) {
+                                             chosen = static_cast<int32_t>(si);
+                                             break;
+@@ -5641,7 +5649,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                                 if (chosen < 0) {
+                                     uint64_t best_seq = UINT64_MAX;
+-                                    for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                    for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                         if (limits.lrz_tracker->slots[si].last_use_seq < best_seq) {
+                                             best_seq = limits.lrz_tracker->slots[si].last_use_seq;
+                                             chosen = static_cast<int32_t>(si);
+@@ -5649,6 +5657,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     }
+                                 }
+                                 auto &slot = limits.lrz_tracker->slots[chosen];
++                                p3_lrz_note_slot(chosen);
+                                 st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                            limits.lrz_tracker->slot_bytes, rp,
+                                                            cur_pass_state.lrz, false, 0u);
+@@ -5676,7 +5685,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                        !sDisableCrossPassLrz &&
+                                        (limits.lrz_tracker->flags & NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS) == 0u) {
+                                 int32_t found = -1;
+-                                for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
++                                for (uint32_t si = 0u; si < nm_pm4_lrz_slots(limits.lrz_tracker); ++si) {
+                                     const auto &s = limits.lrz_tracker->slots[si];
+                                     if (s.valid && s.depth_va == ds.va &&
+                                         s.width == rp.render_width && s.height == rp.render_height &&
+@@ -5687,6 +5696,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                                 if (found >= 0) {
+                                     auto &slot = limits.lrz_tracker->slots[found];
++                                    p3_lrz_note_slot(found);
+                                     st = emit_sysmem_lrz_begin(writer, slot.lrz_buf_va,
+                                                                limits.lrz_tracker->slot_bytes, rp,
+                                                                cur_pass_state.lrz, true,
+@@ -5827,7 +5837,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     st = emit_sysmem_lrz_end(writer, cur_pass_state.lrz);
+                     if (st != NM_EMIT_OK) return st;
+                     if (limits.lrz_tracker && slot_idx >= 0 &&
+-                        slot_idx < static_cast<int32_t>(NM_PM4_LRZ_MAX_SLOTS)) {
++                        slot_idx < static_cast<int32_t>(nm_pm4_lrz_slots(limits.lrz_tracker))) {
+                         auto &slot = limits.lrz_tracker->slots[slot_idx];
+                         if (keep_next && cur_pass_state.lrz.valid) {
+                             slot.valid = 1u;
+@@ -8672,6 +8682,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+             limits.lrz_scratch_va = config->lrz_scratch_va;
+             limits.lrz_scratch_bytes = config->lrz_scratch_bytes;
+             limits.lrz_tracker = config->lrz_tracker;
++            if (limits.lrz_tracker) {
++                nm::pm4::g_pm4_p3_lrz_active.store(nm_pm4_lrz_slots(limits.lrz_tracker), std::memory_order_relaxed);
++            }
+             limits.vsc_bo_va = config->vsc_bo_va;
+             limits.vsc_bo_bytes = config->vsc_bo_bytes;
+             limits.border_table_va = config->border_table_va;
+@@ -9130,6 +9143,10 @@ void nm_pm4_a8xx_get_p3_stats(NmPm4P3Stats *out_stats) {
+     out_stats->zdd_clear = nm::pm4::g_pm4_p3_zdd_clear.load(std::memory_order_relaxed);
+     out_stats->zdd_empty = nm::pm4::g_pm4_p3_zdd_empty.load(std::memory_order_relaxed);
+     out_stats->zdd_tiles = nm::pm4::g_pm4_p3_zdd_tiles.load(std::memory_order_relaxed);
++    const uint32_t lrz_slots = nm::pm4::g_pm4_p3_lrz_active.load(std::memory_order_relaxed);
++    out_stats->lrz_slots_active = lrz_slots;
++    out_stats->lrz12_enabled = (lrz_slots > NM_PM4_LRZ_DEFAULT_SLOTS) ? 1u : 0u;
++    out_stats->lrz_high_slot_uses = nm::pm4::g_pm4_p3_lrz_high.load(std::memory_order_relaxed);
+ }
+ 
+ void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats) {
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 5e653c1..29a4301 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -169,9 +169,10 @@ void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats);
+  * fbfe_deferred: render-encoder fb-fetch barriers a sysmem pass held back; fbfe_elided: of those, taken over by the
+  * drain of a reading draw; fbfe_dropped: of those, never followed by a reading draw; fbfe_disjoint: reading-draw drains
+  * skipped for a disjoint scissor. zdd_clear / zdd_empty: 0-draw GMEM passes emitted in sysmem (a clear among them, or
+- * load/store only); zdd_tiles: the active tiles whose load and store that saved. lrz12_enabled: NM_A840_LRZ12=1;
+- * lrz_slots_active: LRZ tracker slots in use (4 or NM_PM4_LRZ_ACTIVE_12); lrz_high_slot_uses: LRZ passes that
+- * took a slot index of 4 or more. Lifetime counters, never reset. */
++ * load/store only); zdd_tiles: the active tiles whose load and store that saved. lrz12_enabled: 1 when the
++ * tracker of the last emit config had more than NM_PM4_LRZ_DEFAULT_SLOTS slots in use (NM_A840_LRZ12=1, boot word nm-lrz12=1);
++ * lrz_slots_active: the LRZ tracker slots in use (4, or 12 with the word); lrz_high_slot_uses: LRZ passes that took a
++ * slot index of 4 or more. Lifetime counters, never reset. */
+ typedef struct NmPm4P3Stats {
+     uint32_t fbfe_enabled;
+     uint32_t lrz12_enabled;
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index ac316d5..dd48b32 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -327,6 +327,7 @@ struct Pass {
+     uint32_t depth_compare_after_first = 0;   // when set, draws after the first test with this compare func
+     bool fb_fetch = false;                    // pipeline reads colour attachment 0 (fs_flags mask bit 0; NM-P4 cases)
+     uint32_t samples = 1;                     // pass sample count (NM-P4 MSAA case)
++    uint64_t depth_va = 0;                    // depth target VA when it differs from kDepthVa (P3-5 LRZ slot cases)
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+@@ -347,6 +348,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     if (k.fb_fetch) p.pl.fs_flags |= (1u << 8); // fb-fetch mask: pipeline reads attachment 0
+     if (k.samples > 1u) p.pl.sample_count = k.samples;
+     const uint32_t tw = k.tw ? k.tw : k.w, th = k.th ? k.th : k.h;
++    const uint64_t depth_va = k.depth_va ? k.depth_va : kDepthVa;
+     uint32_t stride = tw * 4u;
+     uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
+     uint64_t layer_bytes = color_bytes;
+@@ -374,13 +376,13 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     if (k.depth) {
+         if (k.depth_ubwc) {
+             CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, k.samples, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
+-            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, du.total_bo_bytes, depth_fmt, tw, th,
++            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, depth_va, du.total_bo_bytes, depth_fmt, tw, th,
+                                     du.pixel_pitch));
+             ress.back().layout = NM_LAYOUT_UBWC_4;
+             ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
+         } else {
+             CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, k.samples, 1, &dl) == NM_EMIT_OK, "depth layout");
+-            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, depth_fmt, tw, th,
++            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, depth_va, dl.total_bo_bytes, depth_fmt, tw, th,
+                                     dl.pixel_pitch));
+             ress.back().layout = NM_LAYOUT_TILED_6_3;
+         }
+@@ -414,7 +416,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     if (k.samples > 1u) rp.colors[0].sample_count = k.samples;
+     if (k.depth) {
+         rp.has_depth_stencil = 1;
+-        rp.depth_stencil.va = kDepthVa;
++        rp.depth_stencil.va = depth_va;
+         rp.depth_stencil.size_bytes = k.depth_ubwc ? du.total_bo_bytes : dl.total_bo_bytes;
+         rp.depth_stencil.width = tw;
+         rp.depth_stencil.height = th;
+@@ -478,7 +480,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         c.inline_args[1] = 1;
+         cmds.push_back(c);
+         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+-        if (k.depth) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
++        if (k.depth) rels.push_back(NmRelocEntry{0, 1, 0, depth_va, 2, 0});
+     }
+     {
+         NmCommandRecord c{};
+@@ -575,9 +577,10 @@ NmPm4EmitConfig live_cfg(uint32_t chip) {
+ struct LrzScratch {
+     uint32_t bytes;
+     NmPm4LrzTracker tracker{};
+-    explicit LrzScratch(uint32_t scratch_bytes) : bytes(scratch_bytes) {
+-        tracker.slot_bytes = (bytes / NM_PM4_LRZ_MAX_SLOTS) & ~0xFFFu;
+-        for (uint32_t i = 0; i < NM_PM4_LRZ_MAX_SLOTS; ++i) {
++    explicit LrzScratch(uint32_t scratch_bytes, uint32_t slots = NM_PM4_LRZ_DEFAULT_SLOTS) : bytes(scratch_bytes) {
++        tracker.slot_count = slots;
++        tracker.slot_bytes = (bytes / slots) & ~0xFFFu;
++        for (uint32_t i = 0; i < slots; ++i) {
+             tracker.slots[i].lrz_buf_va = kLrzVa + static_cast<uint64_t>(i) * tracker.slot_bytes;
+         }
+     }
+@@ -3993,6 +3996,173 @@ void test_bindless_safe(bool on) {
+                 static_cast<unsigned long long>(b1.bindless_restores - b0.bindless_restores));
+ }
+ 
++// P3-5 nm-lrz12 (UniXNU/NativeMetal LRZ 4 to 12 slots, method; NM_A840_LRZ12=1, boot word nm-lrz12=1 makes the FFI carve twelve
++// slots out of an 8 MiB scratch; default four out of 4 MiB). The mode only picks which tracker the test builds (the emitter
++// reads the tracker, not the word): lrz12-on 12 slots in 8 MiB, lrz12-off 4 slots in 4 MiB, the live configs of the two cases.
++// Sizing: the panel-size depth pass (3392 x 2400, 616 256 bytes of LRZ images and fast-clear block) must still get its LRZ in
++// a slot; 12 slots cut out of the old 4 MiB (348 160 bytes each) would not, which is why the word also grows the scratch.
++// Reuse: six depth targets are cleared and stored, then loaded again in the same order; the LOAD pass of a target whose slot
++// was recycled gets no LRZ. Four slots keep the last four, twelve keep all six.
++void test_lrz12(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const uint32_t slots = on ? NM_PM4_LRZ_MAX_SLOTS : NM_PM4_LRZ_DEFAULT_SLOTS;
++    const uint32_t bytes = on ? (8u << 20) : (4u << 20);
++    CHECK(slots == (on ? 12u : 4u), "slots %u", slots);
++    {
++        LrzScratch lrz(bytes, slots);
++        CHECK(lrz.tracker.slot_bytes >= 616256u, "%s: a slot is %u bytes, the panel depth target needs 616256", on ? "on" : "off",
++              lrz.tracker.slot_bytes);
++        Pass p{NM_RENDER_MODE_SYSMEM, 3392, 2400, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p), &words, &lrz);
++        const LrzStream s(words);
++        CHECK(st == NM_EMIT_OK && s.clears == 1u && s.has_image(kLrzVa, 0x0011d005u, 97280u, 291840u) && lrz.tracker.slots[0].valid == 1u,
++              "panel depth pass with %u slots in %u MiB: rc=%d clears=%u valid=%u", slots, bytes >> 20, static_cast<int>(st), s.clears,
++              lrz.tracker.slots[0].valid);
++        std::printf("%-34s %u slots in %u MiB (%u bytes each): LRZ image written, clears=%u\n", "A840 panel depth pass", slots,
++                    bytes >> 20, lrz.tracker.slot_bytes, s.clears);
++    }
++    if (on) {
++        // The reason for the 8 MiB: 12 slots in the old 4 MiB give the panel pass no LRZ at all.
++        LrzScratch small(4u << 20, 12u);
++        Pass p{NM_RENDER_MODE_SYSMEM, 3392, 2400, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        std::vector<uint32_t> words, plain;
++        const NmEmitStatus a = emit(kA840, true, make_batch(p), &words, &small);
++        const NmEmitStatus b = emit(kA840, true, make_batch(p), &plain);
++        CHECK(a == NM_EMIT_OK && b == NM_EMIT_OK && words == plain && small.tracker.slots[0].valid == 0u,
++              "12 slots in 4 MiB (%u bytes each): the panel pass keeps the stream without LRZ", small.tracker.slot_bytes);
++    }
++    LrzScratch lrz(bytes, slots);
++    NmPm4P3Stats a0{};
++    nm_pm4_a8xx_get_p3_stats(&a0);
++    constexpr uint32_t kTargets = 6u;
++    for (uint32_t i = 0; i < kTargets; ++i) {
++        Pass p{NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        p.depth_va = 0x0000000140000000ULL + static_cast<uint64_t>(i) * 0x02000000ULL;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p), nullptr, &lrz);
++        CHECK(st == NM_EMIT_OK, "clear pass %u rc=%d [%s]", i, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++    }
++    unsigned hits = 0u;
++    for (uint32_t i = 0; i < kTargets; ++i) {
++        Pass p{NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_LOAD, false, true};
++        p.depth_load = true;
++        p.depth_va = 0x0000000140000000ULL + static_cast<uint64_t>(i) * 0x02000000ULL;
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p), &words, &lrz);
++        const LrzStream s(words);
++        const bool hit = st == NM_EMIT_OK && s.clears == 0u && s.wrote_bits(kRegLrzCntl, A8XX_GRAS_LRZ_CNTL_ENABLE);
++        hits += hit ? 1u : 0u;
++        CHECK(st == NM_EMIT_OK, "load pass %u rc=%d", i, static_cast<int>(st));
++    }
++    NmPm4P3Stats a1{};
++    nm_pm4_a8xx_get_p3_stats(&a1);
++    CHECK(hits == (on ? kTargets : 4u), "%s: %u of %u loads reused their LRZ, want %u", on ? "12 slots" : "4 slots", hits, kTargets,
++          on ? kTargets : 4u);
++    CHECK(a1.lrz_slots_active == slots && a1.lrz12_enabled == (on ? 1u : 0u), "p3 stats: slots_active=%u lrz12=%u", a1.lrz_slots_active,
++          a1.lrz12_enabled);
++    CHECK(on ? (a1.lrz_high_slot_uses > a0.lrz_high_slot_uses) : (a1.lrz_high_slot_uses == a0.lrz_high_slot_uses),
++          "p3 stats: high_slot_uses %llu -> %llu", static_cast<unsigned long long>(a0.lrz_high_slot_uses),
++          static_cast<unsigned long long>(a1.lrz_high_slot_uses));
++    std::printf("%-34s %u slots: %u of %u loads reused their LRZ, slots_active=%u high_slot_uses+%llu\n", "A840 LRZ reuse over 6 targets",
++                slots, hits, kTargets, a1.lrz_slots_active,
++                static_cast<unsigned long long>(a1.lrz_high_slot_uses - a0.lrz_high_slot_uses));
++}
++
++// P3-5 VSC stress (host only; method: nm-a740-vsc-smoke T1-T15 of PR #73, retargeted to the A8XX instance; nothing is run on a
++// GPU). GMEM passes of the A840 from 1024 x 768 up to 8192 x 8192, 20 draws each, with a VSC BO of 0, 64 KiB, 1 MiB and 8 MiB,
++// and scissored (a corner, one tile row, the left half) over the 8192 x 4096 pass for the empty-tile skip: every emit must
++// succeed under ASan / UBSan; a pass that bins has one binning pass, only USE_VISIBILITY draws, only 5-dword bin data and at
++// least two of them; a pass that does not bin has no binning pass or bin data; a pass whose scissor misses most tiles bins fewer
++// tiles than the unscissored one.
++void test_vsc_stress() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const uint32_t G = NM_RENDER_MODE_GMEM;
++    struct Sz {
++        const char *name;
++        uint32_t w, h;
++    };
++    const Sz sizes[] = {{"1024x768", 1024, 768},   {"3392x2400", 3392, 2400}, {"6784x4800", 6784, 4800},
++                        {"8192x4096", 8192, 4096}, {"8192x8192", 8192, 8192},  {"16384x2400", 16384, 2400}};
++    const uint32_t bos[] = {0u, 64u << 10, 1u << 20, 8u << 20};
++    unsigned binned = 0u, unbinned = 0u;
++    uint64_t prev_bins_8m = 0u;
++    for (const auto &z : sizes) {
++        uint64_t bins_8m = 0u;
++        for (const uint32_t bo : bos) {
++            Pass p{G, z.w, z.h, 20, NM_LOAD_ACTION_LOAD};
++            const std::vector<uint8_t> batch = make_batch(p, true);
++            NmPm4EmitConfig cfg = live_cfg(kA840);
++            if (bo != 0u) {
++                cfg.vsc_bo_va = kVscVa;
++                cfg.vsc_bo_bytes = bo;
++            }
++            nm_pm4_a8xx_reset_pass_emit_stats();
++            NmPm4SegmentedResult r{};
++            const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++            CHECK(st == NM_EMIT_OK && r.words && r.word_count > 0u, "%s bo=%u: emit rc=%d [%s]", z.name, bo, static_cast<int>(st),
++                  nm_pm4_a8xx_last_error_detail());
++            if (st != NM_EMIT_OK) continue;
++            std::vector<uint32_t> ib1(r.words, r.words + r.word_count), ib2;
++            if (r.ib2_words && r.ib2_word_count > 0u) ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++            nm_pm4_a8xx_result_free(&r);
++            NmPm4PassEmitStats ps{};
++            nm_pm4_a8xx_get_pass_emit_stats(&ps);
++            const VscScan s(ib1, ib2);
++            const bool bins = s.bin_start != 0u;
++            if (bins) {
++                CHECK(s.bin_start == 1u && s.bin_end == 1u && s.bin_data5_other == 0u && s.bin_data5_4 == 0u && s.bin_data5_5 >= 2u &&
++                          s.draw_not_use == 0u && s.draw_use > 0u && bo != 0u && ps.gmem_emitted == 1u,
++                      "%s bo=%u: binning start=%u end=%u data5(5)=%u data5(4)=%u other=%u draws use=%u other=%u", z.name, bo,
++                      s.bin_start, s.bin_end, s.bin_data5_5, s.bin_data5_4, s.bin_data5_other, s.draw_use, s.draw_not_use);
++                ++binned;
++            } else {
++                CHECK(s.bin_end == 0u && s.bin_data5_5 == 0u && s.bin_data5_4 == 0u,
++                      "%s bo=%u: no binning pass, yet end=%u data5=%u/%u", z.name, bo, s.bin_end, s.bin_data5_5, s.bin_data5_4);
++                ++unbinned;
++            }
++            if (bo == (8u << 20)) bins_8m = s.bin_data5_5;
++            std::printf("%-12s vsc bo %8u: %s gmem=%llu sysmem=%llu ib1=%zu ib2=%zu bin_data5=%u draws_use=%u\n", z.name, bo,
++                        bins ? "binned    " : "not binned", static_cast<unsigned long long>(ps.gmem_emitted),
++                        static_cast<unsigned long long>(ps.sysmem_emitted), ib1.size(), ib2.size(), s.bin_data5_5, s.draw_use);
++        }
++        (void)prev_bins_8m;
++        prev_bins_8m = bins_8m;
++    }
++    CHECK(binned > 0u, "no case binned (%u unbinned)", unbinned);
++    // Empty-tile skip: the 8192 x 4096 pass with its scissor over part of the tiles only.
++    struct Sc {
++        const char *name;
++        ScissorRect r;
++    };
++    const Sc scs[] = {{"full", {0u, 0u, 8192u, 4096u}},     {"left half", {0u, 0u, 4096u, 4096u}},
++                      {"one tile row", {0u, 0u, 8192u, 256u}}, {"corner 64x64", {0u, 0u, 64u, 64u}}};
++    uint32_t prev = UINT32_MAX;
++    for (const auto &sc : scs) {
++        Pass p{G, 8192, 4096, 20, NM_LOAD_ACTION_LOAD};
++        const std::vector<uint8_t> batch = make_batch(p, true, &sc.r);
++        NmPm4EmitConfig cfg = live_cfg(kA840);
++        cfg.vsc_bo_va = kVscVa;
++        cfg.vsc_bo_bytes = 8u << 20;
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words, "scissor %s: emit rc=%d [%s]", sc.name, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        if (st != NM_EMIT_OK) continue;
++        std::vector<uint32_t> ib1(r.words, r.words + r.word_count), ib2;
++        if (r.ib2_words && r.ib2_word_count > 0u) ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++        nm_pm4_a8xx_result_free(&r);
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        const VscScan s(ib1, ib2);
++        const uint32_t bins = s.bin_data5_5;
++        CHECK(bins <= prev, "scissor %s: %u bin data packets, more than the larger scissor's %u", sc.name, bins, prev);
++        prev = bins;
++        std::printf("%-12s scissor 8192x4096: gmem=%llu sysmem=%llu bin_start=%u bin_data5=%u draws_use=%u\n", sc.name,
++                    static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted), s.bin_start,
++                    bins, s.draw_use);
++    }
++}
++
+ // P3-8 nm-fbf-elide (NM_A840_FBF_ELIDE=1, boot word nm-fbf-elide=1; default off). A 1536 x 256 sysmem pass whose pipeline
+ // reads colour attachment 0 (framebuffer fetch), `rects.size()` draws each behind its own scissor; a render-encoder
+ // barrier (tagged inline_args[3] = 1 when `tag`, else the untagged general one) after draw `barrier_after` (-1: none).
+@@ -4229,7 +4399,7 @@ void test_fbf_elide(bool on) {
+ }
+ 
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"fbfe-on", "fbfe-off", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++    static const char *const kModes[] = {"lrz12-on", "lrz12-off", "vscstress", "fbfe-on", "fbfe-off", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+@@ -4246,7 +4416,7 @@ int main(int argc, char **argv) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|fbfe-on|fbfe-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|fbfe-on|fbfe-off|lrz12-on|lrz12-off|vscstress [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4564,6 +4734,28 @@ int main(int argc, char **argv) {
+                              : "old stream, output masks stay on, counters unchanged");
+         return 0;
+     }
++    // P3-5: lrz12-on / lrz12-off (the tracker the test builds is the live config of each case) and vscstress (host-side VSC stress).
++    const bool lrz12_on = std::strcmp(argv[1], "lrz12-on") == 0;
++    if (lrz12_on || std::strcmp(argv[1], "lrz12-off") == 0) {
++        test_lrz12(lrz12_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: LRZ tracker slots %s: %s\n", argv[1],
++                    lrz12_on ? "12 slots in 8 MiB hold the panel depth target and keep the LRZ of six targets across passes"
++                             : "4 slots in 4 MiB, the last four of six targets keep their LRZ");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "vscstress") == 0) {
++        test_vsc_stress();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: A840 VSC stress: every size / VSC BO size emits, binned passes are well formed, scissors skip empty tiles\n");
++        return 0;
++    }
+     // P3-8: fbfe-on / fbfe-off (the caller sets NM_A840_FBF_ELIDE=1 for fbfe-on; read once per process).
+     const bool fbfe_on = std::strcmp(argv[1], "fbfe-on") == 0;
+     if (fbfe_on || std::strcmp(argv[1], "fbfe-off") == 0) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0b8ee94..fda9ebe 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3975,6 +3975,14 @@ __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
+     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
+         setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+ }
++// P3-5 nm-lrz12 (UniXNU/NativeMetal PR #73 / #74, LRZ 4 to 12 slots, method; the slot count and the scratch size come from our A840
++// LRZ layout, see lrz_scratch_bytes_for_slots in the FFI): twelve cross-pass LRZ slots for the A840 in an 8 MiB scratch instead of
++// four in 4 MiB, so more depth targets keep their LRZ from one pass to the next. Default off: boot word nm-lrz12=1 ->
++// NM_A840_LRZ12=1 at dylib load (the FFI reads that), or that env var for one process. Off: four slots, the old scratch.
++__attribute__((constructor)) static void nm_v2_lrz12_bridge(void) {
++    if (getenv("NM_A840_LRZ12") == nullptr && nm_v2_boot_word_present("nm-lrz12=1"))
++        setenv("NM_A840_LRZ12", "1", 0);
++}
+ // P3-8 nm-fbf-elide (NM-F180 / NM-F181 / NM-F094, methods of UniXNU/NativeMetal PR #73 / #74 and Pad 2 Pro Turnip 0029; written
+ // fresh, values from our A840 pass state). The A840 sysmem passes' fragment -> fragment render-target barriers are tagged
+ // (flush flavour 5 of nm_v2_batch_barrier: the general barrier of 0039 plus a mark) and the emitter holds them back for the
+@@ -9004,6 +9012,14 @@ nmv2_ios_root_unlocked:
+                                            (unsigned long long)p3s.zdd_clear, (unsigned long long)p3s.zdd_empty,
+                                            (unsigned long long)p3s.zdd_tiles);
+                                 }
++                                // P3-5 nm-lrz12 (A840 only): slots = LRZ tracker slots in use (4, or 12 with the word), high_slot_uses =
++                                // LRZ passes that took a slot of index 4 or more.
++                                if (statsGen8) {
++                                    NmPm4P3Stats p3l{};
++                                    nm_pm4_a8xx_get_p3_stats(&p3l);
++                                    os_log(nm_v2_os_log(), "nmv2-p3-lrz12 lrz12=%u slots=%u high_slot_uses=%llu",
++                                           p3l.lrz12_enabled, p3l.lrz_slots_active, (unsigned long long)p3l.lrz_high_slot_uses);
++                                }
+                                 // P3 next
+                             }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 207f3b3..cf19d9a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -111,7 +111,7 @@ const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
+ const NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE: u32 = 1 << 2;
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+-const NM_PM4_LRZ_MAX_SLOTS: usize = 4;
++const NM_PM4_LRZ_MAX_SLOTS: usize = 12;
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ #[repr(C)]
+@@ -138,6 +138,8 @@ struct NmPm4LrzTracker {
+     seq: u64,
+     slot_bytes: u32,
+     flags: u32,
++    slot_count: u32,
++    reserved: u32,
+     slots: [NmPm4LrzSlot; NM_PM4_LRZ_MAX_SLOTS],
+ }
+ 
+@@ -326,6 +328,44 @@ pub fn pm4_lrz_for_chip(chip_id: u32) -> bool {
+     pm4_route_for_chip(chip_id) == Pm4Route::A7xx || chip_id == native_metal_schema::ADRENO840_CHIP_ID
+ }
+ 
++/// P3-5 (nm-lrz12): the tracker slots in use. 4 as always; 12 on the Adreno 840 with `NM_A840_LRZ12=1` (boot word nm-lrz12=1,
++/// bridged in the ObjC runtime). Method of UniXNU/NativeMetal PR #73 / #74 (4 to 12 LRZ slots, "slot count for the A840 by
++/// test"); the number comes from our A840 LRZ layout, see `lrz_scratch_bytes_for_slots`.
++pub const LRZ_SLOTS_DEFAULT: usize = 4;
++pub const LRZ_SLOTS_12: usize = 12;
++
++#[must_use]
++pub fn lrz_slot_count_for_chip_value(chip_id: u32, word: Option<&str>) -> usize {
++    if chip_id == native_metal_schema::ADRENO840_CHIP_ID && word == Some("1") {
++        LRZ_SLOTS_12
++    } else {
++        LRZ_SLOTS_DEFAULT
++    }
++}
++
++#[must_use]
++#[cfg_attr(any(not(target_os = "macos"), feature = "host-mock"), allow(dead_code))]
++fn lrz_slot_count_for_chip(chip_id: u32) -> usize {
++    static WORD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++    let w = WORD.get_or_init(|| std::env::var("NM_A840_LRZ12").ok());
++    lrz_slot_count_for_chip_value(chip_id, w.as_deref())
++}
++
++/// The LRZ scratch BO for `slots` tracker slots. With the default 4 slots it is `lrz_scratch_bytes_for_chip` (4 MiB on the
++/// A840). 12 slots need 8 MiB there: a slot must hold the two LRZ images of the panel-size depth target and the fast-clear
++/// block, 616 256 bytes (emit_sysmem_lrz_begin, Mesa fdl6_lrz_layout_init<A8XX> for 3392 x 2400), and 8 MiB / 12 rounded
++/// down to 4 KiB is 696 320; 4 MiB / 12 is 348 160, too small (the pass would get no LRZ), and the largest count the
++/// existing 4 MiB holds is 6 (699 050 -> 696 320 per slot).
++#[must_use]
++#[cfg_attr(any(not(target_os = "macos"), feature = "host-mock"), allow(dead_code))]
++pub fn lrz_scratch_bytes_for_slots(chip_id: u32, slots: usize) -> u64 {
++    if chip_id == native_metal_schema::ADRENO840_CHIP_ID && slots > LRZ_SLOTS_DEFAULT {
++        8 * 1024 * 1024
++    } else {
++        lrz_scratch_bytes_for_chip(chip_id)
++    }
++}
++
+ /// Size of the LRZ scratch BO; a quarter of it is one tracker slot (the two LRZ images of one depth target and
+ /// their fast-clear block). 2 MiB upstream. The Adreno 840 gets 4 MiB: a depth target of 3392 x 2400 (the
+ /// OnePlus Pad 4 panel) needs 616 256 bytes in that chip's layout, more than a 512 KiB slot.
+@@ -9495,7 +9535,7 @@ fn batch_commit_impl(
+                             }
+                             g.lrz_last_used = None;
+                         }
+-                        let scratch_bytes = lrz_scratch_bytes_for_chip(d.chip_id);
++                        let scratch_bytes = lrz_scratch_bytes_for_slots(d.chip_id, lrz_slot_count_for_chip(d.chip_id));
+                         let req = ResourceAllocRequest {
+                             kind: ResourceKind::Buffer as u16,
+                             size_bytes: scratch_bytes,
+@@ -9781,18 +9821,24 @@ fn batch_commit_impl(
+                 if lrz_reset_tracker {
+                     **tr = NmPm4LrzTracker::default();
+                 }
+-                if lrz_scratch_va != 0 && lrz_scratch_bytes >= (NM_PM4_LRZ_MAX_SLOTS as u32) * 0x2000 {
+-                    let slot_bytes = (lrz_scratch_bytes / (NM_PM4_LRZ_MAX_SLOTS as u32)) & !0xFFF;
+-                    if tr.slot_bytes != slot_bytes || tr.slots[0].lrz_buf_va != lrz_scratch_va {
++                // P3-5: the slots in use (4, or 12 with nm-lrz12 on the A840 in its 8 MiB scratch).
++                let n_slots = lrz_slot_count_for_chip(d.chip_id).min(NM_PM4_LRZ_MAX_SLOTS);
++                if lrz_scratch_va != 0 && lrz_scratch_bytes >= (n_slots as u32) * 0x2000 {
++                    let slot_bytes = (lrz_scratch_bytes / (n_slots as u32)) & !0xFFF;
++                    if tr.slot_bytes != slot_bytes
++                        || tr.slot_count != n_slots as u32
++                        || tr.slots[0].lrz_buf_va != lrz_scratch_va
++                    {
+                         **tr = NmPm4LrzTracker::default();
+                         tr.slot_bytes = slot_bytes;
+-                        for i in 0..NM_PM4_LRZ_MAX_SLOTS {
++                        tr.slot_count = n_slots as u32;
++                        for i in 0..n_slots {
+                             tr.slots[i].lrz_buf_va = lrz_scratch_va + (i as u64) * (slot_bytes as u64);
+                         }
+                     }
+                     for (va, sz) in &lrz_invals {
+                         let hi = va.saturating_add(*sz);
+-                        for slot in &mut tr.slots {
++                        for slot in &mut tr.slots[..n_slots] {
+                             if slot.valid != 0 && slot.depth_va >= *va && slot.depth_va < hi {
+                                 slot.valid = 0;
+                             }
+@@ -11607,6 +11653,32 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn p3_lrz12_slot_count_and_scratch_sizing() {
++        // P3-5 (nm-lrz12). The word only matters on the A840; the default stays 4 slots in the old scratch.
++        let a840 = native_metal_schema::ADRENO840_CHIP_ID;
++        assert_eq!(lrz_slot_count_for_chip_value(a840, None), 4);
++        assert_eq!(lrz_slot_count_for_chip_value(a840, Some("0")), 4);
++        assert_eq!(lrz_slot_count_for_chip_value(a840, Some("1")), 12);
++        assert_eq!(lrz_slot_count_for_chip_value(ADRENO740_CHIP_ID, Some("1")), 4);
++        assert_eq!(lrz_scratch_bytes_for_slots(a840, 4), lrz_scratch_bytes_for_chip(a840));
++        assert_eq!(lrz_scratch_bytes_for_slots(a840, 4), 4 * 1024 * 1024);
++        assert_eq!(lrz_scratch_bytes_for_slots(ADRENO740_CHIP_ID, 4), 2 * 1024 * 1024);
++        // What one slot must hold: the two LRZ images of the 3392 x 2400 panel depth target and the fast-clear block (A8XX
++        // layout: 192 x 128 pixel blocks, 3 slices, pitch rounded to 32, fd_lrzfc_layout 0x7F40 bytes).
++        let (w, h) = (3392u64, 2400u64);
++        let blocks_w = (w + 191) / 192;
++        let blocks_h = (h + 127) / 128;
++        let pitch = (blocks_w * 8 + 31) & !31;
++        let slice_pitch = blocks_h * 16 * pitch * 2;
++        let need = slice_pitch * 3 * 2 + 0x7F40;
++        assert_eq!(need, 616_256);
++        let per_slot = |bytes: u64, n: u64| (bytes / n) & !0xFFF;
++        assert!(per_slot(lrz_scratch_bytes_for_slots(a840, 12), 12) >= need, "12 slots in 8 MiB hold the panel depth target");
++        assert!(per_slot(4 * 1024 * 1024, 12) < need, "12 slots in the old 4 MiB would not");
++        assert!(per_slot(4 * 1024 * 1024, 6) >= need && per_slot(4 * 1024 * 1024, 7) < need, "6 is the most the 4 MiB holds");
++    }
++
+     #[test]
+     fn ffi_batch_has_write_to_respects_disjoint_slab_subranges() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+
