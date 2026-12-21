@@ -25,6 +25,14 @@ name: UniXNU port873 userland (macOS 27, arm64e + pure-arm64 corefp)
 
 on:
   workflow_dispatch:
+  # GitHub only registers dispatchable workflows from the default branch, so
+  # this lane branch triggers by push (workflow file taken from the branch
+  # commit, as PR branches do). Remove/ignore once merged to main.
+  push:
+    branches: [port873-userland]
+    paths:
+      - "userland/port873/**"
+      - ".github/workflows/port873.yml"
 
 permissions:
   contents: read
