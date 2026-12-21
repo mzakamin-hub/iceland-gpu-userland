@@ -95,7 +95,9 @@ jobs:
             -DMBEDTLS_FATAL_WARNINGS=OFF \
             -DCMAKE_OSX_ARCHITECTURES=arm64e -DCMAKE_OSX_SYSROOT="$SDK" \
             -DCMAKE_INSTALL_PREFIX="$PWD/.deps/mbedtls-prefix"
-          cmake --build .deps/mbedtls/build -j"$(sysctl -n hw.ncpu)" --target mbedcrypto mbedx509
+          # build ALL targets: cmake --install expects libmbedtls.a too (run 50806842316:
+          # install failed "libmbedtls.a: No such file" after crypto+x509 built clean)
+          cmake --build .deps/mbedtls/build -j"$(sysctl -n hw.ncpu)" 
           cmake --install .deps/mbedtls/build >/dev/null
           ls -la .deps/mbedtls-prefix/lib/libmbedcrypto.a .deps/mbedtls-prefix/lib/libmbedx509.a
           # upstream build.py links -lmbedcrypto only: merge x509 objects into that archive
