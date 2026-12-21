@@ -1,0 +1,190 @@
+From 5a70f14a8ec12c67e3d207b520386334765b2ed4 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:38:05 +0200
+Subject: [PATCH 179/179] P3-7: compute-only heap textures take TILED_6_3, and
+ memoryless targets skip the pool re-init (nm-heap-t63, nm-memless, default 0)
+
+Methods of UniXNU/NativeMetal 9bc3477 (compute-only MTLHeap textures default to
+TILED_6_3) and of the Turnip lazily-allocated-attachment rule (yzddmr6 0052, dropped
+again in c0f4136), adapted; layouts and sizes are this tree's.
+
+nm-heap-t63. A compute-only (ShaderWrite, not a render target) heap texture on a
+gen8 chip is laid out TILED_6_3 instead of UBWC 4.0: a UBWC image read back through
+an aliased heap range decodes stale bytes as flag headers (banding in compute
+blurs), and an image the shader writes gains nothing from compression. The change
+is in nm_v2_heap_color_layout_for_desc, which both the heap size queries and the
+heap texture creation use, so sizes and placement stay identical;
+NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC keeps its meaning. Render targets, sampled
+textures and storage render targets are unchanged.
+
+nm-memless. A Memoryless render target is never loaded or stored (Metal's rule), so
+its contents between passes are undefined. A memoryless texture taken back out of
+the owned BO pool as TILED_6_3 or linear (the depth and 1x colour paths) is no
+longer zeroed and its CPU lines are no longer cleaned again by the pool re-init of
+0037: no CPU write of the whole BO for a target that, in a GMEM pass, never reaches
+memory. The UBWC path keeps its re-init (its flag planes are G05's concern, not
+ported here).
+
+Not taken, and why:
+- Giving a memoryless target no backing at all. The FFI has no unbacked-resource
+  call (nm_v2_resource_alloc* all allocate a BO) and the planner would need a backed
+  fallback when a pass using it is placed in sysmem, with the encoder knowing the
+  final mode; neither exists, and the ObjC side cannot be built or run on the PC.
+  The planner and emitter already treat an unbacked attachment as GMEM-only.
+- supportsMemorylessRenderTargets stays NO with the word on: the BO is still
+  allocated, so YES would only make SkyLight ask for more memoryless targets.
+- G05 (lazy UBWC flag-plane init): waits for the owner's decision.
+- NativeMetal 4e2c112 / 9c6b4ee (SYSMEM fast chain, MRT dirty mask) are not a
+  memoryless change; they are not part of this item.
+
+Default off: boot word nm-heap-t63=1 / nm-memless=1, or NM_V2_HEAP_T63=1 /
+NM_V2_MEMLESS=1 for one process. Off, every path is the old path.
+
+Log (subsystem org.unixnu.nativemetal, at most one block every 10 s): nmv2-p3-memless
+memless= reuse_skips= skipped_bytes= and nmv2-p3-t63 heap_t63= heap_textures=.
+This change is Objective-C++ only and was reviewed, not built, on the PC.
+---
+ .../NativeAdrenoMetalV2.mm                    | 77 +++++++++++++++++--
+ 1 file changed, 72 insertions(+), 5 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1374a4c..1f8448a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3975,6 +3975,38 @@ __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
+     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
+         setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+ }
++// P3-7 nm-memless (the memory half of rank 10; method of the Turnip lazy-allocation rule and of NativeMetal's transient
++// attachments, adapted): a Memoryless render target is never loaded or stored (Metal's own rule), so its contents between
++// passes are undefined. A memoryless texture taken back out of the owned BO pool as TILED_6_3 or linear (the depth and the
++// 1x colour paths below, not the UBWC one, whose flag planes the pool re-init of 0037 must keep clearing) is not zeroed and
++// its CPU lines are not cleaned again: no CPU write of the whole BO and no cache maintenance for a target that, in a GMEM
++// pass, never reaches memory. What stays as today: the BO itself is allocated and backed (the FFI has no unbacked resource
++// yet, and a sysmem pass needs the backing), and supportsMemorylessRenderTargets answers NO (below). Default off: boot word
++// nm-memless=1, or NM_V2_MEMLESS=1 for one process. Off, the pool re-init zeroes it as before.
++static bool nm_v2_memless_on(void) {
++    static const bool on = []() -> bool {
++        const char *e = getenv("NM_V2_MEMLESS");
++        if (e && e[0] == '1') return true;
++        return nm_v2_boot_word_present("nm-memless=1");
++    }();
++    return on;
++}
++// P3-7 nm-heap-t63 (NativeMetal 9bc3477, method): a compute-only (ShaderWrite, not a render target) MTLHeap texture takes
++// TILED_6_3 instead of UBWC on the gen8 chips. A UBWC image read back through an aliased heap range decodes stale bytes as
++// flag headers (blur banding in MPS), and a compute-only image gains nothing from compression the shader cannot write.
++// Both heap size queries and creation go through nm_v2_heap_color_layout_for_desc. Default off: boot word nm-heap-t63=1, or
++// NM_V2_HEAP_T63=1 for one process. Off, NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC keeps its meaning.
++static bool nm_v2_heap_t63_on(void) {
++    static const bool on = []() -> bool {
++        const char *e = getenv("NM_V2_HEAP_T63");
++        if (e && e[0] == '1') return true;
++        return nm_v2_boot_word_present("nm-heap-t63=1");
++    }();
++    return on;
++}
++static std::atomic<uint64_t> g_nmv2_p3_memless_skips{0};
++static std::atomic<uint64_t> g_nmv2_p3_memless_skip_bytes{0};
++static std::atomic<uint64_t> g_nmv2_p3_t63_heap_textures{0};
+ // P3-6 nm-gmem-bw (yzddmr6 c4a2e89 / 6d66a80 / c0f4136 and UniXNU 3540496 / 159eb82 / ed59941, method): the planner weighs small
+ // clear / blend and framebuffer-fetch passes by the bandwidth they move and picks sysmem or GMEM, instead of the fixed rules.
+ // Default off: boot word nm-gmem-bw=1 -> NM_A840_GMEM_BW=1 at dylib load (the planner reads that), or that env var for one
+@@ -9039,6 +9071,15 @@ nmv2_ios_root_unlocked:
+                                                (unsigned long long)p3b[3], (unsigned long long)p3b[4], (unsigned long long)p3b[5]);
+                                     }
+                                 }
++                                // P3-7 nm-memless: reuse_skips = recycled memoryless TILED_6_3 / linear targets that were not re-zeroed,
++                                // skipped_bytes = the bytes of those. nm-heap-t63: heap_textures = compute-only heap textures created TILED_6_3.
++                                os_log(nm_v2_os_log(), "nmv2-p3-memless memless=%u reuse_skips=%llu skipped_bytes=%llu",
++                                       nm_v2_memless_on() ? 1u : 0u,
++                                       (unsigned long long)g_nmv2_p3_memless_skips.load(std::memory_order_relaxed),
++                                       (unsigned long long)g_nmv2_p3_memless_skip_bytes.load(std::memory_order_relaxed));
++                                os_log(nm_v2_os_log(), "nmv2-p3-t63 heap_t63=%u heap_textures=%llu",
++                                       nm_v2_heap_t63_on() ? 1u : 0u,
++                                       (unsigned long long)g_nmv2_p3_t63_heap_textures.load(std::memory_order_relaxed));
+                                 // P3 next
+                             }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+@@ -16860,7 +16901,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     const BOOL wantUbwc =
+         !sDisableHeapUbwc &&
+         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
+-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc) ||
++         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc &&
++          !(nm_v2_heap_t63_on() && nm_chip_is_gen8(chip_id) != 0)) ||
+          wantSampledUbwc);
+     if (wantUbwc) {
+         NmA740Ubwc4Layout ubwc{};
+@@ -16909,6 +16951,13 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         ? NM_LAYOUT_LINEAR
+         : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices,
+                                            nm_v2_device_chip_id(_device));
++    // P3-7 nm-heap-t63: count the compute-only heap textures that took TILED_6_3 because of the word (one per creation; the
++    // size queries do not count).
++    if (heapColorLayout == NM_LAYOUT_TILED_6_3 && !isDepthStencil && nm_v2_heap_t63_on() &&
++        nm_chip_is_gen8(nm_v2_device_chip_id(_device)) != 0 && (desc.usage & MTLTextureUsageRenderTarget) == 0 &&
++        (desc.usage & MTLTextureUsageShaderWrite) != 0) {
++        g_nmv2_p3_t63_heap_textures.fetch_add(1u, std::memory_order_relaxed);
++    }
+ 
+     if (is3D && mips > 1) {
+         if (isDepthStencil || sampleCount > 1 ||
+@@ -34624,6 +34673,10 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ // isMemorylessRender == NO, prevents SkyLight MetalContext::StartComposite AddMemorylessTarget
+ // from allocating 50 MiB RGBA16F MRT1 targets per composite and shrinking GMEM tile area 3x).
+ // Explicit MTLStorageModeMemoryless textures remain fully supported if requested directly.
++// P3-7: stays NO with nm-memless on as well. The word only skips the pool re-init of a memoryless target; the BO is still
++// allocated and backed, so claiming memoryless support would only make SkyLight ask for more of them. It becomes YES under the
++// word when memoryless targets are given no backing (needs an unbacked-resource call in the FFI and a backed fallback for a
++// sysmem pass, not in this change).
+ - (BOOL)supportsMemorylessRenderTargets { return NO; }
+ - (BOOL)supportsPlacementHeaps { return YES; }
+ - (BOOL)isPlacementHeapSupported { return YES; }
+@@ -35782,12 +35835,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             // scissor, reads what is there): with the pool re-init on (built in) every recycled BO is zeroed and its
+             // lines cleaned, as ddfac71 does; NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
+             const BOOL poolReinit = nm_v2_pool_reinit_enabled();
+-            const BOOL skipPoolZero = !poolReinit &&
++            // P3-7 nm-memless: a memoryless render target is never loaded, so the re-init is skipped for it.
++            const BOOL memlessSkip = desc.storageMode == MTLStorageModeMemoryless &&
++                ((desc.usage & MTLTextureUsageRenderTarget) != 0) && nm_v2_memless_on();
++            const BOOL skipPoolZero = memlessSkip || (!poolReinit &&
+                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+-                ((desc.usage & MTLTextureUsageRenderTarget) != 0);
++                ((desc.usage & MTLTextureUsageRenderTarget) != 0));
+             const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                 ? info.size_bytes
+                 : tiled.total_bo_bytes;
++            if (memlessSkip) {
++                g_nmv2_p3_memless_skips.fetch_add(1u, std::memory_order_relaxed);
++                g_nmv2_p3_memless_skip_bytes.fetch_add(zeroBytes, std::memory_order_relaxed);
++            }
+             if (!skipPoolZero) {
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                 if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+@@ -36026,12 +36086,19 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         // With the pool re-init on (built in) every recycled BO is zeroed and its lines cleaned, as ddfac71 does;
+         // NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
+         const BOOL poolReinit = nm_v2_pool_reinit_enabled();
+-        const BOOL skipPoolZero = !poolReinit &&
++        // P3-7 nm-memless: a memoryless render target is never loaded, so the re-init is skipped for it.
++        const BOOL memlessSkip = desc.storageMode == MTLStorageModeMemoryless &&
++            ((desc.usage & MTLTextureUsageRenderTarget) != 0) && nm_v2_memless_on();
++        const BOOL skipPoolZero = memlessSkip || (!poolReinit &&
+             (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+-            ((desc.usage & MTLTextureUsageRenderTarget) != 0);
++            ((desc.usage & MTLTextureUsageRenderTarget) != 0));
+         const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+             ? info.size_bytes
+             : totalBytes;
++        if (memlessSkip) {
++            g_nmv2_p3_memless_skips.fetch_add(1u, std::memory_order_relaxed);
++            g_nmv2_p3_memless_skip_bytes.fetch_add(zeroBytes, std::memory_order_relaxed);
++        }
+         if (!skipPoolZero) {
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+             if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+-- 
+2.43.0
+
