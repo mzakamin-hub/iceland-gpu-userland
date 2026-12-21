@@ -77,6 +77,7 @@ jobs:
         with:
           repository: Mbed-TLS/mbedtls
           ref: 107ea89daaefb9867ea9121002fbbdf926780e98
+          submodules: true
           path: .deps/mbedtls
           persist-credentials: false
 
@@ -107,6 +108,11 @@ jobs:
         run: |
           set -euo pipefail
           SDK=$(xcrun --sdk macosx --show-sdk-path)
+          # fetched-tree build adaptation (not part of the store patch): drop -Werror
+          # from apple_auth_warnings so a new Xcode clang warning on v0.1.3 code does
+          # not abort the build; warnings remain visible in the log.
+          sed -i '' 's/ -Werror//' .deps/apple-auth/CMakeLists.txt
+          grep -n "Wpedantic" .deps/apple-auth/CMakeLists.txt | head -2
           cmake -S .deps/apple-auth -B .deps/apple-auth/build -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
             -DAPPLE_AUTH_WITH_CLIENT=OFF -DAPPLE_AUTH_WITH_CURL=OFF \
@@ -180,13 +186,14 @@ jobs:
         # design (constructor + _exit, loaded via DYLD_INSERT into a copied apsd);
         # upstream tools/mint_macos_apns_identity.sh builds it with -dynamiclib.
         # Run 50803771446 linked it as an executable: "_main undefined" linker failure.
-        # Mirror the mint script's compile line (host arch = arm64 on this runner).
+        # Mirror the mint script's compile line (host arch = arm64 on this runner;
+        # -Werror dropped in CI only so a new-toolchain warning cannot mask the link).
         run: |
           set -x
           P=userland/port873/apple-auth-compat/tools
           mkdir -p artifacts/host-tools
           bash "$P/build_macos_nac_relay.sh" --out "$PWD/artifacts/host-tools/macos_nac_relay" || true
-          xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra -Werror \
+          xcrun --sdk macosx clang -dynamiclib -fobjc-arc -O2 -Wall -Wextra \
             -framework Foundation -framework Security \
             "$P/macos_apns_mint.m" -o "$PWD/artifacts/host-tools/macos_apns_mint.dylib"
           file "$PWD/artifacts/host-tools/macos_apns_mint.dylib" 
