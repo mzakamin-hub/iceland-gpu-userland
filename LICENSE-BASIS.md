@@ -277,6 +277,17 @@ used. Register and descriptor words come from this project's pinned Mesa (MIT).
 | 0174 T1 R3b | `.mm` (SPDX MIT) | the method of UniXNU/NativeMetal 2c77683 (BSD-2-Clause-Patent): the specialisation cache keeps the first published entry; written fresh, default off (`nm-spec-keep=1`) |
 | 0175 T1 R2 | `.mm`, `cpp/air-to-nir/{include/air_to_nir/bindless_safe.h,src/air_to_nir.cpp,src/air_to_nir_cabi.cpp,src/ir3_pipeline.cpp}`, `cpp/pm4-a740/{include,src}`, `cpp/pm4-a8xx/{include,src,tests}` (SPDX MIT) | the methods of UniXNU/NativeMetal dc1a084, 6790a6d and pull request 83 (a)-(c) (BSD-2-Clause-Patent): texture handle = resource id, empty texture / default sampler in the Tier-2 heaps (A6XX and A8XX words from our Mesa pin), Tier-2 slot clamp, graphics bindless bases restored across IB1 splits, no speculable preamble loads; written fresh, LRZ part (d) not taken, default off (`nm-bindless-safe=1`) |
 
+## P3 patches 0176- (21 Dec 2026, from UniXNU/NativeMetal pull requests 73 and 74, UniXNU and the OnePlus Pad 2 Pro Turnip patches)
+
+Basis `NOTICE` items 40 to 43. All of it is methods only, from sources whose files carry SPDX `MIT` (the Pad 2 Pro Turnip
+patches) or whose repository licence is BSD-2-Clause-Patent (UniXNU/NativeMetal since e5173ec, UniXNU); the code is
+written fresh. No GPL code is used. Register words come from this project's pinned Mesa (MIT); the sizes (GMEM, bins,
+LRZ slot, tile formats) are those of this project's Adreno 840 profile.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0176 P3-8 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/{include,tests}`, `.mm`, `rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs` (SPDX MIT / crate licence MIT) | the methods of UniXNU/NativeMetal 74 ade6b0b and 73 e82098e (BSD-2-Clause-Patent) and of the Pad 2 Pro Turnip patch 0029 (MIT): a sysmem pass holds its framebuffer-fetch render-target barrier for the next reading draw's drain, a draw behind a disjoint 128-pixel-aligned scissor skips the drain, a GMEM pass with no draw goes to sysmem; written fresh, A840 only, default off (`nm-fbf-elide=1`) |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

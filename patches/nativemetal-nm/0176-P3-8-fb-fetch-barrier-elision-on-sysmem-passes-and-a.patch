@@ -1,0 +1,751 @@
+From 041af3df741ee371f536eb37f5a82bae19bdffb8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:25:30 +0200
+Subject: [PATCH 176/179] P3-8: fb-fetch barrier elision on sysmem passes and a
+ real 0-draw pass demote (nm-fbf-elide, default 0)
+
+Methods of UniXNU/NativeMetal PR #74 ade6b0b (no flush between draws behind
+disjoint scissors) and PR #73 e82098e (empty pass elide), and of the OnePlus
+Pad 2 Pro Turnip patch 0029 (flush only before the draws that read their
+attachments), all written fresh; the values (the A840 pass state, the 0038
+drain, the active tile count) are this tree's.
+
+Part 1, sysmem passes. On the A840 every render-encoder fragment -> fragment
+render-target barrier is the full drain of 0039 (the pass is downgraded to
+sysmem, the barrier cleans colour and depth CCU and the blit cache, waits and
+invalidates), and the 0038 drain then runs again before every draw that reads
+the attachments. With the word on:
+- the encoder sends that barrier as flavour 5 of nm_v2_batch_barrier, which the
+  planner packs as the same general barrier (flush + invalidate, untracked
+  [0, 0, 32], so the pass is still downgraded exactly as before) with
+  inline_args[3] = 1 (CommandPlan::explicit_barrier_fbf_elidable, a marker bit in
+  the unused resource-hint word of the planned op);
+- the emitter holds a tagged barrier of an A840 sysmem pass back when the pass
+  has no raster-order feedback (a pass that samples its own attachment needs the
+  barrier) and the 0038 drain is on; the drain of the next reading draw (colour
+  and depth CCU clean, UCHE invalidate, wait: a superset of what the barrier is
+  for) takes its place, and a barrier no reading draw follows is dropped;
+- a reading draw whose scissor, aligned out to 128 pixels, is disjoint from the
+  scissors of every draw since the last drain skips its drain. The first drain
+  of a pass is never skipped (it also covers the pass-start clear / load
+  writes), and a draw with no known scissor counts as the whole target.
+nm-fbf-gmem on too: its own fb-fetch-only barrier wins and nothing is tagged.
+
+Part 2, 0-draw passes. The K9 census (nmv2-zd) counts the A840 passes without
+a draw. A GMEM pass with no draw, no fb-fetch pipeline, no general mid-pass
+barrier, no raster-order feedback, no occlusion query and one sample pays a
+tile load and a store per tile for nothing: with the word on it takes the
+sysmem path (can_fallback_to_sysmem), where its clear is one blit and a
+load/store-only pass emits no work. Counted by what it carried (clear / empty)
+and by the active tiles saved.
+
+Not taken: the survey's A750 scissor-elision details (A750 only); the G05 lazy
+UBWC flag-plane init (waits for an owner decision).
+
+Default off: boot word nm-fbf-elide=1 -> NM_A840_FBF_ELIDE=1 at dylib load (the
+emitter reads that), or that env var for one process. Off, every path is the
+old path: the encoder sends the old barrier flavour and no tag is set.
+
+Log (subsystem org.unixnu.nativemetal, at most one block every 10 s): nmv2-p3-fbfe
+fbf_elide= deferred= elided= dropped= disjoint_skips= zd_clear= zd_empty=
+zd_tiles_saved=. Host tests: a8xx_perf_rules_test modes fbfe-on / fbfe-off
+(NM_A840_FBF_ELIDE=1 for fbfe-on); metal-plan unit test
+explicit_barrier_fbf_elidable_tag.
+---
+ cpp/pm4-a740/src/emitter.cpp                  | 132 ++++++++-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  22 ++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 253 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  50 +++-
+ rust/metal-plan/src/batch_builder.rs          |  49 +++-
+ rust/native-metal-v2-ffi/src/lib.rs           |   6 +
+ 6 files changed, 506 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b29b1f6..a3d0855 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -268,6 +268,37 @@ bool a840_zd_pass_has_clear(const NmRenderPassBeginPayload &rp) {
+     return rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
+ }
+ 
++// P3-8 nm-fbf-elide (default OFF; boot word nm-fbf-elide=1 -> NM_A840_FBF_ELIDE=1 at dylib load, bridged in the ObjC
++// runtime; or that env var for one process). Adreno 840 only, two parts, both with the word off the old stream:
++//  1. FB-fetch barrier elision on sysmem passes. Method: NM-F181 (Pad 2 Pro Turnip 0029: flush only before the draws that
++//     read their attachments) and NM-F180 (UniXNU/NativeMetal PR #74 ade6b0b: no flush between draws whose scissors are
++//     disjoint). The planner tags a render-encoder fragment -> fragment render-target barrier (inline_args[3] = 1, the
++//     stream otherwise the general barrier of today); in a sysmem pass without raster-order feedback the emitter holds
++//     it back and the 0038 framebuffer-fetch drain of the next reading draw (which cleans colour and depth CCU,
++//     invalidates UCHE and waits: a superset of what the barrier is for) takes its place. A draw whose 128-aligned
++//     scissor is disjoint from every draw since the last drain skips that drain too (the first drain of a pass is
++//     never skipped: it also covers the pass-start clear / load writes). A barrier no reading draw follows is dropped.
++//     Needs the 0038 drain (NATIVE_METAL_FB_FETCH_DRAIN != 0), else the barrier is emitted as before.
++//  2. 0-draw pass demote. Method: NM-F094 (PR #73 e82098e: empty pass elide), the K9 census (NMG-02) above counts them.
++//     A GMEM pass with no draw, no fb-fetch pipeline, no general mid-pass barrier, no occlusion query and one sample
++//     pays a tile load and store per tile for nothing: it is emitted in sysmem, where its clear is one blit and a
++//     load/store-only pass emits no work.
++// Counters are read by nmv2-p3-fbfe (nm_pm4_a8xx_get_p3_stats).
++std::atomic<uint64_t> g_pm4_p3_fbfe_deferred{0};    // tagged barriers held back
++std::atomic<uint64_t> g_pm4_p3_fbfe_elided{0};      // of those, taken over by a reading draw's drain
++std::atomic<uint64_t> g_pm4_p3_fbfe_dropped{0};     // of those, followed by no reading draw before the pass ended
++std::atomic<uint64_t> g_pm4_p3_fbfe_disjoint{0};    // drains skipped for a disjoint scissor
++std::atomic<uint64_t> g_pm4_p3_zdd_clear{0};        // 0-draw GMEM passes sent to sysmem, a clear among them
++std::atomic<uint64_t> g_pm4_p3_zdd_empty{0};        // ... load/store only
++std::atomic<uint64_t> g_pm4_p3_zdd_tiles{0};        // tile loads + stores of those passes saved (active tiles)
++bool a840_fbf_elide_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NM_A840_FBF_ELIDE");
++        return e && e[0] == '1' && e[1] == '\0';
++    }();
++    return on;
++}
++
+ // FPSPROG-2 Item A phase 1 (static per-pass bandwidth autotune, Turnip shape):
+ // extend the few-draw demote above into a cost-model demote at the GMEM stage.
+ // Method (Mesa src/freedreno/vulkan/tu_autotune.cc, MIT, pin 1b7dfc3d): the
+@@ -1376,6 +1407,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool fbd_sysmem = false;
+         bool fbd_pass_any = false;
+         bool pipe_reads_fb = false;
++        // P3-8 (nm-fbf-elide): this sysmem pass may hold back a tagged fb-fetch barrier (no raster-order feedback), the
++        // barrier waiting for the first reading draw; the draws' write area since the last drain (128-aligned union).
++        bool fbe_ok = false;
++        bool fbe_pending = false;
++        bool fbe_drained = false;
++        uint32_t fbe_bb_n = 0u;
++        uint32_t fbe_x0 = 0u, fbe_y0 = 0u, fbe_x1 = 0u, fbe_y1 = 0u;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+         uint64_t oq_scratch_va = 0ULL;
+@@ -1444,10 +1482,56 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
+         return fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u;
+     };
+-    auto fbd_before_draw = [&](IbWriter &w, const PassInnerState &ps, bool record_only) -> NmEmitStatus {
++    auto fbd_before_draw = [&](IbWriter &w, PassInnerState &ps, bool record_only) -> NmEmitStatus {
+ #if NM_PM4_GEN8
+         if (!record_only && ps.fbd_sysmem && ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
+-        if (!fbd_wanted(ps, record_only)) return NM_EMIT_OK;
++        const bool wanted = fbd_wanted(ps, record_only);
++        // P3-8 nm-fbf-elide: the held-back barrier is taken over by this draw's drain; a draw whose scissor cannot touch
++        // what the draws since the last drain wrote needs no drain (never the first drain of the pass).
++        bool skip_disjoint = false;
++        if (!record_only && ps.fbd_sysmem && ps.fbe_ok && a840_fbf_elide_enabled()) {
++            uint32_t rx0 = 0u, ry0 = 0u, rx1 = UINT32_MAX, ry1 = UINT32_MAX;
++            bool known = false;
++            if (ps.last_vp_valid && ps.last_vp_len == sizeof(NmViewportScissorPayload)) {
++                NmViewportScissorPayload vp{};
++                std::memcpy(&vp, batch_bytes + hdr.payload_offset + ps.last_vp_off, sizeof(vp));
++                const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
++                const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
++                if (vp.scissor_w != 0u && vp.scissor_h != 0u && ex < 0x7FFFFF00ULL && ey < 0x7FFFFF00ULL) {
++                    rx0 = vp.scissor_x & ~127u;
++                    ry0 = vp.scissor_y & ~127u;
++                    rx1 = static_cast<uint32_t>((ex + 127ULL) & ~127ULL);
++                    ry1 = static_cast<uint32_t>((ey + 127ULL) & ~127ULL);
++                    known = true;
++                }
++            }
++            if (wanted && ps.fbe_drained && known &&
++                (ps.fbe_bb_n == 0u || rx1 <= ps.fbe_x0 || rx0 >= ps.fbe_x1 || ry1 <= ps.fbe_y0 || ry0 >= ps.fbe_y1)) {
++                skip_disjoint = true;
++            }
++            if (ps.fbe_pending && wanted) {
++                ps.fbe_pending = false;
++                g_pm4_p3_fbfe_elided.fetch_add(1u, std::memory_order_relaxed);
++            }
++            if (wanted && !skip_disjoint) {
++                ps.fbe_drained = true;
++                ps.fbe_bb_n = 0u;
++            }
++            if (ps.fbe_drained) {
++                if (ps.fbe_bb_n == 0u) {
++                    ps.fbe_x0 = rx0; ps.fbe_y0 = ry0; ps.fbe_x1 = rx1; ps.fbe_y1 = ry1;
++                } else {
++                    ps.fbe_x0 = std::min(ps.fbe_x0, rx0); ps.fbe_y0 = std::min(ps.fbe_y0, ry0);
++                    ps.fbe_x1 = std::max(ps.fbe_x1, rx1); ps.fbe_y1 = std::max(ps.fbe_y1, ry1);
++                }
++                ps.fbe_bb_n += 1u;
++            }
++        }
++        if (!wanted) return NM_EMIT_OK;
++        if (skip_disjoint) {
++            g_pm4_p3_fbfe_disjoint.fetch_add(1u, std::memory_order_relaxed);
++            return NM_EMIT_OK;
++        }
+         batch_a840_fbd_draws += 1ULL;
+         return w.emit_a840_sysmem_fb_feedback_drain();
+ #else
+@@ -4817,6 +4901,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             fallback_sysmem = true;
+                             batch_a840_fewdraw_sysmem += 1ULL;
+                         }
++                        else if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_fbf_elide_enabled() &&
++                                   pass_draw_count == 0u && !is_fb_fetch_pass && !has_general_midpass_barrier &&
++                                   !raster_order_feedback && cur_pass_oq.slots.empty() &&
++                                   (rp.sample_count ? rp.sample_count : 1u) == 1u && can_fallback_to_sysmem(rp)) {
++                            // P3-8 nm-fbf-elide, part 2 (NM-F094): a pass without a draw only fills or carries its
++                            // attachments; per tile that is a load and a store for nothing (see the K9 census).
++                            fallback_sysmem = true;
++                            if (a840_zd_pass_has_clear(rp)) {
++                                g_pm4_p3_zdd_clear.fetch_add(1u, std::memory_order_relaxed);
++                            } else {
++                                g_pm4_p3_zdd_empty.fetch_add(1u, std::memory_order_relaxed);
++                            }
++                            g_pm4_p3_zdd_tiles.fetch_add(gmem_active_tiles, std::memory_order_relaxed);
++                        }
+                         else if (a840_learn_cost_demote && !is_fb_fetch_pass && !use_hw_vsc &&
+                                    can_fallback_to_sysmem(rp)) {
+                             // FPSPROG-2 phase 1: the cost model's non-fb clause. The pass
+@@ -5653,6 +5751,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
+                     if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
+                         cur_pass_state.fbd_sysmem = true;
++                        cur_pass_state.fbe_ok = !raster_order_feedback; // the begin flag only: a fetching pipeline sets sys_fb_raster_order too
+                         cur_pass_state.fbd_pass_any = sys_fb_raster_order;
+                         if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;
+                     }
+@@ -5800,6 +5899,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     t_prof.open_sysmem_idx = -1;
+                 }
+                 cur_pass_oq = PassOqState{};
++#if NM_PM4_GEN8
++                if (cur_pass_state.fbe_pending) g_pm4_p3_fbfe_dropped.fetch_add(1u, std::memory_order_relaxed);
++#endif
+                 cur_pass_state = PassInnerState{};
+                 break;
+             }
+@@ -8003,6 +8105,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+                 const uint32_t dst_stages = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                 const uint32_t res_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
++#if NM_PM4_GEN8
++                if (writer.in_pass()) {
++                    // P3-8 nm-fbf-elide: a tagged barrier (inline_args[3] == 1) of an A840 sysmem pass waits for the first
++                    // draw that reads the attachments, whose drain does its work; any other barrier emitted below ends the wait.
++                    if (cmd.inline_args[3] == 1ULL && cur_pass_state.fbd_sysmem && cur_pass_state.fbe_ok &&
++                        fbd_mode != 0u && a840_fbf_elide_enabled()) {
++                        cur_pass_state.fbe_pending = true;
++                        g_pm4_p3_fbfe_deferred.fetch_add(1u, std::memory_order_relaxed);
++                        break;
++                    }
++                    cur_pass_state.fbe_pending = false;
++                }
++#endif
+                 st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                 if (st != NM_EMIT_OK) return st;
+                 if (!sDisableCsUcheLookahead &&
+@@ -9004,6 +9119,19 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats)
+     out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
+ }
+ 
++void nm_pm4_a8xx_get_p3_stats(NmPm4P3Stats *out_stats) {
++    if (!out_stats) return;
++    *out_stats = NmPm4P3Stats{};
++    out_stats->fbfe_enabled = nm::pm4::a840_fbf_elide_enabled() ? 1u : 0u;
++    out_stats->fbfe_deferred = nm::pm4::g_pm4_p3_fbfe_deferred.load(std::memory_order_relaxed);
++    out_stats->fbfe_elided = nm::pm4::g_pm4_p3_fbfe_elided.load(std::memory_order_relaxed);
++    out_stats->fbfe_dropped = nm::pm4::g_pm4_p3_fbfe_dropped.load(std::memory_order_relaxed);
++    out_stats->fbfe_disjoint = nm::pm4::g_pm4_p3_fbfe_disjoint.load(std::memory_order_relaxed);
++    out_stats->zdd_clear = nm::pm4::g_pm4_p3_zdd_clear.load(std::memory_order_relaxed);
++    out_stats->zdd_empty = nm::pm4::g_pm4_p3_zdd_empty.load(std::memory_order_relaxed);
++    out_stats->zdd_tiles = nm::pm4::g_pm4_p3_zdd_tiles.load(std::memory_order_relaxed);
++}
++
+ void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->enabled = nm::pm4::a840_zd_census_enabled() ? 1u : 0u;
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 5a2d314..5e653c1 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -165,6 +165,28 @@ typedef struct NmPm4T1Stats {
+     uint64_t bindless_slots_restored;
+ } NmPm4T1Stats;
+ void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats);
++/* P3 (nm-fbf-elide, nm-lrz12; default off, boot words, bridged in the ObjC runtime). fbfe_enabled: NM_A840_FBF_ELIDE=1.
++ * fbfe_deferred: render-encoder fb-fetch barriers a sysmem pass held back; fbfe_elided: of those, taken over by the
++ * drain of a reading draw; fbfe_dropped: of those, never followed by a reading draw; fbfe_disjoint: reading-draw drains
++ * skipped for a disjoint scissor. zdd_clear / zdd_empty: 0-draw GMEM passes emitted in sysmem (a clear among them, or
++ * load/store only); zdd_tiles: the active tiles whose load and store that saved. lrz12_enabled: NM_A840_LRZ12=1;
++ * lrz_slots_active: LRZ tracker slots in use (4 or NM_PM4_LRZ_ACTIVE_12); lrz_high_slot_uses: LRZ passes that
++ * took a slot index of 4 or more. Lifetime counters, never reset. */
++typedef struct NmPm4P3Stats {
++    uint32_t fbfe_enabled;
++    uint32_t lrz12_enabled;
++    uint32_t lrz_slots_active;
++    uint32_t reserved;
++    uint64_t fbfe_deferred;
++    uint64_t fbfe_elided;
++    uint64_t fbfe_dropped;
++    uint64_t fbfe_disjoint;
++    uint64_t zdd_clear;
++    uint64_t zdd_empty;
++    uint64_t zdd_tiles;
++    uint64_t lrz_high_slot_uses;
++} NmPm4P3Stats;
++void nm_pm4_a8xx_get_p3_stats(NmPm4P3Stats *out_stats);
+ /* W7 G28: the binning-pass immutable state (emit_render_pipeline_state_binning_immutable) of a pipeline, the
+  * segment the producer uploads right after the full SDS (at the next 4-dword boundary). Refused
+  * (NM_EMIT_ERR_UNSUPPORTED_FEATURE) while nm-binvs-strip is off. */
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 80484ee..ac316d5 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -3993,8 +3993,243 @@ void test_bindless_safe(bool on) {
+                 static_cast<unsigned long long>(b1.bindless_restores - b0.bindless_restores));
+ }
+ 
++// P3-8 nm-fbf-elide (NM_A840_FBF_ELIDE=1, boot word nm-fbf-elide=1; default off). A 1536 x 256 sysmem pass whose pipeline
++// reads colour attachment 0 (framebuffer fetch), `rects.size()` draws each behind its own scissor; a render-encoder
++// barrier (tagged inline_args[3] = 1 when `tag`, else the untagged general one) after draw `barrier_after` (-1: none).
++std::vector<uint8_t> make_fbe_batch(const std::vector<ScissorRect> &rects, int barrier_after, bool tag) {
++    constexpr uint32_t w = 1536u, h = 256u;
++    Pipe reader = blend_pipe();
++    reader.pl.fs_flags |= (1u << 8);
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(w) * h * 4u, NM_FMT_BGRA8_UNORM, w, h, w * 4u),
++        make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
++        make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
++    };
++    std::vector<uint8_t> payload;
++    auto push = [&](const void *v, size_t n) -> uint32_t {
++        const uint32_t off = static_cast<uint32_t>(payload.size());
++        payload.resize(off + n);
++        std::memcpy(payload.data() + off, v, n);
++        return off;
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    rp.color_count = 1;
++    rp.sample_count = 1;
++    rp.render_width = w;
++    rp.render_height = h;
++    rp.colors[0].va = kColorVa;
++    rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
++    rp.colors[0].width = w;
++    rp.colors[0].height = h;
++    rp.colors[0].stride_bytes = w * 4u;
++    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(w) * h * 4u;
++    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
++    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++    const uint32_t rp_off = push(&rp, sizeof(rp));
++    const uint32_t pipe_off = push(&reader.pl, sizeof(reader.pl));
++    push(&reader.mrt, sizeof(reader.mrt));
++    push(&reader.link, sizeof(reader.link));
++    push(&reader.ext2, sizeof(reader.ext2));
++    const uint32_t pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off;
++    std::vector<uint32_t> vp_offs;
++    for (const auto &r : rects) {
++        NmViewportScissorPayload vp{};
++        vp.width = static_cast<float>(w);
++        vp.height = static_cast<float>(h);
++        vp.zfar = 1.0f;
++        vp.scissor_x = r.x;
++        vp.scissor_y = r.y;
++        vp.scissor_w = r.w;
++        vp.scissor_h = r.h;
++        vp.viewport_count = 1;
++        vp.guardband_horz = 511;
++        vp.guardband_vert = 511;
++        vp_offs.push_back(push(&vp, sizeof(vp)));
++    }
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmRelocEntry> rels;
++    auto base = [](uint16_t opcode) {
++        NmCommandRecord c{};
++        c.opcode = opcode;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        c.pass_id = 1;
++        return c;
++    };
++    {
++        NmCommandRecord c = base(NM_CMD_BEGIN_PASS);
++        c.resource_count = 1;
++        c.payload_offset = rp_off;
++        c.payload_bytes = sizeof(rp);
++        c.inline_args[0] = 1;
++        c.inline_args[1] = 1;
++        cmds.push_back(c);
++        rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
++    }
++    {
++        NmCommandRecord c = base(NM_CMD_BIND_RENDER_PIPELINE);
++        c.resource_start = 1;
++        c.resource_count = 2;
++        c.payload_offset = pipe_off;
++        c.payload_bytes = pipe_bytes;
++        const uint32_t ci = static_cast<uint32_t>(cmds.size());
++        cmds.push_back(c);
++        rels.push_back(NmRelocEntry{ci, 1, 0, kVsVa, 4, 0});
++        rels.push_back(NmRelocEntry{ci, 2, 0, kFsVa, 4, 0});
++    }
++    for (size_t d = 0; d < rects.size(); ++d) {
++        NmCommandRecord s = base(NM_CMD_SET_VIEWPORT_SCISSOR);
++        s.payload_offset = vp_offs[d];
++        s.payload_bytes = sizeof(NmViewportScissorPayload);
++        cmds.push_back(s);
++        NmCommandRecord c = base(NM_CMD_DRAW_PRIMITIVES);
++        c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
++        c.inline_args[1] = 0ULL | (4ULL << 32);
++        c.inline_args[2] = 1ULL;
++        cmds.push_back(c);
++        if (barrier_after == static_cast<int>(d)) {
++            NmCommandRecord b = base(NM_CMD_BARRIER);
++            b.flags |= NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++            b.inline_args[2] = 32u;
++            b.inline_args[3] = tag ? 1u : 0u;
++            cmds.push_back(b);
++        }
++    }
++    {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_END_PASS;
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        c.pass_id = 1;
++        c.inline_args[0] = 1;
++        cmds.push_back(c);
++    }
++    return build_batch(cmds, ress, rels, payload);
++}
++
++void test_fbf_elide(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    NmPm4P3Stats s0{};
++    nm_pm4_a8xx_get_p3_stats(&s0);
++    CHECK(s0.fbfe_enabled == (on ? 1u : 0u), "p3 stats fbfe_enabled=%u want %u", s0.fbfe_enabled, on ? 1u : 0u);
++    const std::vector<ScissorRect> full4(4, ScissorRect{0u, 0u, 1536u, 256u});
++    const std::vector<ScissorRect> row4 = {{0u, 0u, 128u, 128u}, {384u, 0u, 128u, 128u}, {768u, 0u, 128u, 128u}, {1152u, 0u, 128u, 128u}};
++    const std::vector<ScissorRect> touch4 = {{0u, 0u, 128u, 128u}, {100u, 0u, 128u, 128u}, {768u, 0u, 128u, 128u}, {1152u, 0u, 128u, 128u}};
++    struct Case {
++        const char *name;
++        const std::vector<ScissorRect> *rects;
++        int barrier_after;
++        bool tag;
++        unsigned drains_off, drains_on;
++        unsigned deferred, elided, dropped, disjoint;
++        bool smaller; // the stream is shorter with the word on
++    };
++    const Case cases[] = {
++        {"tagged barrier, overlapping draws", &full4, 0, true, 4u, 4u, 1u, 1u, 0u, 0u, true},
++        {"tagged barrier, disjoint row", &row4, 0, true, 4u, 1u, 1u, 1u, 0u, 3u, true},
++        {"tagged barrier, touching second draw", &touch4, 0, true, 4u, 2u, 1u, 1u, 0u, 2u, true},
++        {"tagged barrier after the last draw", &full4, 3, true, 4u, 4u, 1u, 0u, 1u, 0u, true},
++        {"untagged barrier", &full4, 0, false, 4u, 4u, 0u, 0u, 0u, 0u, false},
++        {"no barrier, disjoint row", &row4, -1, true, 4u, 1u, 0u, 0u, 0u, 3u, false},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        NmPm4P3Stats a{}, b{};
++        nm_pm4_a8xx_get_p3_stats(&a);
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_fbe_batch(*k.rects, k.barrier_after, k.tag), &words);
++        nm_pm4_a8xx_get_p3_stats(&b);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        CHECK(ps.sysmem_emitted == 1u && ps.gmem_emitted == 0u, "%s: sysmem=%llu gmem=%llu", k.name,
++              static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(ps.gmem_emitted));
++        const std::vector<Op> ops = decode_pkt7(words);
++        unsigned drains = 0u, draws = 0u;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (is_fbf_drain_at(ops, i)) {
++                ++drains;
++                i += 6u;
++            } else if (is_draw_op(ops[i].opcode)) {
++                ++draws;
++            }
++        }
++        const unsigned want_drains = on ? k.drains_on : k.drains_off;
++        CHECK(draws == static_cast<unsigned>(k.rects->size()) && drains == want_drains,
++              "%s: draws=%u drains=%u, want %zu draws and %u drains", k.name, draws, drains, k.rects->size(), want_drains);
++        const uint64_t d_def = b.fbfe_deferred - a.fbfe_deferred, d_eli = b.fbfe_elided - a.fbfe_elided,
++                       d_drop = b.fbfe_dropped - a.fbfe_dropped, d_dis = b.fbfe_disjoint - a.fbfe_disjoint;
++        if (on) {
++            CHECK(d_def == k.deferred && d_eli == k.elided && d_drop == k.dropped && d_dis == k.disjoint,
++                  "%s: deferred=%llu elided=%llu dropped=%llu disjoint=%llu, want %u/%u/%u/%u", k.name,
++                  static_cast<unsigned long long>(d_def), static_cast<unsigned long long>(d_eli),
++                  static_cast<unsigned long long>(d_drop), static_cast<unsigned long long>(d_dis), k.deferred, k.elided,
++                  k.dropped, k.disjoint);
++        } else {
++            CHECK(d_def == 0u && d_eli == 0u && d_drop == 0u && d_dis == 0u, "%s: word off, counters moved", k.name);
++        }
++        // An elided barrier leaves no WAIT_MEM_WRITES of its own: count those against the barriers emitted and the drains.
++        unsigned waits = 0u;
++        for (const auto &o : ops) waits += (o.opcode == CP_WAIT_MEM_WRITES) ? 1u : 0u;
++        const unsigned want_barrier_waits = (k.barrier_after >= 0 && !(on && k.tag)) ? 1u : 0u;
++        // The pass's own preamble / epilogue add up to two more; the barrier's wait is the one a held-back barrier saves.
++        CHECK(waits >= want_barrier_waits + drains && waits <= want_barrier_waits + drains + 2u,
++              "%s: WAIT_MEM_WRITES=%u, barrier %u + drains %u + at most the pass's own two", k.name, waits, want_barrier_waits, drains);
++        std::printf("%-40s word %s: draws=%u drains=%u barrier waits=%u deferred+%llu elided+%llu dropped+%llu disjoint+%llu\n",
++                    k.name, on ? "on " : "off", draws, drains, want_barrier_waits, static_cast<unsigned long long>(d_def),
++                    static_cast<unsigned long long>(d_eli), static_cast<unsigned long long>(d_drop),
++                    static_cast<unsigned long long>(d_dis));
++    }
++    // Part 2: a 0-draw GMEM pass over the A840 panel. Word on: emitted in sysmem, counted by what it carried; a pass
++    // with draws, and the A830, keep their mode.
++    constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
++    const uint32_t G = NM_RENDER_MODE_GMEM;
++    struct ZCase {
++        const char *name;
++        uint32_t chip;
++        Pass pass;
++        bool want_sysmem_on;
++        bool clear;
++    };
++    const ZCase zc[] = {
++        {"0-draw load/store pass", kA840, {G, 3392, 2400, 0, NM_LOAD_ACTION_LOAD}, true, false},
++        {"0-draw clear pass", kA840, {G, 3392, 2400, 0, NM_LOAD_ACTION_CLEAR}, true, true},
++        {"0-draw clear pass, A830", kA830, {G, 3392, 2400, 0, NM_LOAD_ACTION_CLEAR}, false, true},
++        {"20-draw pass", kA840, {G, 3392, 2400, 20, NM_LOAD_ACTION_LOAD}, false, false},
++    };
++    for (const auto &k : zc) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        NmPm4P3Stats a{}, b{};
++        nm_pm4_a8xx_get_p3_stats(&a);
++        NmPm4EmitConfig cfg = live_cfg(k.chip);
++        cfg.vsc_bo_va = 0x0000000126000000ULL;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        const std::vector<uint8_t> batch = make_batch(k.pass, true, nullptr);
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        nm_pm4_a8xx_release_borrowed();
++        nm_pm4_a8xx_get_p3_stats(&b);
++        CHECK(st == NM_EMIT_OK, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        const bool want_sys = on && k.want_sysmem_on;
++        CHECK(ps.sysmem_emitted == (want_sys ? 1u : 0u) && ps.gmem_emitted == (want_sys ? 0u : 1u),
++              "%s: gmem=%llu sysmem=%llu, want %s", k.name, static_cast<unsigned long long>(ps.gmem_emitted),
++              static_cast<unsigned long long>(ps.sysmem_emitted), want_sys ? "sysmem" : "GMEM");
++        const uint64_t dc = b.zdd_clear - a.zdd_clear, de = b.zdd_empty - a.zdd_empty, dt = b.zdd_tiles - a.zdd_tiles;
++        CHECK(dc == ((want_sys && k.clear) ? 1u : 0u) && de == ((want_sys && !k.clear) ? 1u : 0u) &&
++                  (want_sys ? dt >= 1u : dt == 0u),
++              "%s: zdd clear+%llu empty+%llu tiles+%llu", k.name, static_cast<unsigned long long>(dc),
++              static_cast<unsigned long long>(de), static_cast<unsigned long long>(dt));
++        std::printf("%-40s word %s: gmem=%llu sysmem=%llu zdd clear+%llu empty+%llu tiles+%llu\n", k.name, on ? "on " : "off",
++                    static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
++                    static_cast<unsigned long long>(dc), static_cast<unsigned long long>(de), static_cast<unsigned long long>(dt));
++    }
++}
++
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++    static const char *const kModes[] = {"fbfe-on", "fbfe-off", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+@@ -4011,7 +4246,7 @@ int main(int argc, char **argv) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|fbfe-on|fbfe-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4329,6 +4564,20 @@ int main(int argc, char **argv) {
+                              : "old stream, output masks stay on, counters unchanged");
+         return 0;
+     }
++    // P3-8: fbfe-on / fbfe-off (the caller sets NM_A840_FBF_ELIDE=1 for fbfe-on; read once per process).
++    const bool fbfe_on = std::strcmp(argv[1], "fbfe-on") == 0;
++    if (fbfe_on || std::strcmp(argv[1], "fbfe-off") == 0) {
++        test_fbf_elide(fbfe_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: fb-fetch barrier elision and 0-draw demote %s: %s\n", argv[1],
++                    fbfe_on ? "tagged barriers of A840 sysmem passes wait for the reading draw's drain, disjoint scissors skip it, "
++                              "0-draw GMEM passes are emitted in sysmem, counters count them"
++                            : "old stream, tagged barrier emitted, every reading draw drained, 0-draw passes stay GMEM, counters unchanged");
++        return 0;
++    }
+     // T1 R2: bsafe-on / bsafe-off (the caller sets NATIVE_METAL_BINDLESS_SAFE=1 for bsafe-on; read once per process).
+     const bool bsafe_on = std::strcmp(argv[1], "bsafe-on") == 0;
+     if (bsafe_on || std::strcmp(argv[1], "bsafe-off") == 0) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index faeb02f..0b8ee94 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2084,6 +2084,14 @@ static inline BOOL nm_v2_is_strict_ro_texture_usage(MTLTextureUsage usage) {
+     return (usage != MTLTextureUsageUnknown) && ((usage & ~kAllowedRo) == 0);
+ }
+ 
++// P3 (patches 0176-): the nmv2-p3-* proof lines are written at most once every 10 s (a block of lines per process).
++static inline bool nm_v2_p3_log_due(void) {
++    static std::atomic<uint64_t> sLastNs{0};
++    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t last = sLastNs.load(std::memory_order_relaxed);
++    if (last != 0u && nowNs - last < 10000000000ULL) return false;
++    return sLastNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed);
++}
+ static inline uint64_t nm_v2_uptime_ns(void) {
+     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ }
+@@ -3967,6 +3975,23 @@ __attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
+     if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
+         setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
+ }
++// P3-8 nm-fbf-elide (NM-F180 / NM-F181 / NM-F094, methods of UniXNU/NativeMetal PR #73 / #74 and Pad 2 Pro Turnip 0029; written
++// fresh, values from our A840 pass state). The A840 sysmem passes' fragment -> fragment render-target barriers are tagged
++// (flush flavour 5 of nm_v2_batch_barrier: the general barrier of 0039 plus a mark) and the emitter holds them back for the
++// framebuffer-fetch drain of the next reading draw; draws behind disjoint scissors skip that drain; GMEM passes without a
++// draw are emitted in sysmem. Default off: boot word nm-fbf-elide=1 -> NM_A840_FBF_ELIDE=1 at dylib load (the emitter reads
++// that), or that env var for one process. nm-fbf-gmem on too: its fb-fetch-only barrier wins. Off: the stream before.
++__attribute__((constructor)) static void nm_v2_fbf_elide_bridge(void) {
++    if (getenv("NM_A840_FBF_ELIDE") == nullptr && nm_v2_boot_word_present("nm-fbf-elide=1"))
++        setenv("NM_A840_FBF_ELIDE", "1", 0);
++}
++static bool nm_v2_fbf_elide_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NM_A840_FBF_ELIDE");
++        return e != nullptr && e[0] == '1' && e[1] == '\0';
++    }();
++    return on;
++}
+ static bool nm_v2_fbf_gmem_on(void) {
+     static const bool on = []() {
+         const char *e = getenv("NM_A840_FBF_GMEM");
+@@ -8962,6 +8987,25 @@ nmv2_ios_root_unlocked:
+                                    (unsigned long long)nm_v2_t1::gBsHeapFills.load(std::memory_order_relaxed),
+                                    (unsigned long long)nm_v2_t1::gBsSlotResets.load(std::memory_order_relaxed),
+                                    (unsigned long long)nm_v2_t1::gBsHandleIds.load(std::memory_order_relaxed));
++                            // P3 (patches 0176-): the state of each P3 word as this process sees it (log only, at most every 10 s).
++                            if (nm_v2_p3_log_due()) {
++                                // P3-8 nm-fbf-elide (A840 only). deferred = fb-fetch barriers a sysmem pass held back, elided = taken
++                                // over by a reading draw's drain, dropped = no reading draw followed, disjoint_skips = drains skipped
++                                // for a disjoint scissor; zd_* = 0-draw GMEM passes emitted in sysmem (clear / load-store only) and the
++                                // active tiles whose load and store that saved.
++                                if (statsGen8) {
++                                    NmPm4P3Stats p3s{};
++                                    nm_pm4_a8xx_get_p3_stats(&p3s);
++                                    os_log(nm_v2_os_log(),
++                                           "nmv2-p3-fbfe fbf_elide=%u deferred=%llu elided=%llu dropped=%llu disjoint_skips=%llu "
++                                           "zd_clear=%llu zd_empty=%llu zd_tiles_saved=%llu",
++                                           p3s.fbfe_enabled, (unsigned long long)p3s.fbfe_deferred, (unsigned long long)p3s.fbfe_elided,
++                                           (unsigned long long)p3s.fbfe_dropped, (unsigned long long)p3s.fbfe_disjoint,
++                                           (unsigned long long)p3s.zdd_clear, (unsigned long long)p3s.zdd_empty,
++                                           (unsigned long long)p3s.zdd_tiles);
++                                }
++                                // P3 next
++                            }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -30977,7 +31021,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         } else {
+             // nm-fbf-gmem: an fb-fetch-only barrier is not drained when the planner may keep the pass in GMEM.
+             const bool drainThis = drain && !(fbFetchOnly && nm_v2_fbf_gmem_on());
+-            rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drainThis), 1u);
++            // nm-fbf-elide: the drained fb-fetch-only barrier goes out tagged (flush flavour 5) when the word is on and
++            // nm-fbf-gmem is not (it keeps its own fb-fetch-only barrier); the same general barrier otherwise.
++            const bool elidable = fbFetchOnly && drainThis && nm_v2_fbf_elide_on();
++            rc = nm_v2_batch_barrier(_cmdBuf->_batch,
++                                     elidable ? 5u : nm_v2_render_barrier_flush_arg(fbFetchOnly, drainThis), 1u);
+         }
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"render memoryBarrier failed"];
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 81033c3..04d94b2 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2731,6 +2731,24 @@ impl CommandPlan {
+         });
+     }
+ 
++    /// P3-8 (nm-fbf-elide): a render-encoder fragment -> fragment render-target barrier the encoder would have sent as a
++    /// framebuffer-fetch-only barrier, as the general barrier the Adreno 840 sends today (flush, invalidate, untracked,
++    /// so a pass that holds it still goes to sysmem exactly as before), tagged `FBF_ELIDABLE_HINT` in the unused
++    /// resource-hint word: the packed command carries inline_args[3] = 1, which the A840 emitter reads in a sysmem pass
++    /// without raster-order feedback (it then waits for the first reading draw's drain). Nothing else reads the tag.
++    pub fn explicit_barrier_fbf_elidable(&mut self) {
++        self.ops.push(PlannedOp::ExplicitBarrier {
++            flush_cache: true,
++            invalidate_cache: true,
++            fb_fetch_only: false,
++            cs_buf_only: false,
++            cs_tex_scope: false,
++            src_stages: 0,
++            dst_stages: 0,
++            res_hints: FBF_ELIDABLE_HINT,
++        });
++    }
++
+     pub fn explicit_barrier_stages(
+         &mut self,
+         flush_cache: bool,
+@@ -7297,7 +7315,8 @@ impl CommandPlan {
+                         // (32u) so the PM4 layer cleans dirty CCU conservatively
+                         // instead of leaving NM_DIRTY_CCU_* deadlocked (upstream
+                         // 0c9f0bf). Hazard-tracked barriers keep bit 5 clear.
+-                        [0, 0, 32u64, 0, 0]
++                        // P3-8: inline_args[3] = 1 marks the barrier nm-fbf-elide may hold back.
++                        [0, 0, 32u64, u64::from((res_hints & FBF_ELIDABLE_HINT) != 0), 0]
+                     };
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::Barrier as u16,
+@@ -7648,6 +7667,9 @@ pub struct PreparedInProcessBatch {
+     pub telemetry: BatchTelemetryStats,
+ }
+ 
++/// P3-8: marker in the resource-hint word of a general `ExplicitBarrier` (hint bits in use are 1, 2, 4, 16, 32).
++pub const FBF_ELIDABLE_HINT: u32 = 1 << 31;
++
+ const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
+ const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
+ const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
+@@ -10917,6 +10939,31 @@ mod occlusion_query_tests {
+         );
+     }
+ 
++    #[test]
++    fn explicit_barrier_fbf_elidable_tag() {
++        // P3-8 (nm-fbf-elide): the tagged barrier is the general barrier of today (flush + invalidate, untracked
++        // [0, 0, 32]) with inline_args[3] = 1; every other barrier keeps inline_args[3] = 0.
++        let reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut plan = CommandPlan::new(31, BackendKind::XnuAdreno, 0, 0);
++        plan.explicit_barrier_scoped(true, true, false, false);
++        plan.explicit_barrier_fbf_elidable();
++        plan.explicit_barrier_scoped(true, true, true, false);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let barriers: Vec<&NmCommandRecord> = cmds
++            .iter()
++            .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
++            .collect();
++        assert_eq!(barriers.len(), 3);
++        assert_eq!(barriers[0].inline_args, [0, 0, 32, 0, 0], "plain general barrier unchanged");
++        assert_eq!(barriers[1].inline_args, [0, 0, 32, 1, 0], "elidable barrier carries the tag");
++        assert_eq!(barriers[2].inline_args, [1, 0, 0, 0, 0], "fb_fetch_only barrier unchanged");
++        let want = command_flags::REQUIRES_CACHE_FLUSH | command_flags::REQUIRES_CACHE_INVALIDATE;
++        assert_eq!(barriers[0].flags & want, want);
++        assert_eq!(barriers[1].flags & want, want, "the tagged barrier flushes and invalidates like the general one");
++    }
++
+     #[test]
+     fn scoped_fence_and_staged_barrier_packing() {
+         // Stage-scoped MTLFence + staged explicit barrier (upstream UniXNU/NativeMetal
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 89ce63f..207f3b3 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -7265,6 +7265,12 @@ pub extern "C" fn nm_v2_batch_barrier(
+         let Ok(mut p) = b.plan.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        // P3-8 (nm-fbf-elide): 5 = the general barrier of a fragment -> fragment render-target barrier, tagged as one the
++        // A840 emitter may hold back for the next framebuffer-fetch drain (boot word nm-fbf-elide=1).
++        if flush_cache == 5 {
++            p.explicit_barrier_fbf_elidable();
++            return NM_V2_OK;
++        }
+         let fb_fetch_only = flush_cache == 2;
+         let cs_buf_only = flush_cache == 3;
+         let cs_tex_scope = flush_cache == 4;
+-- 
+2.43.0
+
