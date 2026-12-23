@@ -320,7 +320,7 @@ same blended full-screen draw into a compressed and a plain target) is that of m
 | 0184 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,scanout_verdict.h,tests/scanout_verdict_test.cpp}` (SPDX MIT) | own code: one scanoutubwc verdict rule (yes / no / not measured) for the single run and `--scanout-compare`: a verdict only when every frame used ran in system memory (run with `NATIVE_METAL_FORCE_SYSMEM=1`, value recorded), the UBWC pass counter says 1 for the compressed and 0 for the IOSurface target, the pictures agree and the two blocks of each target agree within 10 %; yes only when the fixed-function and the framebuffer-fetch ratio are both at most 0.5; the same text in every layer; the scene runs only when `--only` names it; host test `scanout_verdict_test`; measurement only |
 | 0185 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,scanout_verdict.h,tests/scanout_verdict_test.cpp}` (SPDX MIT) | own code: a desktop content block whose p75 minus p25 is more than 10 % of its median gives "not measured" (something else was drawing); the single run prints `SCANOUT-UBWC provisional worth=`; the verdict comment says no above 0.5; more host-test cases; measurement only |
 
-## Patches 0186-0193 (22-23 Dec 2026, from snapdragon-hackintosh-x1 888547a and NativeMetal pull request 81)
+## Patches 0186-0194 (22-23 Dec 2026, from snapdragon-hackintosh-x1 888547a and NativeMetal pull request 81)
 
 From material under MIT (`NOTICE` item 43) and BSD-2-Clause-Patent (`NOTICE` items 37 and 44). 0186 is adapted from an MIT
 patch and takes names, a few statements and parts of its tests; 0187 has a few lines in common with its source; the rest
@@ -336,6 +336,7 @@ is written fresh. All of it is in files that carry SPDX `MIT` or belong to a cra
 | 0191 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: a wide-colour window without a colour space of its own gets extended sRGB as its default |
 | 0192 | `.mm` (SPDX MIT) | own code: the `nmv2-apps` state line is written once per process |
 | 0193 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: the driver's own staged copies of a wide-colour picture are not refused; a copy of a whole picture to or from an imported surface with 10-bit codes is |
+| 0194 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: a wide-colour picture without compression, levels or layers is made in the half-float format chosen for it, not in the 10-bit one of its description; the test compares every storage mode |
 
 ## UniXNU/NativeMetal at f884d7ea60
 
