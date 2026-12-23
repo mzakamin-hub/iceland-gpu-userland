@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:17:56 +0200
+Subject: [PATCH] Guard nm_v2_seed_pack_on with NM_V2_HAS_AIR_COMPILER &&
+ NM_V2_HAS_AIR_CACHE
+
+All three callers of nm_v2_seed_pack_on() live inside nm_v2_bundle_air_seed_pack_path(), which is compiled only when both NM_V2_HAS_AIR_COMPILER and NM_V2_HAS_AIR_CACHE are 1. Host test builds pass -DNM_V2_NO_AIR_COMPILER=1 with -Werror, leaving nm_v2_seed_pack_on() unused and failing -Wunused-function.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 959d8fc..a0e6e5d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4105,6 +4105,7 @@ static uint32_t nm_v2_commit_offload_ops(void) {
+ // that may keep nothing. Each program in it is checked against the driver version, the chip and its checksum before it is
+ // used. Default off until the tablet passes: on with the boot word nm-pack=1, or NATIVE_METAL_SEED_PACK=1 for one process
+ // (=0 wins over the word).
++#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
+ static bool nm_v2_seed_pack_on(void) {
+     static const bool on = []() -> bool {
+         const char *e = getenv("NATIVE_METAL_SEED_PACK");
+@@ -4113,6 +4114,7 @@ static bool nm_v2_seed_pack_on(void) {
+     }();
+     return on;
+ }
++#endif
+ // Shaders are compiled at the same time by all threads that ask, with one compiler for the process (nm_air_compile_shared):
+ // no thread waits for another one's compile, equal requests are joined, and at most two programs that need hundreds of
+ // megabytes run at once. Off, every compile of a device waits for the one before it, and three asynchronous requests run at

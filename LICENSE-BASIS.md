@@ -338,7 +338,7 @@ is written fresh. All of it is in files that carry SPDX `MIT` or belong to a cra
 | 0193 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: the driver's own staged copies of a wide-colour picture are not refused; a copy of a whole picture to or from an imported surface with 10-bit codes is |
 | 0194 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: a wide-colour picture without compression, levels or layers is made in the half-float format chosen for it, not in the 10-bit one of its description; the test compares every storage mode |
 
-## Patches 0195-0211 (22-23 Dec 2026, driver2 and driver3)
+## Patches 0195-0212 (22-23 Dec 2026, driver2 and driver3)
 
 From material under MIT (`NOTICE` items 2, 4, 37) and BSD-2-Clause-Patent (`NOTICE` item 44). 0195-0204 carry the
 sandboxed shader store, long function names, URL library loading, GMEM LRZ hazard rule, compressed mip copy, and
@@ -369,6 +369,7 @@ written anew), shader store format 12, the `nm-pack` switch, the `nm-gpubench` `
 | 0209 | `tools/nm-gpubench/{README.md,nm_gpubench.mm}` (SPDX MIT) | own code: `parcompile` benchmark scene |
 | 0210 | `cpp/air-to-nir/{README.md,src/nm_words.hpp,tests/*,tools/*}` (SPDX MIT) | own code: `NMAIRPK1` shader pack tools and tests |
 | 0211 | `cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp` (SPDX MIT) | own code: update large-program limit comment after 0205 |
+| 0212 | `.mm` (SPDX MIT) | own code: guard `nm_v2_seed_pack_on()` with `NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE` to match all callers (`-Wunused-function` with `-DNM_V2_NO_AIR_COMPILER=1`) |
 
 ## UniXNU/NativeMetal at f884d7ea60
 
