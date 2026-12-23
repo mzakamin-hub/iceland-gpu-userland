@@ -172,4 +172,35 @@ for chip in 0x43050a01 0x44050a31; do
     mkdir -p "$W/out-$chip"
     "$W/a8xx_live_route_test" "$W/out-$chip" "$chip" "$W/$chip"/*.batch 2>&1 | tee -a "$log"
 done
+# Patch 0198: GMEM LRZ write-disable rule, default on and switched off.
+"$W/a8xx_perf_rules_test" gmemlrz-on 2>&1 | tee -a "$log"
+NM_A840_GMEM_LRZ=0 "$W/a8xx_perf_rules_test" gmemlrz-off 2>&1 | tee -a "$log"
+# Patch 0196 / 0204: sandboxed shader-store path checks, no flush, library entry checks, module-folder recovery.
+"${cxx[@]}" "$N/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp" -o "$W/nm_shcache_files_test" 2>&1 \
+    | tee -a "$log"
+"$W/nm_shcache_files_test" 2>&1 | tee -a "$log"
+# Patch 0195: arbitrarily long AIR function names (no Mesa).
+"${air[@]}" -DNM_ICELAND_BUILD_TAG='"0123456789ab"' \
+    "$N/cpp/air-to-nir/src/mtlb_parser.cpp" "$N/cpp/air-to-nir/src/bitcode_reader.cpp" \
+    "$N/cpp/air-to-nir/src/air_metadata.cpp" "$N/cpp/air-to-nir/src/air_to_nir_cabi.cpp" \
+    "$N/cpp/air-to-nir/src/air_cache.cpp" "$N/cpp/air-to-nir/tests/test_air_long_names.cpp" \
+    -o "$W/test_air_long_names" 2>&1 | tee -a "$log"
+"$W/test_air_long_names" 2>&1 | tee -a "$log"
+# Patch 0206: parallel shader compilation without Mesa, under ASan/UBSan and TSan.
+air_par_src=("$N/cpp/air-to-nir/src/air_cache.cpp" "$N/cpp/air-to-nir/src/mtlb_parser.cpp"
+             "$N/cpp/air-to-nir/src/bitcode_reader.cpp" "$N/cpp/air-to-nir/src/air_metadata.cpp"
+             "$N/cpp/air-to-nir/tests/test_air_shared_compile.cpp")
+"${air[@]}" -DNM_ICELAND_BUILD_TAG='"0123456789ab"' "${air_par_src[@]}" -o "$W/test_air_shared_compile_asan" 2>&1 \
+    | tee -a "$log"
+mkdir -p "$W/par-empty-asan"
+"$W/test_air_shared_compile_asan" "$W/par-empty-asan" 2>&1 | tee -a "$log"
+xcrun clang++ -std=c++20 -isysroot "$SDK_PATH" -O1 -Wall -Wextra -Wno-missing-field-initializers -Werror \
+    -fsanitize=thread -fno-omit-frame-pointer -I"$N/cpp/air-to-nir/include" -I"$N/cpp/air-to-nir/src" \
+    -DNM_ICELAND_BUILD_TAG='"0123456789ab"' "${air_par_src[@]}" -o "$W/test_air_shared_compile_tsan" 2>&1 \
+    | tee -a "$log"
+mkdir -p "$W/par-empty-tsan"
+"$W/test_air_shared_compile_tsan" "$W/par-empty-tsan" 2>&1 | tee -a "$log"
+# Patch 0210: NMAIRPK1 shader pack tool tests (no Mesa).
+python3 "$N/cpp/air-to-nir/tests/test_air_pack.py" --cxx clang++ 2>&1 | tee -a "$log"
+
 grep -c '^PASS' "$log" | sed 's/^/PASS lines: /' | tee -a "$log"

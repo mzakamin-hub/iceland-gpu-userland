@@ -338,6 +338,38 @@ is written fresh. All of it is in files that carry SPDX `MIT` or belong to a cra
 | 0193 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: the driver's own staged copies of a wide-colour picture are not refused; a copy of a whole picture to or from an imported surface with 10-bit codes is |
 | 0194 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: a wide-colour picture without compression, levels or layers is made in the half-float format chosen for it, not in the 10-bit one of its description; the test compares every storage mode |
 
+## Patches 0195-0211 (22-23 Dec 2026, driver2 and driver3)
+
+From material under MIT (`NOTICE` items 2, 4, 37) and BSD-2-Clause-Patent (`NOTICE` item 44). 0195-0204 carry the
+sandboxed shader store, long function names, URL library loading, GMEM LRZ hazard rule, compressed mip copy, and
+per-draw CPU reductions (with Mesa `tu_lrz.cc` rules cited by name only and the `bc` copy cases written fresh).
+0205 carries the `ir3` register spiller live-only next-use fix and failed-allocation check (MIT, from
+`UniXNU/NativeMetal` pull request 102 `8900afbab2` and `onepluspad-2pro-macos` `e83fd191b5`). 0206-0211 carry
+parallel shader compilation (method of `UniXNU/NativeMetal` pull request 96 `a21c97df71`, BSD-2-Clause-Patent,
+written anew), shader store format 12, the `nm-pack` switch, the `nm-gpubench` `parcompile` scene, the pack tools
+(`NMAIRPK1`), and the updated large-program comment. All patches are applied to MIT files in `nm/` (`0205` adds
+`patches/0009-ir3-spill-next-use-of-live-values.patch` and its `manifests/mesa_pin.json` entry).
+
+| Patch | File(s) touched (licence) | Basis |
+| --- | --- | --- |
+| 0195 | `cpp/air-to-nir/{include,src,tests}/*`, `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: one name pool for arbitrarily long AIR function names |
+| 0196 | `objc/NativeAdrenoMetalV2/{nm_shcache_files.h,tests/nm_shcache_files_test.cpp,.mm}` (SPDX MIT) | own code: sandboxed shader-store path check without flush, validated library files |
+| 0197 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: open library URLs by path regardless of scheme |
+| 0198 | `cpp/pm4-{a740,a8xx}/*`, `.mm`, `tools/nm-gpubench/*` (SPDX MIT) | own code: disable GMEM LRZ writes after draws that let earlier colour show (rules following Mesa `tu_lrz.cc`) |
+| 0199 | `.mm`, `tests/nmv2_objc_runtime_test.mm`, `tools/nm-gpubench/*` (SPDX MIT) | own code: single-level compressed texture copy (cases following `UniXNU-tb710fu` `048fc482d8` patch 0053, written anew) |
+| 0200 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: less per-draw CPU overhead and submit-threshold boot word (merge-resolved cleanly with 0189) |
+| 0201 | `.mm` (SPDX MIT) | own code: clarify comment beside compressed level copy |
+| 0202 | `.mm` (SPDX MIT) | own code: emit long function name log line when compiled |
+| 0203 | `tools/nm-gpubench/nm_gpubench.mm` (SPDX MIT) | own code: reversed-depth coverage in early-depth-table test |
+| 0204 | `objc/NativeAdrenoMetalV2/nm_shcache_files.h`, `tests/nm_shcache_files_test.cpp` (SPDX MIT) | own code: tolerate damaged file in Clang module cache folder |
+| 0205 | `manifests/mesa_pin.json`, `patches/0009-ir3-spill-next-use-of-live-values.patch` (MIT) | `UniXNU/NativeMetal` PR 102 `8900afbab2` (live-only next-use distances) and `onepluspad-2pro-macos` `e83fd191b5` (allocation failure check); drops unused `gcm` env static |
+| 0206 | `cpp/air-to-nir/{include,src,tests}/*`, `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: parallel shader compilation (`nm-par`, default off), method of `UniXNU/NativeMetal` PR 96 `a21c97df71` |
+| 0207 | `cpp/air-to-nir/{include,src,tests}/*`, `.mm` (SPDX MIT) | own code: shader store format 12 recording program description |
+| 0208 | `.mm` (SPDX MIT) | own code: ready-made shader pack switch (`nm-pack`, default off) |
+| 0209 | `tools/nm-gpubench/{README.md,nm_gpubench.mm}` (SPDX MIT) | own code: `parcompile` benchmark scene |
+| 0210 | `cpp/air-to-nir/{README.md,src/nm_words.hpp,tests/*,tools/*}` (SPDX MIT) | own code: `NMAIRPK1` shader pack tools and tests |
+| 0211 | `cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp` (SPDX MIT) | own code: update large-program limit comment after 0205 |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

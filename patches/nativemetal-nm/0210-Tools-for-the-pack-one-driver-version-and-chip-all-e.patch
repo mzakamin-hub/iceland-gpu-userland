@@ -1,0 +1,1155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 04:40:36 +0200
+Subject: [PATCH 210/211] Tools for the pack: one driver version and chip, all
+ entries found, programs built again and compared
+
+pack_air_cache.py
+- takes the build tag and the chip and leaves everything else out. A store
+  keeps the entries of older versions, and a pack of all of them helps nobody
+  who expects one for his version. When nothing is left, no pack is made.
+- finds the entries of sandboxed programs, functions<number>.data.
+- leaves out files that are cut off or damaged, and stops when two entries of
+  one version hold different code for the same program.
+- --list writes the programs of the entries, whatever version compiled them.
+
+build_air_programs.py, nm_air_build_programs.cpp (new) compile such a list
+again for the driver version of this tree, on another machine. The result is
+only good when that machine compiles as the device's driver does:
+- The compiler is built by clang, as the driver is; a Mesa built by g++ is
+  refused. The same sources built by g++ give other machine code for 71 % of
+  the desktop's programs, because g++ evaluates the arguments of a function in
+  another order.
+- What the device has compiled itself with this version is compared byte by
+  byte. One difference, and the result must not be used. A difference is
+  possible: the sort of the C library decides the order of equal elements in
+  two places of Mesa, and the BSD kind of sort gives other code than that of
+  Linux for 55 of 3,368 programs (none of the window system's own).
+- Each request that is made again must have the key of its entry.
+
+precompile_corpus.py and run_air_tests.py did not build in this tree (no build
+tag, a warning as error); they do again, the first with clang.
+
+New: tests/test_air_pack.py, the pack from two driver versions, tool and
+reader, 24 checks, no Mesa. run_air_tests.py runs it, and
+test_air_shared_compile without Mesa and with it.
+
+Checked on a PC with the real compiler and the libraries of macOS 27.3:
+a store of 400 programs (one with a linked, one with a stitched function) is
+listed and built again. For the same version all 400 are byte for byte those
+of the store; for another version all 400 are found in its pack and are what
+its compiler makes; the pack of the first version gives the other one nothing.
+A Mesa built by g++ is refused, and a store filled by a driver built by g++ is
+noticed by the comparison.
+
+What a pack holds was made from the system's own programs. It is made and kept
+on the owner's machine and does not belong into a repository; the README says
+how.
+---
+ cpp/air-to-nir/README.md                      |  33 +-
+ cpp/air-to-nir/src/nm_words.hpp               |   2 +-
+ cpp/air-to-nir/tests/test_air_pack.cpp        | 107 ++++++
+ cpp/air-to-nir/tests/test_air_pack.py         | 158 ++++++++
+ cpp/air-to-nir/tools/build_air_programs.py    |  86 +++++
+ .../tools/nm_air_build_programs.cpp           | 336 ++++++++++++++++++
+ cpp/air-to-nir/tools/pack_air_cache.py        | 148 ++++++--
+ cpp/air-to-nir/tools/precompile_corpus.py     |  22 +-
+ cpp/air-to-nir/tools/run_air_tests.py         |  27 +-
+ 9 files changed, 880 insertions(+), 39 deletions(-)
+ create mode 100644 cpp/air-to-nir/tests/test_air_pack.cpp
+ create mode 100644 cpp/air-to-nir/tests/test_air_pack.py
+ create mode 100644 cpp/air-to-nir/tools/build_air_programs.py
+ create mode 100644 cpp/air-to-nir/tools/nm_air_build_programs.cpp
+
+diff --git a/cpp/air-to-nir/README.md b/cpp/air-to-nir/README.md
+index 02033e7..60955ef 100644
+--- a/cpp/air-to-nir/README.md
++++ b/cpp/air-to-nir/README.md
+@@ -95,7 +95,38 @@ python3 cpp/air-to-nir/tools/check_arm64e_vm.py
+ 
+ ### 3. Phase 4 Offline Corpus Precompiler & Atomic Cache Builder
+ ```bash
+-python3 cpp/air-to-nir/tools/precompile_corpus.py \
++python3 cpp/air-to-nir/tools/precompile_corpus.py --build-tag <12 hex digits> \
+   --cache-dir <output_cache_dir> \
+   --report-json <output_report.json>
+ ```
++
++## Ready-made shaders: the pack in the bundle
++
++`NMAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack` is a read-only file of store entries. With the boot word `nm-pack=1` (or
++`NATIVE_METAL_SEED_PACK=1` for one process) the driver looks there first, then in its store, and compiles only what neither has. It works with
++`nm-disk-cache=0` too, and in sandboxes that may not keep anything. A pack is good for one driver version and one chip: the key of an entry
++contains both, each entry names them again and has a checksum, so a pack of another version is never used. The line `nmv2-seed-pack fits
++programs=N bytes=N rev=<build tag>` says once per process what the driver found.
++
++What the pack holds was compiled from the system's own programs. Make it and keep it on your own machine; it does not belong into a
++repository or a public build.
++
++1. **Collect.** Let the device run with its store on (no `nm-disk-cache=0`), then copy the entries. As root on the device:
++   ```bash
++   find /private/var/tmp/NMAdrenoMetal.cache /private/var/folders -type f \( -name '*.nmir3' -o -path '*/NativeAdrenoMetalV2-air-cache/functions*.data' \) \
++     -print0 2>/dev/null | tar --null -czf - -T - > store.tar.gz
++   ```
++2. **Pack** what this driver version compiled itself (the build tag is `rev=` in the log line `nmv2-air-cache`):
++   ```bash
++   python3 cpp/air-to-nir/tools/pack_air_cache.py --stage-dir store --build-tag <tag> --chip 0x44050a31 --out air-cache.nmpack
++   ```
++3. **For a new driver version**, before the device has run it: every entry says which program it is, so the same programs can be compiled again.
++   ```bash
++   python3 cpp/air-to-nir/tools/build_air_programs.py --entries store --libraries <the system's root folder> --build-tag <new tag> \
++     --mesa-src <src> --mesa-build <build, by clang> --out stage
++   python3 cpp/air-to-nir/tools/pack_air_cache.py --stage-dir stage --build-tag <new tag> --chip 0x44050a31 --out air-cache.nmpack
++   ```
++   This machine must compile exactly as the driver does, and that is not certain: on Linux the C library sorts equal elements in another
++   order than on macOS, which gives other registers for about 2 % of the programs. As soon as the device has compiled a part of the programs
++   with the new version, run step 3 again with those entries: it compares them byte by byte and says whether the result may be used. Entries
++   from the device itself (steps 1 and 2) are always right.
+diff --git a/cpp/air-to-nir/src/nm_words.hpp b/cpp/air-to-nir/src/nm_words.hpp
+index e49207d..8b03cfd 100644
+--- a/cpp/air-to-nir/src/nm_words.hpp
++++ b/cpp/air-to-nir/src/nm_words.hpp
+@@ -14,7 +14,7 @@
+ namespace nm_air_words {
+ 
+ // True when `off_word` (for example "nm-ro-prune=0") is on the boot line as a whole word, or `env` is "1".
+-inline bool off(const char *off_word, const char *env) {
++inline bool off([[maybe_unused]] const char *off_word, const char *env) {
+ #if defined(__APPLE__)
+     char args[2048];
+     size_t len = sizeof(args) - 1;
+diff --git a/cpp/air-to-nir/tests/test_air_pack.cpp b/cpp/air-to-nir/tests/test_air_pack.cpp
+new file mode 100644
+index 0000000..f429390
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_pack.cpp
+@@ -0,0 +1,107 @@
++// SPDX-License-Identifier: MIT
++// The store and pack side of test_air_pack.py: a small stand-in for the driver, without Mesa. Its build tag
++// (-DNM_ICELAND_BUILD_TAG) is its driver version.
++//   store DIR CHIP FIRST COUNT   entries of the programs FIRST ... FIRST + COUNT - 1, as the driver stores them
++//   read PACK CHIP FIRST COUNT   asks the pack for them; prints how each request ended
++//   info PACK CHIP               what the pack says about itself
++#include "air_to_nir/air_cache_cabi.h"
++#include "air_to_nir/compiler_revision.h"
++#include "cleanroom_sibling_mtlb_fixture.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++extern "C" const char *nm_air_compiler_revision(void) { return NM_AIR_COMPILER_REVISION; }
++extern "C" int nm_air_a840_imm_preamble_enabled(void) { return 1; }
++extern "C" void nm_air_shader_free(NmAirCompiledShader *shader) {   // only what this program fills
++    if (!shader) return;
++    std::free(shader->ir3_bytes);
++    std::free(shader->reflection.bindings);
++    std::memset(shader, 0, sizeof(*shader));
++}
++extern "C" NmAirStatus nm_air_compile(NmAirCompiler *, const NmAirCompileRequest *, NmAirCompiledShader *) { std::abort(); }
++extern "C" uint32_t nm_air_compiler_chip_id(const NmAirCompiler *) { std::abort(); }
++
++namespace {
++// Program n is the function "f<n>" of a library of its own, with n % 4 constants.
++struct Program {
++    std::vector<uint8_t> code, library, ir3;
++    std::string name;
++    std::vector<NmAirFuncConstValue> constants;
++    NmAirBinding binding{};
++    NmAirCompileRequest req{};
++    NmAirCompiledShader shader{};
++
++    Program(uint32_t chip, uint32_t n) : code(64u + n % 7u, static_cast<uint8_t>(n)), ir3(256u + 8u * (n % 50u)), name("f" + std::to_string(n)) {
++        static constexpr uint8_t kMagic[4] = {'B', 'C', 0xc0, 0xde};
++        std::memcpy(code.data(), kMagic, sizeof(kMagic));
++        std::memcpy(code.data() + 4, &n, sizeof(n));
++        library = nm_test_fixture::build_synthetic_mtlb({{name, 1, code.data(), code.size(), true}});
++        for (size_t i = 0; i < ir3.size(); ++i) ir3[i] = static_cast<uint8_t>(n * 13u + i);
++        for (uint32_t i = 0; i < n % 4u; ++i) {
++            NmAirFuncConstValue v{};
++            v.index = 10u * i + 1u;
++            v.type = NM_AIR_FC_MAKE_TYPE(NM_AIR_FC_UINT32, 1);
++            v.size = 4u;
++            std::memcpy(v.data, &n, 4u);
++            constants.push_back(v);
++        }
++        req.metallib_bytes = library.data();
++        req.metallib_size = library.size();
++        req.function_name = name.c_str();
++        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
++        req.local_size_override[0] = n % 3u;
++        req.func_constants = constants.data();
++        req.func_constant_count = static_cast<uint32_t>(constants.size());
++        shader.ir3_bytes = ir3.data();
++        shader.ir3_byte_count = ir3.size();
++        shader.reflection.chip_id = chip;
++        shader.reflection.binary_bytes = static_cast<uint32_t>(ir3.size());
++        std::snprintf(binding.name, sizeof(binding.name), "b%u", n);
++        shader.reflection.bindings = &binding;
++        shader.reflection.binding_count = 1u;
++    }
++};
++} // namespace
++
++int main(int argc, char **argv) {
++    const std::string mode = argc > 1 ? argv[1] : "";
++    if (argc < 4) return 2;
++    const uint32_t chip = static_cast<uint32_t>(std::strtoul(argv[3], nullptr, 0));
++    if (mode == "info") {
++        NmAirPackInfo info{};
++        const NmAirCacheStatus st = nm_air_cache_pack_info(argv[2], chip, 1, &info);
++        std::printf("%s programs=%u bytes=%llu revision=%s\n",
++                    st == NM_AIR_CACHE_HIT ? "fits" : st == NM_AIR_CACHE_ERR_MISMATCH ? "other" : st == NM_AIR_CACHE_MISS ? "none" : "broken",
++                    info.programs, static_cast<unsigned long long>(info.bytes), info.revision);
++        return 0;
++    }
++    if (argc < 6) return 2;
++    const uint32_t first = static_cast<uint32_t>(std::atoi(argv[4])), count = static_cast<uint32_t>(std::atoi(argv[5]));
++    uint32_t right = 0u, wrong = 0u, miss = 0u, mismatch = 0u, corrupt = 0u, stored = 0u;
++    for (uint32_t n = first; n < first + count; ++n) {
++        const Program p(chip, n);
++        NmAirCacheKey key{};
++        if (nm_air_cache_compute_key(chip, &p.req, &key) != NM_AIR_OK) return 1;
++        if (mode == "store") {
++            if (nm_air_cache_store_ex(argv[2], &key, &p.shader, &p.req) == NM_AIR_CACHE_STORED) ++stored;
++            continue;
++        }
++        NmAirCompiledShader s{};
++        const NmAirCacheStatus st = nm_air_cache_load_pack_ex(argv[2], chip, &key, 1, &s);
++        if (st == NM_AIR_CACHE_HIT) {
++            const bool same = s.ir3_byte_count == p.ir3.size() && std::memcmp(s.ir3_bytes, p.ir3.data(), p.ir3.size()) == 0 &&
++                              s.reflection.binding_count == 1u && std::strcmp(s.reflection.bindings[0].name, p.binding.name) == 0;
++            ++(same ? right : wrong);
++        } else {
++            ++(st == NM_AIR_CACHE_MISS ? miss : st == NM_AIR_CACHE_ERR_MISMATCH ? mismatch : corrupt);
++        }
++        nm_air_shader_free(&s);
++    }
++    if (mode == "store") std::printf("stored=%u\n", stored);
++    else std::printf("right=%u wrong=%u miss=%u mismatch=%u corrupt=%u\n", right, wrong, miss, mismatch, corrupt);
++    return 0;
++}
+diff --git a/cpp/air-to-nir/tests/test_air_pack.py b/cpp/air-to-nir/tests/test_air_pack.py
+new file mode 100644
+index 0000000..baf5351
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_pack.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++"""The read-only shader pack from end to end, without Mesa and without a device: entries stored by two driver versions
++(test_air_pack.cpp built with two build tags), tools/pack_air_cache.py, and the driver's reader.
++
++  test_air_pack.py [--cxx CXX] [--work DIR]      exit code 0: all passed
++"""
++import argparse
++import json
++import os
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++AIR = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(AIR / "tools"))
++import pack_air_cache  # noqa: E402
++
++A, B = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
++CHIP, OTHER_CHIP = "0x44050a31", "0x43050a01"
++failed = 0
++
++
++def check(what, ok, more=""):
++    global failed
++    failed += not ok
++    print(f"{'PASS' if ok else 'FAIL'}: pack, {what}{'' if ok else ': ' + str(more)}")
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--cxx", default=os.environ.get("CXX", "clang++"))
++    ap.add_argument("--work", type=Path)
++    args = ap.parse_args()
++    w = args.work or Path(tempfile.mkdtemp(prefix="nm_air_pack_"))
++    w.mkdir(parents=True, exist_ok=True)
++    for tag in (A, B):
++        subprocess.check_call([*args.cxx.split(), "-std=c++20", "-O1", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
++                               "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", f'-DNM_ICELAND_BUILD_TAG="{tag}"',
++                               f"-I{AIR}/include", f"-I{AIR}/src", f"{AIR}/tests/test_air_pack.cpp", f"{AIR}/src/air_cache.cpp",
++                               f"{AIR}/src/mtlb_parser.cpp", "-o", str(w / tag)])
++
++    def driver(tag, *a):
++        return subprocess.run([str(w / tag), *map(str, a)], capture_output=True, text=True, check=True).stdout.strip()
++
++    def store(tag, where, first, count, chip=CHIP):
++        assert driver(tag, "store", where, chip, first, count) == f"stored={count}"
++
++    def read(tag, pack, first, count, chip=CHIP):
++        return dict(x.split("=") for x in driver(tag, "read", pack, chip, first, count).split())
++
++    def pack(tag, out, *dirs, chip=CHIP):
++        cmd = [sys.executable, str(AIR / "tools/pack_air_cache.py"), "--build-tag", tag, "--chip", chip, "--out", str(out)]
++        r = subprocess.run(cmd + [x for d in dirs for x in ("--stage-dir", str(d))], capture_output=True, text=True)
++        return r.returncode, r.stdout + r.stderr
++
++    # A store as a device has it after an update: 40 programs of version a, 30 of version b (20 of them the same ones), some for
++    # another chip, what programs in a sandbox kept under other names, and a file cut off by a power loss.
++    dev = w / "device"
++    store(A, dev / "NMAdrenoMetal.cache/air-v3", 0, 40)
++    store(B, dev / "NMAdrenoMetal.cache/air-v3", 20, 30)
++    store(A, dev / "NMAdrenoMetal.cache/air-v3", 0, 5, OTHER_CHIP)
++    boxed = dev / "C/com.example.browser/com.apple.metal/NativeAdrenoMetalV2-air-cache"
++    boxed.mkdir(parents=True)
++    store(A, boxed, 100, 12)
++    names = sorted(p.name for p in boxed.iterdir())
++    check("a sandboxed program keeps functions<number>.data", len(names) == 12 and all(n.startswith("functions") and n.endswith(".data") for n in names), names[:2])
++    torn = next(iter(sorted((dev / "NMAdrenoMetal.cache/air-v3").rglob("*.nmir3"))))
++    whole = torn.read_bytes()
++    cut = w / "torn"
++    cut.mkdir()
++    (cut / torn.name).write_bytes(whole[: len(whole) // 2])
++
++    # Each version gets a pack of its own out of the same store.
++    rc, text = pack(A, w / "a.nmpack", dev, cut)
++    check("of a mixed store only the wanted version and chip are packed", rc == 0 and "52 programs" in text and "30 of bbbbbbbbbbbb" in text and
++          "5 for other chips" in text and "1 damaged" in text, text)
++    r = read(A, w / "a.nmpack", 0, 40)
++    check("every program is there, with its code and tables", r["right"] == "40" and r["wrong"] == "0", r)
++    r = read(A, w / "a.nmpack", 100, 12)
++    check("those of the sandboxed program too", r["right"] == "12", r)
++    r = read(A, w / "a.nmpack", 500, 10)
++    check("others are not", r == {"right": "0", "wrong": "0", "miss": "10", "mismatch": "0", "corrupt": "0"}, r)
++    check("the pack names its version", driver(A, "info", w / "a.nmpack", CHIP).startswith("fits programs=52 ") and
++          driver(A, "info", w / "a.nmpack", CHIP).endswith("+iceland-" + A), driver(A, "info", w / "a.nmpack", CHIP))
++
++    # A pack of another version or for another chip is never used.
++    r = read(B, w / "a.nmpack", 0, 60)
++    check("another version finds nothing in it", r["right"] == r["wrong"] == "0", r)
++    check("and is told so", driver(B, "info", w / "a.nmpack", CHIP).startswith("other "))
++    r = read(A, w / "a.nmpack", 0, 40, OTHER_CHIP)
++    check("another chip finds nothing in it", r["right"] == r["wrong"] == "0", r)
++    rc, text = pack(B, w / "b.nmpack", dev)
++    r = read(B, w / "b.nmpack", 20, 30)
++    check("version b gets all of its own", rc == 0 and r["right"] == "30", (text, r))
++
++    # A pack somebody else made of everything there is: each program is still checked by itself.
++    entries, _ = pack_air_cache.read_entries([dev])
++    pack_air_cache.write_pack({e.key: e.blob for e in entries}, w / "mixed.nmpack")
++    ra, rb = read(A, w / "mixed.nmpack", 0, 40), read(B, w / "mixed.nmpack", 20, 30)
++    check("a mixed pack serves both versions, each its own", ra["right"] == "40" and rb["right"] == "30" and ra["wrong"] == rb["wrong"] == "0", (ra, rb))
++    lie = {e.key: e.blob for e in entries if e.tag == A and e.chip == int(CHIP, 0)}
++    other = {e.key: e.blob for e in entries if e.tag == B}
++    pack_air_cache.write_pack(dict(zip(sorted(lie), (other[k] for k in sorted(other)))), w / "lie.nmpack")
++    r = read(A, w / "lie.nmpack", 0, 40)
++    check("entries of b under keys of a are refused", r["right"] == r["wrong"] == "0" and int(r["mismatch"]) > 0, r)
++
++    # What cannot be a pack.
++    rc, text = pack("cccccccccccc", w / "c.nmpack", dev)
++    check("no pack when nothing of the version is there", rc == 1 and not (w / "c.nmpack").exists() and "no pack made" in text, text)
++    good = (w / "a.nmpack").read_bytes()
++    for name, data in (("bad magic", b"NMAIRPK2" + good[8:]), ("cut off in the table", good[:1000]), ("empty", b""),
++                       ("too many programs", good[:8] + struct.pack("<I", 1 << 24) + good[12:])):
++        (w / "bad.nmpack").write_bytes(data)
++        r = read(A, w / "bad.nmpack", 0, 40)
++        check(f"a broken pack is refused ({name})", r["right"] == r["wrong"] == "0" and driver(A, "info", w / "bad.nmpack", CHIP).startswith("broken"), r)
++    flipped = bytearray(good)
++    for i in range(16 + 52 * 48 + 200, len(good), 97):
++        flipped[i] ^= 1
++    (w / "bad.nmpack").write_bytes(bytes(flipped))
++    r = read(A, w / "bad.nmpack", 0, 40)
++    check("a damaged program is refused", r["right"] == r["wrong"] == r["miss"] == "0", r)
++    check("no pack, no harm", driver(A, "info", w / "none.nmpack", CHIP).startswith("none ") and read(A, w / "none.nmpack", 0, 3)["miss"] == "3")
++
++    # The same program twice: the same code is fine, other code is a finding.
++    twin = w / "twin"
++    shutil.copytree(dev / "NMAdrenoMetal.cache", twin)
++    rc, text = pack(A, w / "twice.nmpack", dev, twin)
++    check("a program that is there twice is packed once", rc == 0 and "52 programs" in text and "40 there twice" in text, text)
++    victim = next(e for e in pack_air_cache.read_entries([twin])[0] if e.tag == A and e.chip == int(CHIP, 0))
++    at = 128 + struct.unpack_from("<I", victim.blob, 20)[0] + 700
++    blob = bytearray(victim.blob)
++    blob[at] ^= 1
++    blob[96:128] = __import__("hashlib").sha256(bytes(blob[:96] + blob[128:])).digest()
++    victim.path.write_bytes(bytes(blob))
++    rc, text = pack(A, w / "conflict.nmpack", dev, twin)
++    check("other code for the same program stops the tool", rc == 1 and "differ for the same program" in text and not (w / "conflict.nmpack").exists(), text)
++
++    # The list: each program once, whatever version compiled it, with what it takes to ask for it again.
++    listed = w / "programs.jsonl"
++    text = pack_air_cache.list_programs([dev], A, listed)
++    rows = [json.loads(x) for x in listed.read_text().splitlines()]
++    byname = {r["fn"]: r for r in rows}
++    check("the list names every program once", len(rows) == len(byname) == 62, text)
++    f7 = byname["f7"]
++    check("with constants, workgroup size, library and code", f7["fcs"] == [[1, f7["fcs"][0][1], "07000000"], [11, f7["fcs"][1][1], "07000000"], [21, f7["fcs"][2][1], "07000000"]] and
++          f7["local_size"] == [1, 0, 0] and len(f7["lib"]) == len(f7["code"]) == 64, f7)
++    check("and the entry of the wanted version", all(byname[f"f{n}"]["revision"].endswith(A) for n in range(40)) and byname["f45"]["revision"].endswith(B))
++    if not args.work:
++        shutil.rmtree(w)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/cpp/air-to-nir/tools/build_air_programs.py b/cpp/air-to-nir/tools/build_air_programs.py
+new file mode 100644
+index 0000000..747ea2c
+--- /dev/null
++++ b/cpp/air-to-nir/tools/build_air_programs.py
+@@ -0,0 +1,86 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++"""Compiles the programs a device has asked for once more on this machine, for the driver version of this tree.
++
++  build_air_programs.py --entries DIR [--entries DIR ...] --libraries PATH... --build-tag TAG
++                        --mesa-src SRC --mesa-build BUILD --out STAGE [--chip 0x44050a31] [--jobs N]
++
++DIR: shader stores copied from the device; entries of any driver version count that say which program they are (store format
++12 on). PATH: the system's libraries (a folder is searched for *.metallib). STAGE gets the entries; pack_air_cache.py packs
++them. A program whose library is not there (made from source while a program ran) is named and left out.
++
++The result is only good when this machine compiles exactly as the device's driver does. So:
++- the tree must be at the driver's commit, Mesa at its pin with patches/000*.patch, TAG the driver's build tag;
++- both must be built by clang, as the driver is. Built by g++, the same sources give other machine code for most programs,
++  because g++ evaluates the arguments of a function in another order (the script refuses such a Mesa);
++- every program the device has compiled itself with this version is compared, byte by byte. One difference (exit code 1), and
++  STAGE must not be used: then pack the device's own entries alone. The usual reason is the sort of the C library: Mesa leaves the
++  order of equal elements to it in two places, which decides the registers of about 2 % of the programs.
++"""
++import argparse
++import json
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import pack_air_cache  # noqa: E402
++import precompile_corpus  # noqa: E402
++
++
++def compare(device: list, stage: list) -> tuple[int, list]:
++    """How many programs both have, and those whose code or tables differ."""
++    built = {e.key: e for e in stage}
++    both = [e for e in device if e.key in built]
++    return len(both), [(e, built[e.key]) for e in both if e.code != built[e.key].code]
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--entries", type=Path, required=True, action="append")
++    ap.add_argument("--libraries", required=True, nargs="+")
++    ap.add_argument("--build-tag", required=True)
++    ap.add_argument("--mesa-src", required=True)
++    ap.add_argument("--mesa-build", required=True)
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--chip", default="0x44050a31")
++    ap.add_argument("--jobs", type=int, default=0)
++    args = ap.parse_args()
++    if args.out.exists() and any(args.out.iterdir()):
++        print(f"ERROR: {args.out} is not empty", file=sys.stderr)
++        return 2
++    try:
++        precompile_corpus.require_clang(args.mesa_build)
++        with tempfile.TemporaryDirectory(prefix="nm_air_programs_") as tmp:
++            programs, tool = Path(tmp) / "programs.jsonl", Path(tmp) / "nm_air_build_programs"
++            print(pack_air_cache.list_programs(args.entries, args.build_tag, programs))
++            precompile_corpus.build_worker(args.mesa_src, args.mesa_build, str(tool), args.build_tag, "nm_air_build_programs.cpp")
++            cmd = [str(tool), "--programs", str(programs), "--out", str(args.out), "--chip", args.chip]
++            if args.jobs:
++                cmd += ["--threads", str(args.jobs)]
++            r = subprocess.run(cmd + ["--libraries", *args.libraries], stdout=subprocess.PIPE, text=True)
++            counts = json.loads(r.stdout.strip().splitlines()[-1])
++    except (ValueError, IndexError) as e:
++        print(f"ERROR: {e}", file=sys.stderr)
++        return 1
++    print(f"built {counts['built']} of {counts['programs']} programs from {counts['libraries']} libraries; the compiler refused "
++          f"{counts['refused']}, {counts['not_made']} could not be made again")
++    if r.returncode != 0:
++        print(f"ERROR: {counts['other_key']} requests do not have the key of the entry they were made from: STAGE must not be used", file=sys.stderr)
++        return 1
++    revision, chip = counts["revision"], int(args.chip, 0)
++    device = [e for e in pack_air_cache.read_entries(args.entries)[0] if e.revision == revision and e.chip == chip]
++    both, different = compare(device, pack_air_cache.read_entries([args.out])[0])
++    for mine, here in different[:10]:
++        print(f"other code: {mine.path} and {here.path}", file=sys.stderr)
++    if different:
++        print(f"ERROR: {len(different)} of {both} programs are not what the device's driver makes of them: STAGE must not be used", file=sys.stderr)
++        return 1
++    print(f"{both} of them the device has compiled itself with this version: all equal" if both else
++          "NOT CHECKED: the device has compiled none of them with this version yet; compare before the result is used")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/cpp/air-to-nir/tools/nm_air_build_programs.cpp b/cpp/air-to-nir/tools/nm_air_build_programs.cpp
+new file mode 100644
+index 0000000..a8c6e3f
+--- /dev/null
++++ b/cpp/air-to-nir/tools/nm_air_build_programs.cpp
+@@ -0,0 +1,336 @@
++// SPDX-License-Identifier: MIT
++// Compiles a list of programs again, for another driver version or on another machine. The store entries of the driver say
++// which program they are (nm_air_request_describe); with the libraries at hand each request can be made again. The result is a
++// folder of store entries for pack_air_cache.py. build_air_programs.py makes the list, builds this tool and checks the result.
++//
++//   nm_air_build_programs --programs LIST --libraries PATH... --out DIR [--chip 0x44050a31] [--threads N]
++//
++// LIST: one description per line (pack_air_cache.py --list). PATH: a library, or a folder that is searched for *.metallib.
++// Each program that is not built is named on stderr with the reason; the last line on stdout is the count, as JSON.
++#include "air_to_nir/air_cache_cabi.h"
++#include "air_to_nir/mtlb_parser.hpp"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <fcntl.h>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <set>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++
++// --- the JSON of a description: texts, whole numbers, lists, objects -------------------------------------------------------
++struct Json {
++    enum Kind { kNone, kNumber, kText, kList, kObject } kind = kNone;
++    uint64_t number = 0u;
++    std::string text;
++    std::vector<Json> items;         // of a list or an object
++    std::vector<std::string> names;  // of an object's items
++
++    const Json &operator[](const char *name) const {
++        static const Json none;
++        for (size_t i = 0; i < names.size(); ++i) {
++            if (names[i] == name) return items[i];
++        }
++        return none;
++    }
++};
++
++struct JsonReader {
++    const char *p;
++    const char *end;
++
++    bool take(char c) {
++        if (p == end || *p != c) return false;
++        ++p;
++        return true;
++    }
++    bool text(std::string &out) {
++        if (!take('"')) return false;
++        while (p != end && *p != '"') {
++            if (*p != '\\') {
++                out.push_back(*p++);
++                continue;
++            }
++            if (++p == end) return false;
++            const char c = *p++;
++            if (c == 'u') {   // only control characters are written this way
++                if (end - p < 4) return false;
++                out.push_back(static_cast<char>(std::strtoul(std::string(p, p + 4).c_str(), nullptr, 16)));
++                p += 4;
++            } else if (c == '"' || c == '\\' || c == '/') {
++                out.push_back(c);
++            } else {
++                return false;
++            }
++        }
++        return take('"');
++    }
++    bool value(Json &out, int depth = 0) {
++        if (p == end || depth > 16) return false;
++        if (*p == '"') {
++            out.kind = Json::kText;
++            return text(out.text);
++        }
++        if (*p >= '0' && *p <= '9') {
++            out.kind = Json::kNumber;
++            while (p != end && *p >= '0' && *p <= '9') out.number = out.number * 10u + static_cast<uint64_t>(*p++ - '0');
++            return true;
++        }
++        const bool object = (*p == '{');
++        if (!object && *p != '[') return false;
++        ++p;
++        out.kind = object ? Json::kObject : Json::kList;
++        const char close = object ? '}' : ']';
++        if (take(close)) return true;
++        do {
++            Json item;
++            std::string name;
++            if (object && (!text(name) || !take(':'))) return false;
++            if (!value(item, depth + 1)) return false;
++            if (object) out.names.push_back(std::move(name));
++            out.items.push_back(std::move(item));
++        } while (take(','));
++        return take(close);
++    }
++};
++
++std::string hex(const uint8_t *p, size_t n) {
++    static constexpr char kHex[] = "0123456789abcdef";
++    std::string s;
++    for (size_t i = 0; i < n; ++i) {
++        s.push_back(kHex[p[i] >> 4]);
++        s.push_back(kHex[p[i] & 0xFu]);
++    }
++    return s;
++}
++
++// --- the libraries, by nm_air_metallib_digest() ----------------------------------------------------------------------------
++struct Library {
++    const uint8_t *data = nullptr;
++    size_t size = 0u;
++};
++std::map<std::string, Library> gLibraries;
++
++void add_library(const std::filesystem::path &path) {
++    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    struct stat st{};
++    if (fd < 0) return;
++    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
++        const size_t size = static_cast<size_t>(st.st_size);
++        void *data = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
++        uint8_t digest[32]{};
++        if (data != MAP_FAILED) {
++            const Library lib{static_cast<const uint8_t *>(data), size};
++            if (nm_air_metallib_digest(lib.data, size, digest) != NM_AIR_OK || !gLibraries.emplace(hex(digest, 32u), lib).second) {
++                (void)::munmap(data, size);
++            }
++        }
++    }
++    (void)::close(fd);
++}
++
++// --- one program -----------------------------------------------------------------------------------------------------------
++struct Program {
++    NmAirCompileRequest req{};
++    std::string missing;   // why it cannot be made again
++    std::deque<std::string> texts;
++    std::deque<std::vector<NmAirFuncConstValue>> constants;
++    std::deque<std::vector<NmAirLinkedFunction>> linked;
++    std::deque<std::vector<NmAirStitchArg>> args;
++    std::deque<std::vector<NmAirStitchNode>> nodes;
++    std::vector<NmAirStitchGraph> graphs;
++
++    const char *keep(const std::string &s) { return texts.emplace_back(s).c_str(); }
++
++    bool fail(const std::string &why) {
++        if (missing.empty()) missing = why;
++        return false;
++    }
++
++    // Where a function comes from and its constants. `out`: a request or a linked function, their fields have the same names.
++    template <typename T>
++    bool function(const Json &j, const std::string &name, T &out) {
++        if (const std::string &lib = j["lib"].text; !lib.empty()) {
++            const auto it = gLibraries.find(lib);
++            if (it == gLibraries.end()) return fail("its library is not among those given");
++            out.metallib_bytes = it->second.data;
++            out.metallib_size = it->second.size;
++            nm::air::MtlbArchive arc;
++            std::string err;
++            uint8_t digest[32]{};
++            if (!nm::air::parse_mtlb(out.metallib_bytes, out.metallib_size, false, arc, err)) return fail(err);
++            const nm::air::MtlbFunctionEntry *fe = arc.find_function(name);
++            if (!fe && arc.functions.size() == 1u) fe = &arc.functions[0];
++            if (!fe || !fe->bitcode_ptr) return fail("its library has no such function");
++            nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, digest);
++            if (hex(digest, 32u) != j["code"].text) return fail("the function in the library is another one");
++        } else if (!j["code"].text.empty()) {
++            return fail("it was made from code that is in no library");
++        }
++        auto &fcs = constants.emplace_back();
++        for (const Json &c : j["fcs"].items) {
++            NmAirFuncConstValue v{};
++            if (c.items.size() != 3u || c.items[2].text.size() > 2u * sizeof(v.data)) return fail("its constants cannot be read");
++            v.index = static_cast<uint32_t>(c.items[0].number);
++            v.type = static_cast<uint32_t>(c.items[1].number);
++            v.size = static_cast<uint32_t>(c.items[2].text.size() / 2u);
++            for (uint32_t i = 0; i < v.size; ++i) {
++                v.data[i] = static_cast<uint8_t>(std::strtoul(c.items[2].text.substr(2u * i, 2u).c_str(), nullptr, 16));
++            }
++            fcs.push_back(v);
++        }
++        out.func_constants = fcs.empty() ? nullptr : fcs.data();
++        out.func_constant_count = static_cast<uint32_t>(fcs.size());
++        return true;
++    }
++
++    bool functions(const Json &list, const NmAirLinkedFunction *&out, uint32_t &count) {
++        auto &fns = linked.emplace_back();
++        for (const Json &j : list.items) {
++            NmAirLinkedFunction f{};
++            const std::string &sym = j["sym"].text, &fn = j["fn"].text;
++            f.symbol_name = keep(sym);
++            f.entry_name = keep(fn);
++            std::string name = fn.empty() ? sym : fn;
++            static constexpr char kVisible[] = ".MTL_VISIBLE_FN_REF";
++            if (const size_t n = sizeof(kVisible) - 1u; name.size() > n && name.compare(name.size() - n, n, kVisible) == 0) {
++                name.resize(name.size() - n);
++            }
++            if (!function(j, name, f)) return false;
++            fns.push_back(f);
++        }
++        out = fns.empty() ? nullptr : fns.data();
++        count = static_cast<uint32_t>(fns.size());
++        return true;
++    }
++
++    bool read(const Json &j) {
++        if (j.kind != Json::kObject || j["fn"].kind != Json::kText || j["local_size"].items.size() != 3u) return fail("it cannot be read");
++        req.function_name = keep(j["fn"].text);
++        req.flags = static_cast<uint32_t>(j["flags"].number);
++        for (size_t i = 0; i < 3u; ++i) req.local_size_override[i] = static_cast<uint32_t>(j["local_size"].items[i].number);
++        if (!function(j, j["fn"].text, req) || !functions(j["linked"], req.linked_functions, req.linked_function_count)) return false;
++        for (const Json &g : j["stitched"].items) {
++            NmAirStitchGraph graph{};
++            graph.symbol_name = keep(g["sym"].text);
++            graph.output_node_index = static_cast<uint32_t>(g["output"].number);
++            auto &list = nodes.emplace_back();
++            for (const Json &n : g["nodes"].items) {
++                if (n.items.size() != 2u) return fail("its stitched functions cannot be read");
++                auto &a = args.emplace_back();
++                for (const Json &x : n.items[1].items) {
++                    if (x.items.size() != 2u) return fail("its stitched functions cannot be read");
++                    a.push_back(NmAirStitchArg{static_cast<uint32_t>(x.items[0].number), static_cast<uint32_t>(x.items[1].number)});
++                }
++                NmAirStitchNode node{};
++                node.callee_name = keep(n.items[0].text);
++                node.args = a.empty() ? nullptr : a.data();
++                node.arg_count = static_cast<uint32_t>(a.size());
++                list.push_back(node);
++            }
++            graph.nodes = list.data();
++            graph.node_count = static_cast<uint32_t>(list.size());
++            if (!functions(g["functions"], graph.functions, graph.function_count)) return false;
++            graphs.push_back(graph);
++        }
++        req.stitched_functions = graphs.empty() ? nullptr : graphs.data();
++        req.stitched_function_count = static_cast<uint32_t>(graphs.size());
++        return true;
++    }
++};
++
++} // namespace
++
++int main(int argc, char **argv) {
++    std::string programs, out;
++    std::vector<std::string> libraries;
++    uint32_t chip = NM_AIR_CHIP_ADRENO_840;
++    unsigned threads = std::max(1u, std::thread::hardware_concurrency());
++    for (int i = 1; i < argc; ++i) {
++        const std::string a = argv[i];
++        if (a == "--programs" && i + 1 < argc) programs = argv[++i];
++        else if (a == "--out" && i + 1 < argc) out = argv[++i];
++        else if (a == "--chip" && i + 1 < argc) chip = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
++        else if (a == "--threads" && i + 1 < argc) threads = std::max(1u, static_cast<unsigned>(std::atoi(argv[++i])));
++        else if (a == "--libraries") while (i + 1 < argc && argv[i + 1][0] != '-') libraries.emplace_back(argv[++i]);
++        else programs.clear(), i = argc;
++    }
++    if (programs.empty() || out.empty() || libraries.empty()) {
++        std::fprintf(stderr, "usage: %s --programs LIST --libraries PATH... --out DIR [--chip 0x44050a31] [--threads N]\n", argv[0]);
++        return 2;
++    }
++    for (const std::string &path : libraries) {
++        std::error_code ec;
++        if (!std::filesystem::is_directory(path, ec)) {
++            add_library(path);
++            continue;
++        }
++        using Walk = std::filesystem::recursive_directory_iterator;
++        for (Walk it(path, std::filesystem::directory_options::skip_permission_denied, ec), last; it != last; it.increment(ec)) {
++            if (it->path().extension() == ".metallib") add_library(it->path());
++            if (ec) break;
++        }
++    }
++
++    std::vector<std::string> lines;
++    std::ifstream f(programs);
++    std::set<std::string> known;
++    for (std::string line; std::getline(f, line);) {
++        if (!line.empty() && known.insert(line).second) lines.push_back(line);
++    }
++    std::atomic<size_t> next{0};
++    std::atomic<uint32_t> built{0}, refused{0}, not_made{0}, same_key{0}, other_key{0};
++    std::mutex say;
++    const std::string revision = nm_air_compiler_revision();
++    auto work = [&] {
++        for (size_t i; (i = next.fetch_add(1u)) < lines.size();) {
++            const std::string &line = lines[i];
++            Json j;
++            JsonReader reader{line.data(), line.data() + line.size()};
++            Program p;
++            NmAirCacheKey key{};
++            std::string why;
++            if (!reader.value(j) || reader.p != reader.end) why = "it cannot be read";
++            else if (!p.read(j)) why = p.missing;
++            else if (nm_air_cache_compute_key(chip, &p.req, &key) != NM_AIR_OK) why = "it has no key";
++            if (!why.empty()) {
++                not_made.fetch_add(1u);
++            } else {
++                // An entry of this very driver version has the key of the request it was made from: the proof that the request is right.
++                if (j["revision"].text == revision && j["chip"].number == chip) (j["key"].text == key.hex ? same_key : other_key).fetch_add(1u);
++                NmAirCompiledShader shader{};
++                uint32_t how = 0u;
++                const NmAirStatus st = nm_air_compile_shared(chip, &key, &p.req, out.c_str(), &shader, &how);
++                if (st != NM_AIR_OK) why = shader.error_detail_utf8 ? shader.error_detail_utf8 : "refused";
++                else if (how & NM_AIR_SHARED_STORE_FAILED) why = "it cannot be stored";
++                (why.empty() ? built : refused).fetch_add(1u);
++                nm_air_shader_free(&shader);
++            }
++            if (!why.empty()) {
++                std::lock_guard<std::mutex> guard(say);
++                std::fprintf(stderr, "not built: %s: %s\n", j["fn"].text.c_str(), why.c_str());
++            }
++        }
++    };
++    std::vector<std::thread> pool;
++    for (unsigned i = 1; i < threads; ++i) pool.emplace_back(work);
++    work();
++    for (auto &t : pool) t.join();
++    std::printf("{\"revision\":\"%s\",\"libraries\":%zu,\"programs\":%zu,\"built\":%u,\"refused\":%u,\"not_made\":%u,\"same_key\":%u,\"other_key\":%u}\n",
++                revision.c_str(), gLibraries.size(), lines.size(), built.load(), refused.load(), not_made.load(), same_key.load(),
++                other_key.load());
++    return other_key.load() == 0u ? 0 : 1;
++}
+diff --git a/cpp/air-to-nir/tools/pack_air_cache.py b/cpp/air-to-nir/tools/pack_air_cache.py
+index bc58698..9c40c84 100755
+--- a/cpp/air-to-nir/tools/pack_air_cache.py
++++ b/cpp/air-to-nir/tools/pack_air_cache.py
+@@ -1,48 +1,87 @@
+ #!/usr/bin/env python3
+-"""Pack a directory tree of .nmir3 shader cache blobs into a single sorted NMAIRPK1 file."""
++"""Shader store entries -> one read-only pack (NMAIRPK1) for the driver's bundle, or the list of their programs.
++
++  pack_air_cache.py --stage-dir DIR [--stage-dir DIR ...] --build-tag TAG --chip 0x44050a31 --out air-cache.nmpack
++  pack_air_cache.py --stage-dir DIR [--stage-dir DIR ...] --list programs.jsonl [--build-tag TAG]
++
++DIR: folders with entries at any depth, <hash>.nmir3 and, as programs in a sandbox keep them, functions<number>.data.
++
++A pack is for one driver version and one chip: TAG is what the driver writes as rev= in its nmv2-air-cache log line. A store
++keeps the entries of older versions, so everything else is left out and counted; when nothing is left, no pack is made. An
++entry that is cut off or damaged is left out too. Of two folders with the same program the first one wins.
++
++The list has one line per program, whatever version compiled it (entries before format 12 do not say which program they are);
++build_air_programs.py compiles it for another version. Pack and list hold what was made from the system's own programs: they
++stay on the machine they were made on.
++"""
+ from __future__ import annotations
+ 
+ import argparse
++import collections
+ import hashlib
+ import os
++import re
+ import struct
+ import sys
+ from pathlib import Path
+ 
+ NMAC_MAGIC = 0x43414D4E
+ PACK_MAGIC = b"NMAIRPK1"
++REVISION_MARK = "+iceland-"  # air_to_nir/compiler_revision.h: what follows is the build tag and the words that are not at their default
+ K_PACK_MAX_ENTRIES = 1 << 20
+ K_MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
+ K_PACK_MAX_FILE_BYTES = 256 * 1024 * 1024
++ENTRY_NAME = re.compile(r"[0-9a-f]{64}\.nmir3|functions[0-9]+\.data")
++
++
++class Entry:
++    """One store entry (air_cache.cpp, nm_air_cache_store): 128 bytes of header, then the payload."""
++
++    def __init__(self, path: Path, blob: bytes):
++        if not 128 < len(blob) <= K_MAX_CACHE_FILE_BYTES:
++            raise ValueError(f"{len(blob)} bytes")
++        words = struct.unpack_from("<16I", blob, 0)
++        if words[0] != NMAC_MAGIC or words[4] != len(blob) - 128 or words[5] + words[14] > words[4]:
++            raise ValueError("no entry")
++        if hashlib.sha256(blob[:96] + blob[128:]).digest() != blob[96:128]:
++            raise ValueError("checksum")
++        self.path = path
++        self.blob = blob
++        self.chip = words[3]
++        self.key = blob[64:96]
++        self.revision = blob[128 : 128 + words[5]].decode("latin-1")
++        self.description = blob[len(blob) - words[14] :].decode() if words[14] else ""
++        # what the driver uses: everything but the description, the lengths it is counted in and the checksum
++        self.code = blob[:16] + blob[20:56] + blob[60:96] + blob[128 : len(blob) - words[14]]
+ 
++    @property
++    def tag(self) -> str:
++        return self.revision.partition(REVISION_MARK)[2]
+ 
+-def pack_dir(stage_dir: Path, out_path: Path) -> tuple[int, int, str]:
+-    entries: dict[bytes, bytes] = {}
+-    for p in sorted(stage_dir.rglob("*.nmir3")):
+-        if not p.is_file():
+-            continue
+-        blob = p.read_bytes()
+-        if len(blob) < 128 or len(blob) > K_MAX_CACHE_FILE_BYTES:
+-            raise ValueError(f"Out-of-range .nmir3 entry: {p} ({len(blob)} bytes)")
+-        magic = struct.unpack_from("<I", blob, 0)[0]
+-        if magic != NMAC_MAGIC:
+-            raise ValueError(f"Bad NMAC magic in {p}: 0x{magic:08x}")
+-        key = blob[64:96]
+-        if key in entries:
+-            if entries[key] != blob:
+-                raise ValueError(f"Conflicting duplicate key for {p}")
+-            continue
+-        entries[key] = blob
+ 
++def read_entries(stage_dirs: list[Path]) -> tuple[list[Entry], int]:
++    """The entries under the folders, in the order of the folders, and how many files are damaged."""
++    entries, broken = [], 0
++    for stage_dir in stage_dirs:
++        if not stage_dir.is_dir():
++            raise ValueError(f"{stage_dir} is no folder")
++        for p in sorted(stage_dir.rglob("*")):
++            if not ENTRY_NAME.fullmatch(p.name) or not p.is_file():
++                continue
++            try:
++                entries.append(Entry(p, p.read_bytes()))
++            except ValueError:
++                broken += 1
++    return entries, broken
++
++
++def write_pack(entries: dict[bytes, bytes], out_path: Path) -> tuple[int, str]:
+     keys = sorted(entries.keys())
+     count = len(keys)
+-    if count == 0 or count > K_PACK_MAX_ENTRIES:
+-        raise ValueError(f"Invalid .nmir3 entry count {count} under {stage_dir} (max {K_PACK_MAX_ENTRIES})")
+-
+     table_end = 16 + count * 48
+     total_bytes = table_end + sum(len(entries[k]) for k in keys)
+-    if total_bytes > K_PACK_MAX_FILE_BYTES:
+-        raise ValueError(f"Pack size {total_bytes} exceeds limit {K_PACK_MAX_FILE_BYTES}")
++    if count > K_PACK_MAX_ENTRIES or total_bytes > K_PACK_MAX_FILE_BYTES:
++        raise ValueError(f"{count} programs with {total_bytes} bytes are more than a pack may hold ({K_PACK_MAX_FILE_BYTES} bytes)")
+     out_path.parent.mkdir(parents=True, exist_ok=True)
+     tmp_path = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
+     h = hashlib.sha256()
+@@ -64,16 +103,67 @@ def pack_dir(stage_dir: Path, out_path: Path) -> tuple[int, int, str]:
+         f.flush()
+         os.fsync(f.fileno())
+     os.replace(tmp_path, out_path)
+-    return count, out_path.stat().st_size, h.hexdigest()
++    return total_bytes, h.hexdigest()
++
++
++def pack_dirs(stage_dirs: list[Path], build_tag: str, chip: int, out_path: Path) -> str:
++    entries, broken = read_entries(stage_dirs)
++    taken: dict[bytes, Entry] = {}
++    other_tags: collections.Counter[str] = collections.Counter()
++    other_chips = twice = 0
++    for e in entries:
++        if e.tag != build_tag:
++            other_tags[e.tag or e.revision] += 1
++        elif e.chip != chip:
++            other_chips += 1
++        elif e.key not in taken:
++            taken[e.key] = e
++        elif taken[e.key].code == e.code:
++            twice += 1
++        else:
++            raise ValueError(f"two entries of this version differ for the same program: {taken[e.key].path} and {e.path}")
++    left_out = f"left out: {sum(other_tags.values())} of other versions" + "".join(f", {n} of {t}" for t, n in other_tags.most_common(4))
++    left_out += f"; {other_chips} for other chips; {broken} damaged; {twice} there twice"
++    if not taken:
++        raise ValueError(f"no entry of version {build_tag} for chip 0x{chip:08x} among {len(entries)}; no pack made ({left_out})")
++    size, sha = write_pack({k: e.blob for k, e in taken.items()}, out_path)
++    return (f"{out_path}: {len(taken)} programs of version {build_tag} for chip 0x{chip:08x}, {size / (1024 * 1024):.2f} MiB, sha256={sha}\n"
++            f"{left_out}")
++
++
++def list_programs(stage_dirs: list[Path], build_tag: str | None, out_path: Path) -> str:
++    entries, broken = read_entries(stage_dirs)
++    entries.sort(key=lambda e: e.tag != build_tag)  # of a program known in several versions, the one of this version
++    lines: dict[str, str] = {}
++    for e in entries:
++        if e.description and e.description not in lines:
++            # beside what it is: the entry it comes from, so that the request made again can be checked against its key
++            lines[e.description] = f'{e.description[:-1]},"revision":"{e.revision}","chip":{e.chip},"key":"{e.key.hex()}"}}\n'
++    if not lines:
++        raise ValueError(f"none of {len(entries)} entries says which program it is (they do from store format 12 on)")
++    out_path.write_text("".join(lines.values()), encoding="utf-8")
++    unnamed = sum(not e.description for e in entries)
++    return f"{out_path}: {len(lines)} programs out of {len(entries)} entries ({unnamed} do not say which one, {broken} damaged)"
+ 
+ 
+ def main() -> int:
+-    ap = argparse.ArgumentParser(description=__doc__)
+-    ap.add_argument("--stage-dir", type=Path, required=True)
+-    ap.add_argument("--out", type=Path, required=True)
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--stage-dir", type=Path, required=True, action="append")
++    ap.add_argument("--build-tag")
++    ap.add_argument("--chip", type=lambda s: int(s, 0))
++    ap.add_argument("--out", type=Path)
++    ap.add_argument("--list", type=Path)
+     args = ap.parse_args()
+-    count, size, sha = pack_dir(args.stage_dir, args.out)
+-    print(f"Packed {count} .nmir3 shaders -> {args.out} ({size / (1024 * 1024):.2f} MiB, sha256={sha})")
++    if bool(args.out) == bool(args.list) or (args.out and (not args.build_tag or args.chip is None)):
++        ap.error("either --out with --build-tag and --chip, or --list")
++    try:
++        if args.out:
++            print(pack_dirs(args.stage_dir, args.build_tag, args.chip, args.out))
++        else:
++            print(list_programs(args.stage_dir, args.build_tag, args.list))
++    except ValueError as e:
++        print(f"ERROR: {e}", file=sys.stderr)
++        return 1
+     return 0
+ 
+ 
+diff --git a/cpp/air-to-nir/tools/precompile_corpus.py b/cpp/air-to-nir/tools/precompile_corpus.py
+index 4092bf2..d8513ae 100644
+--- a/cpp/air-to-nir/tools/precompile_corpus.py
++++ b/cpp/air-to-nir/tools/precompile_corpus.py
+@@ -35,9 +35,19 @@ def find_mesa_host(mesa_src, mesa_build):
+     return None, None
+ 
+ 
+-def build_worker(mesa_src, mesa_bld, out_bin):
++def require_clang(mesa_bld):
++    """The driver is built by clang. Built by g++, the same sources give other machine code for most shaders, because g++
++    evaluates the arguments of a function in another order; what such a compiler makes must not pass for the driver's."""
++    with open(os.path.join(mesa_bld, "meson-info", "intro-compilers.json")) as f:
++        used = {language: c["id"] for language, c in json.load(f)["host"].items()}
++    if set(used.values()) != {"clang"}:
++        raise ValueError(f"Mesa in {mesa_bld} was not built by clang ({used}): set it up with CC=clang CXX=clang++")
++
++
++def build_worker(mesa_src, mesa_bld, out_bin, build_tag, source="nm_air_precompile.cpp"):
++    """A tool of this folder with the compiler of this tree, as the driver version `build_tag` (12 hex digits, compiler_revision.h)."""
+     is_darwin = sys.platform == "darwin"
+-    cxx = "clang++" if is_darwin else "g++"
++    cxx = "clang++"
+     mesa_libs = [
+         os.path.join(mesa_bld, "src/freedreno/ir3/libfreedreno_ir3.a"),
+         os.path.join(mesa_bld, "src/freedreno/isa/libir3encode.a"),
+@@ -65,7 +75,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
+         link_tail.append("-Wl,--end-group")
+         link_tail.extend(["-lpthread", "-lm", "-ldl", "-lz"])
+     cmd = [
+-        cxx, "-std=c++20", "-O2", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
++        cxx, "-std=c++20", "-O2", "-DNDEBUG", "-w", f'-DNM_ICELAND_BUILD_TAG="{build_tag}"',
+         "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1",
+         "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
+         "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
+@@ -90,7 +100,7 @@ def build_worker(mesa_src, mesa_bld, out_bin):
+         os.path.join(AIR_DIR, "src", "ir3_pipeline.cpp"),
+         os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
+         os.path.join(AIR_DIR, "src", "air_cache.cpp"),
+-        os.path.join(AIR_DIR, "tools", "nm_air_precompile.cpp"),
++        os.path.join(AIR_DIR, "tools", source),
+         *link_tail,
+         "-o", out_bin,
+     ]
+@@ -102,6 +112,7 @@ def main():
+     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+     ap.add_argument("--cache-dir", default="", help="Output atomic binary cache directory (optional)")
+     ap.add_argument("--report-json", default="", help="Write JSON summary report to this path")
++    ap.add_argument("--build-tag", required=True, help="Build tag of the driver version the cache is for (12 hex digits)")
+     ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
+     ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
+     ap.add_argument("--filter", default="", help="Optional substring filter on metallib path")
+@@ -137,7 +148,8 @@ def main():
+ 
+     with tempfile.TemporaryDirectory(prefix="nm_air_precomp_") as tmp:
+         worker_bin = os.path.join(tmp, "nm_air_precompile")
+-        build_worker(mesa_src, mesa_bld, worker_bin)
++        require_clang(mesa_bld)
++        build_worker(mesa_src, mesa_bld, worker_bin, args.build_tag)
+ 
+         t0 = time.time()
+ 
+diff --git a/cpp/air-to-nir/tools/run_air_tests.py b/cpp/air-to-nir/tools/run_air_tests.py
+index 29f2d49..c7f29e2 100644
+--- a/cpp/air-to-nir/tools/run_air_tests.py
++++ b/cpp/air-to-nir/tools/run_air_tests.py
+@@ -12,6 +12,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
+ AIR_DIR = os.path.join(REPO_ROOT, "cpp", "air-to-nir")
+ GOLDEN_DIR = "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture"
+ IR3_DISASM = os.path.join(GOLDEN_DIR, "tools", "ir3-disasm")
++BUILD_TAG = '-DNM_ICELAND_BUILD_TAG="aaaaaaaaaaaa"'  # compiler_revision.h does not compile without one
+ 
+ 
+ def find_mesa_host(mesa_src, mesa_build):
+@@ -58,7 +59,7 @@ def main():
+         # 2. Test C ABI stub mode (no Mesa) compiles cleanly with -Wall -Wextra -Werror
+         cabi_nomesa = os.path.join(tmp, "libair_to_nir_nomesa.o")
+         subprocess.check_call([
+-            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
++            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", BUILD_TAG, "-c",
+             "-I", os.path.join(AIR_DIR, "include"),
+             "-I", os.path.join(AIR_DIR, "src"),
+             os.path.join(AIR_DIR, "src", "air_to_nir_cabi.cpp"),
+@@ -66,7 +67,7 @@ def main():
+         ])
+         cache_nomesa = os.path.join(tmp, "libair_cache_nomesa.o")
+         subprocess.check_call([
+-            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
++            "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", BUILD_TAG, "-c",
+             "-I", os.path.join(AIR_DIR, "include"),
+             "-I", os.path.join(AIR_DIR, "src"),
+             os.path.join(AIR_DIR, "src", "air_cache.cpp"),
+@@ -74,6 +75,21 @@ def main():
+         ])
+         print("[PASS] Zero-Mesa C ABI + Atomic Cache build check")
+ 
++        # Many threads and one compiler, and the read-only pack from store to reader: stand-ins for the compiler, no Mesa.
++        # clang++, because the thread checker of older g++ does not start on kernels with a wide address layout.
++        shared_bin, shared_dir = os.path.join(tmp, "test_air_shared_compile"), os.path.join(tmp, "shared")
++        for sanitizer in ("address,undefined", "thread"):
++            subprocess.check_call([
++                "clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror", BUILD_TAG, f"-fsanitize={sanitizer}",
++                "-I", os.path.join(AIR_DIR, "include"), "-I", os.path.join(AIR_DIR, "src"),
++                os.path.join(AIR_DIR, "tests", "test_air_shared_compile.cpp"),
++                *(os.path.join(AIR_DIR, "src", f) for f in ("air_cache.cpp", "mtlb_parser.cpp", "bitcode_reader.cpp", "air_metadata.cpp")),
++                "-lpthread", "-o", shared_bin,
++            ])
++            os.makedirs(os.path.join(shared_dir, sanitizer))
++            subprocess.check_call([shared_bin, os.path.join(shared_dir, sanitizer)])
++        subprocess.check_call([sys.executable, os.path.join(AIR_DIR, "tests", "test_air_pack.py")])
++
+         if not mesa_src:
+             print("[SKIP] Live Mesa NIR->IR3 test (pass --mesa-src/--mesa-build to enable)")
+             return 0
+@@ -85,7 +101,7 @@ def main():
+         mesa_cxxflags = [
+             "g++", "-std=c++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined",
+-            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
++            "-DNM_AIR_HAS_MESA=1", "-DNDEBUG", BUILD_TAG,
+             "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
+             "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
+             "-I", os.path.join(AIR_DIR, "include"),
+@@ -298,6 +314,11 @@ def main():
+         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_cache.cpp")] + cache_objs + mesa_libs + ["-o", cache_bin])
+         subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
+ 
++        # The real compiler by 1, 4 and 8 threads: the machine code of one thread alone
++        shared_bin = os.path.join(tmp, "test_air_shared_compile_mesa")
++        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_shared_compile.cpp")] + cache_objs + mesa_libs + ["-o", shared_bin])
++        subprocess.check_call([shared_bin, args.boundary_metallib, args.suite_metallib])
++
+         # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
+         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
+         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])

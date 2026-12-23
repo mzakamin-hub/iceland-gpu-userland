@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:24:28 +0200
+Subject: [PATCH 204/211] P123-77: a damaged file in Clang's module folder no
+ longer ends every library from source
+
+Clang keeps the compiled Metal headers in our module folder and writes them
+without a flush. A power loss soon after the folder was filled can leave
+such a file empty, cut off or full of zeros. Clang reports a fatal error
+for it and never builds it again, so from then on every library from source
+failed, in every program that uses the folder, until somebody deleted it.
+The compiled shaders and the kept libraries carry a checksum; these files
+have none. 54ef02c gave the folder back to programs in a sandbox, so the
+fault could reach Safari's graphics process too.
+
+After a fatal error the library is now compiled once more without our
+folder, which is what a program without one does. When that works, the
+folder was at fault: its files are taken out, once in a process, and the
+next library fills it again. When it fails too, the source is wrong, the
+folder stays and the first message is returned. A source with ordinary
+errors is compiled once, as before. Only files are taken out, with
+unlink(): WebKit's GPU process may not call rmdir().
+
+Line, in this case only: "nmv2-msl-modules damaged module folder emptied,
+files left N: <Clang's message>".
+
+Checked on a PC: the method cut out of the source, with a real Clang (22 and
+18) in place of Apple's and a module file damaged in eight ways (empty, all
+zeros, cut off at four places, zeros from two places on). Before, no library
+was made any more, in the next start neither. Now all are, and the next
+start needs no second attempt. Also with eight threads and with six programs
+at once on one damaged folder. nm_shcache_files_test has 37 checks.
+---
+ .../NativeAdrenoMetalV2.mm                    | 41 +++++++++++++++----
+ objc/NativeAdrenoMetalV2/nm_shcache_files.h   | 26 ++++++++++++
+ .../tests/nm_shcache_files_test.cpp           | 34 +++++++++++++++
+ 3 files changed, 93 insertions(+), 8 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9484c29..96acd78 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38839,14 +38839,18 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+         }
+         NSString *warnings = nil;
+         NSString *failure = nil;
+-        const char *optStr = compileArgs.UTF8String ?: "";
+-        const uint64_t sourceBytes = ((uint64_t)srcUtf8.length + 1ULL + 3ULL) & ~3ULL;
+-        const uint64_t optionBytes = (uint64_t)strlen(optStr) + 1ULL;
+-        std::vector<uint8_t> req((size_t)(16ULL + sourceBytes + optionBytes), 0u);
+-        memcpy(req.data(), &sourceBytes, 8);
+-        memcpy(req.data() + 8, &optionBytes, 8);
+-        memcpy(req.data() + 16, srcUtf8.bytes, srcUtf8.length);
+-        memcpy(req.data() + 16 + sourceBytes, optStr, (size_t)optionBytes);
++        auto sourceRequest = [srcUtf8](NSString *argText) {
++            const char *optStr = argText.UTF8String ?: "";
++            const uint64_t sourceBytes = ((uint64_t)srcUtf8.length + 1ULL + 3ULL) & ~3ULL;
++            const uint64_t optionBytes = (uint64_t)strlen(optStr) + 1ULL;
++            std::vector<uint8_t> r((size_t)(16ULL + sourceBytes + optionBytes), 0u);
++            memcpy(r.data(), &sourceBytes, 8);
++            memcpy(r.data() + 8, &optionBytes, 8);
++            memcpy(r.data() + 16, srcUtf8.bytes, srcUtf8.length);
++            memcpy(r.data() + 16 + sourceBytes, optStr, (size_t)optionBytes);
++            return r;
++        };
++        const std::vector<uint8_t> req = sourceRequest(compileArgs);
+         // If Clang's module cache dir exists but has not yet built its initial metal_stdlib PCM
+         // (e.g. first compile after reboot), serialize ONLY the first request-13 compile so
+         // parallel workers do not collide on LLVM LockFileManager polling for monolithic_metal.pcm.
+@@ -38877,6 +38881,27 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+         } else {
+             metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
+         }
++        // A power loss soon after Clang filled its module folder can leave a damaged file in it. Clang does not build such a
++        // file again: every library from source would fail from then on, in every program that uses the folder, until
++        // somebody deletes it. Clang calls these errors fatal. So after a fatal error the library is compiled once more
++        // without our folder (cacheKeyArgs are the arguments without it); when that works, the folder was at fault and is
++        // emptied, and the next library fills it again. Once in a process: threads and programs that compile at the same
++        // time would otherwise go on emptying it under each other.
++        NSString *modDir = metallib ? nil : nm_v2_msl_modules_cache_dir();
++        if (modDir.length > 0 && [failure containsString:@"fatal error"]) {
++            NSString *warnings2 = nil, *failure2 = nil;
++            metallib = nm_v2_mtlcompiler_codegen(13u, sourceRequest(cacheKeyArgs), &warnings2, &failure2);
++            if (metallib) {
++                static std::atomic<bool> sEmptied{false};
++                if (!sEmptied.exchange(true, std::memory_order_relaxed)) {
++                    const unsigned left = nm_shcache_empty_folder(modDir.fileSystemRepresentation);
++                    nm_v2_oslog_err("nmv2-msl-modules damaged module folder emptied, files left %u: %.240s", left,
++                                    failure.UTF8String ?: "");
++                }
++                warnings = warnings2;
++                failure = nil;
++            }
++        }
+         if (metallib && metallib.length >= 4u) {
+             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+             if (lib) {
+diff --git a/objc/NativeAdrenoMetalV2/nm_shcache_files.h b/objc/NativeAdrenoMetalV2/nm_shcache_files.h
+index ca6e387..e473c61 100644
+--- a/objc/NativeAdrenoMetalV2/nm_shcache_files.h
++++ b/objc/NativeAdrenoMetalV2/nm_shcache_files.h
+@@ -9,6 +9,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <ctime>
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -83,6 +84,31 @@ inline bool nm_shcache_publish(const char *tmpPath, const char *finalPath, const
+     return false;
+ }
+ 
++// Take every file out of `dir` and the folders in it. The folders stay: WebKit's GPU process may unlink() but not rmdir().
++// Returns the number of files that could not be taken out.
++inline unsigned nm_shcache_empty_folder(const char *dir, int depth = 4) {
++    DIR *d = opendir(dir);
++    if (!d) return errno == ENOENT ? 0u : 1u;
++    unsigned left = 0;
++    while (const struct dirent *e = readdir(d)) {
++        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
++        char p[1024];
++        const int n = snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
++        struct stat st {};
++        if (n <= 0 || static_cast<size_t>(n) >= sizeof(p)) {
++            ++left;
++        } else if (lstat(p, &st) != 0) {
++            left += errno != ENOENT;   // gone: another program empties the folder too
++        } else if (S_ISDIR(st.st_mode)) {
++            left += depth > 0 ? nm_shcache_empty_folder(p, depth - 1) : 1u;
++        } else if (unlink(p) != 0) {
++            left += errno != ENOENT;
++        }
++    }
++    closedir(d);
++    return left;
++}
++
+ // A library compiled from source, as the cache keeps it: "NMM3", the key it was stored under, the SHA-256 of the library,
+ // the library. The hash makes a file cut off or left empty by a power loss, or damaged, a miss: it is built again.
+ static constexpr size_t kNmMslEntryHead = 4u + 32u + 32u;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
+index e470200..1b26887 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
++++ b/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
+@@ -6,6 +6,7 @@
+ //  2. The write. A flush to storage is refused with EPERM, as in WebKit's GPU process: the file must still be kept, and
+ //     nothing may try to flush at all.
+ //  3. The library entry. Every cut-off, emptied or damaged file is a miss.
++//  4. A damaged module folder is emptied; its folders stay (rmdir is refused, as in WebKit's GPU process).
+ #include "../nm_shcache_files.h"
+ 
+ #include <climits>
+@@ -23,6 +24,13 @@ extern "C" int fsync(int) {   // the executable's own fsync wins over libc's for
+     return -1;
+ }
+ 
++static int gRmdirs = 0;
++extern "C" int rmdir(const char *) {
++    ++gRmdirs;
++    errno = EPERM;
++    return -1;
++}
++
+ static int gChecks = 0, gFails = 0;
+ static void check(bool ok, const std::string &what) {
+     ++gChecks;
+@@ -182,6 +190,32 @@ int main() {
+     check(hits == 0, "one changed bit: a miss");
+     check(!ok(lib, key) && !ok("NMML" + entry.substr(4), key) && !ok("", key), "the formats before are a miss, not an error");
+ 
++    // 4. The module folder.
++    const std::string mods = user + "/C/com.apple.Safari/mods";
++    auto touch = [](const std::string &f) { if (FILE *o = fopen(f.c_str(), "wb")) { fputs("x", o); fclose(o); } };
++    auto fill = [&]() {
++        makeDirs(mods + "/1ABC/deep");
++        makeDirs(mods + "/2DEF");
++        for (const char *f : {"/modules.timestamp", "/1ABC/base.pcm", "/1ABC/metal.pcm", "/1ABC/deep/x.pcm", "/2DEF/metal.pcm"}) touch(mods + f);
++        check(symlink(fin.c_str(), (mods + "/2DEF/metal.pcm.lock").c_str()) == 0, "a link beside the module files");
++    };
++    fill();
++    check(nm_shcache_empty_folder(mods.c_str()) == 0u, "a filled folder is emptied");
++    check(!exists(mods + "/modules.timestamp") && !exists(mods + "/1ABC/base.pcm") && !exists(mods + "/1ABC/metal.pcm") &&
++              !exists(mods + "/1ABC/deep/x.pcm") && !exists(mods + "/2DEF/metal.pcm"), "every file is gone");
++    struct stat ln {};
++    check(lstat((mods + "/2DEF/metal.pcm.lock").c_str(), &ln) != 0 && exists(fin), "a link goes, what it points to stays");
++    check(exists(mods + "/1ABC/deep") && exists(mods + "/2DEF") && gRmdirs == 0, "the folders stay, no rmdir is tried");
++    check(nm_shcache_empty_folder(mods.c_str()) == 0u && nm_shcache_empty_folder((mods + "/none").c_str()) == 0u,
++          "an empty or missing folder is fine");
++    fill();
++    chmod((mods + "/1ABC").c_str(), 0555);
++    if (access((mods + "/1ABC").c_str(), W_OK) != 0) {   // not as root
++        check(nm_shcache_empty_folder(mods.c_str()) == 2u && exists(mods + "/1ABC/base.pcm") && !exists(mods + "/2DEF/metal.pcm"),
++              "files that may not be taken out are counted, the others go");
++    }
++    chmod((mods + "/1ABC").c_str(), 0755);
++
+     const std::string rm = "rm -rf '" + root + "'";
+     if (system(rm.c_str()) != 0) fprintf(stderr, "note: %s not removed\n", root.c_str());
+     printf("%s: shader cache files: %d checks, %d failed\n", gFails ? "FAIL" : "PASS", gChecks, gFails);

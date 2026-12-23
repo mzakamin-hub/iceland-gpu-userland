@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:41:57 +0200
+Subject: [PATCH 200/211] Less processor time per draw; the submit threshold as
+ a boot word
+
+Per draw:
+- The draw path asked the device for its state on every draw while no tier-2
+  heap exists: a weak load and an associated object, two locks of the
+  Objective-C runtime, up to four times a draw. It now takes the state the
+  command buffer holds since it was made. The question whether the tier-2
+  heaps exist (one atomic load) is still asked per draw, so heaps that come
+  into use in the middle of an encoder are bound.
+- 1.6 KiB of arrays on the stack are no longer cleared: the pipeline
+  description, the viewport entries and the vertex bindings. The back end
+  reads only the counted entries, and every field of those is set.
+- drawPrimitives: and drawIndexedPrimitives: hand the draw over in a structure
+  of 64 bytes instead of a second, cleared draw bundle of 616.
+
+Submit threshold: a command buffer with 16 or more draws and dispatches is
+submitted by the submit thread, a smaller one by the thread that commits it.
+The number can now be set for every program with nm-commit-offload=<n> on
+the boot line; NM_V2_INLINE_COMMIT_MAX_OPS=<n> still sets it for one program
+and wins. The built-in value stays 16 (nm-commit-offload=0 too). A line at the
+64th and every 1024th submission of a program shows it: "nmv2-commit
+offload_at=<n> inline=<n> queued=<n>".
+
+Method: deanu/NativeMetal-A830 bbea6e6915 and 5c0b7326ed
+(BSD-2-Clause-Patent). Not taken: answering the tier-2 question once per
+encoder, larger pools, and the value 1 as built in, which was measured there
+only together with five other changes.
+
+Test: the old and the new draw path, cut out of this file, with the real
+planner and the Adreno 840 emitter behind them: 1500 random passes for each of
+four settings (17890 draws, 1272 command streams a setting). Every draw
+bundle with all it points at, the descriptor memory, the frozen batches and
+the PM4 words are the same, also with the stack filled with a pattern. The
+device was asked for its state 26236 times before and never now.
+---
+ .../NativeAdrenoMetalV2.mm                    | 94 +++++++++++++++----
+ 1 file changed, 75 insertions(+), 19 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index da9fb10..eb28ec6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4070,6 +4070,35 @@ static bool nm_v2_boot_word_present(const char *word) {
+     }
+     return false;
+ }
++// The number behind the boot word `key` ("name="); `absent` when the line cannot be read or has no such word with a number.
++static uint32_t nm_v2_boot_word_number(const char *key, uint32_t absent) {
++    char args[2048];
++    size_t len = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return absent;
++    args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++    const size_t keyLen = strlen(key);
++    for (const char *w = strstr(args, key); w; w = strstr(w + 1, key)) {
++        if ((w != args && w[-1] != ' ') || w[keyLen] < '0' || w[keyLen] > '9') continue;
++        char *end = nullptr;
++        const unsigned long v = strtoul(w + keyLen, &end, 10);
++        if (*end == '\0' || *end == ' ') return (v <= UINT32_MAX) ? (uint32_t)v : UINT32_MAX;
++    }
++    return absent;
++}
++// Outside WindowServer a command buffer with this many draws and dispatches or more is planned and submitted by its
++// queue's submit thread, a smaller one by the thread that commits it. Boot word nm-commit-offload=<n> for every program,
++// NM_V2_INLINE_COMMIT_MAX_OPS=<n> in the environment for one. Built in: 16 (also with =0). With 1 every buffer that draws
++// goes to the submit thread, and the program's drawing thread has more time (deanu/NativeMetal-A830 bbea6e6915,
++// BSD-2-Clause-Patent, method; measured there only together with five other changes, so not built in until measured here).
++static uint32_t nm_v2_commit_offload_ops(void) {
++    static const uint32_t ops = []() -> uint32_t {
++        const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
++        if (e && e[0] != '\0') return (uint32_t)strtoul(e, nullptr, 10);
++        const uint32_t n = nm_v2_boot_word_number("nm-commit-offload=", 0u);
++        return n != 0u ? n : 16u;
++    }();
++    return ops;
++}
+ __attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
+     if (!nm_v2_nmx_switch_on("NM_A840_COMPOSITOR_VSC", "nm-compositor-vsc=0"))
+         setenv("NM_A840_COMPOSITOR_VSC", "0", 0);
+@@ -8920,6 +8949,15 @@ nmv2_ios_root_unlocked:
+                        (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_passes(),
+                        (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_stopped());
+             }
++            // Who submits the command buffers of this program (WindowServer has rules of its own), at the 64th and every
++            // 1024th submission:
++            //   nmv2-commit offload_at=<nm_v2_commit_offload_ops> inline=<submitted by the thread that committed them>
++            //               queued=<submitted by the submit thread>
++            if (!nm_v2_is_window_server_proc() && (n == 64u || (n & 1023u) == 0u)) {
++                os_log(nm_v2_os_log(), "nmv2-commit offload_at=%u inline=%llu queued=%llu", nm_v2_commit_offload_ops(),
++                       (unsigned long long)self->_diagInlineSubmitCount.load(std::memory_order_relaxed),
++                       (unsigned long long)self->_diagQueuedSubmitCount.load(std::memory_order_relaxed));
++            }
+             // S16 K9 NMG-02 census (log only, no demotion), same cadence and the same pass window as the lines above:
+             //   nmv2-zd clear_gmem=<0-draw passes that only clear, emitted GMEM> clear_sys=<same, SYSMEM>
+             //           empty_gmem=<0-draw passes with nothing to clear, GMEM> empty_sys=<same, SYSMEM>
+@@ -12482,6 +12520,26 @@ struct NMV2BindlessRefStorage {
+         }
+     }
+ };
++// The draw as drawPrimitives: and drawIndexedPrimitives: hand it to -_flushDrawStateAndCommitDraw:, which copies it into
++// its NmV2DrawBundle. The fields are the draw_* ones of that structure; the bundle has over 600 bytes, most of them
++// state, and a second one per draw only had to be zeroed.
++struct NMV2DrawTail {
++    uint32_t flags;   // NM_V2_DRAW_BUNDLE_DRAW_DIRECT or NM_V2_DRAW_BUNDLE_DRAW_INDEXED
++    uint32_t draw_prim_type;
++    uint32_t draw_vertex_start;
++    uint32_t draw_count;
++    uint32_t draw_instance_count;
++    uint32_t draw_base_instance;
++    int32_t draw_vertex_offset;
++    uint32_t draw_index_type;
++    uint64_t draw_idx_id;
++    uint32_t draw_idx_gen;
++    uint16_t draw_idx_kind;
++    uint16_t draw_idx_flags;
++    uint64_t draw_idx_offset;
++    uint32_t draw_prim_restart_flags;
++    uint32_t draw_prim_restart_index;
++};
+ // nm-cb-scratch=0 / NATIVE_METAL_DISABLE_CB_SCRATCH=1: per-draw / per-pass locals as before W12.
+ static bool nm_v2_cb_scratch_on(void) {
+     static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CB_SCRATCH", "nm-cb-scratch=0");
+@@ -25786,10 +25844,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             const char *e = getenv("NM_V2_GL_ASYNC_COMMIT");
+             return (e && e[0] == '1') ? YES : NO;
+         }();
+-        static const uint32_t sInlineMaxOps = []() -> uint32_t {
+-            const char *e = getenv("NM_V2_INLINE_COMMIT_MAX_OPS");
+-            return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
+-        }();
+         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
+         // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async
+         // nm-capskip: a buffer with a skipped capture write drops only the GPU wait; it keeps the rest (no offload
+@@ -25809,7 +25863,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         const BOOL shouldOffloadAsync =
+             _hasGpuCommands && !nm_v2_is_window_server_proc() && capMayOffload &&
+             ((isGlQueue && sGlAsyncCommit) ||
+-             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
++             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= nm_v2_commit_offload_ops()));
+         // W4 G17 (nm-ws-offload): a WindowServer main-thread CB inside an external update goes to the rt-submit
+         // executor; the finish hook drains it. Never a capture write, a present, or a CB with event waits.
+         BOOL wsOffload = NO;
+@@ -32438,7 +32492,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     return YES;
+ }
+ 
+-- (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
++- (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+     NM_CPUPROF_SCOPE(kNmProfDraw);  // S18 F190
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+@@ -32457,11 +32511,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+ 
+     NmV2DrawBundle bnd{};
+-    NmV2RenderPipelineDesc pipeDesc{};
++    // Not cleared (1.6 KiB on every draw): the back end reads them only when the bundle points at them, and then only the
++    // counted entries, of which every field is set below.
++    NmV2RenderPipelineDesc pipeDesc;
+     NmV2RenderPipelineMrtExt xr10Ext;   // set and used only for a wide-colour pipeline on another target
+-    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+-    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+-    uint64_t vbSizes[kNMV2MaxVertexBindings]{};
++    NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports];
++    NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings];
++    uint64_t vbSizes[kNMV2MaxVertexBindings];
++    // The device's state from the command buffer, which holds it. Asking the device goes through two locks of the
++    // Objective-C runtime (a weak reference and an associated object), here on every draw while no tier-2 heap exists.
++    __unsafe_unretained NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+     // W12 G19: the encoder that owns the command buffer's slot table (one at a time) uses the CB's two
+     // reference lists; an encoder with its own table (parallel encoding) keeps its own pair. Off
+     // (nm-cb-scratch=0): a fresh local pair per draw, as before.
+@@ -32519,9 +32578,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             if (i == 0u) pipeDesc.mrt0_format = stored;
+         }
+         if (madeForTarget && _pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+-            NMV2DeviceState *sdsDevSt = nm_v2_state(_cmdBuf->_device);
+-            if (sdsDevSt != nil &&
+-                _pipeline->_sdsEpoch == sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
++            if (devSt != nil &&
++                _pipeline->_sdsEpoch == devSt->_smallBufEpochAtomic.load(std::memory_order_acquire)) {
+                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                 bnd.sds_va = _pipeline->_sdsVa;
+                 bnd.sds_dwords = _pipeline->_sdsDwords;
+@@ -33064,7 +33122,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ 
+     BOOL tier2JustBound = NO;
+     if (!_tier2HeapsBound) {
+-        NMV2DeviceState *devSt = nm_v2_state(_cmdBuf->_device);
+         NmV2ResourceInfo t2Tex{}, t2Smp{};
+         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+@@ -33077,8 +33134,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+ 
+     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
+-    NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
+-    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
++    const BOOL isA750 = emittedBindless && devSt && nm_v2_chip_has_a7xx_gen3_consts(devSt->_devInfo.chip_id);
+     if (pipelineJustChanged || (isA750 && emittedBindless)) {
+         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
+             bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
+@@ -33194,7 +33250,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+ 
+     if (_pipeline->_fsFbFetchMask != 0u &&
+-        (!nm_v2_a840_fb_skip_first_enabled(nm_v2_device_chip_id(_cmdBuf->_device)) || _hasDrawnInPass)) {
++        (!nm_v2_a840_fb_skip_first_enabled(devSt ? devSt->_devInfo.chip_id : 0u) || _hasDrawnInPass)) {
+         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+     }
+ 
+@@ -33275,7 +33331,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
+         return;
+     }
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_DIRECT;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_vertex_start = (uint32_t)vertexStart;
+@@ -33416,7 +33472,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         }
+     }
+ 
+-    NmV2DrawBundle drawTail{};
++    NMV2DrawTail drawTail{};
+     drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+     drawTail.draw_prim_type = pt;
+     drawTail.draw_count = (uint32_t)indexCount;

@@ -1,0 +1,755 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:17:32 +0200
+Subject: [PATCH 196/211] Sandboxed programs keep their compiled shaders: ask
+ about a folder that exists, no flush, checked library files
+
+Safari, WebKit's GPU process, WallpaperAgent and replayd kept no shader at
+all and compiled everything again on every start (two starts with the disk
+cache on: second start WindowServer 124 of 128 from disk, ControlCenter 32
+of 32, these four 0 of 32, 0 of 1, 0 of 32 and 0 of 96). Exactly the
+sandboxed programs failed. Three causes, in the order they bite:
+
+1. The folder choice. Before a create it asked sandbox_check
+   "file-write-create" about the new folder and the probe file. The kernel
+   looks the path up first and answers with the lookup's error when nothing
+   is there, so something about to be created is always "refused": no
+   candidate folder ever passed in a sandboxed program, and the store was
+   never tried. (/var against /private/var has nothing to do with it, the
+   lookup follows the link.) Now the folders above are asked too, until one
+   says yes (nm_shcache_files.h). A folder that takes no files is still
+   skipped without a line in the sandbox log. Chromium's GPU profile opens
+   <cache>/<bundle id> by name only, so that folder is made first.
+2. The flush of the compiled-shader cache. WebKit's GPU process may use
+   neither F_FULLFSYNC nor fsync (EPERM), and an entry that could not be
+   flushed was deleted. Nothing is flushed now, in any process: the loader
+   checks the SHA-256 over every byte of an entry, so one torn by a power
+   loss is refused, compiled again and replaced.
+3. The library cache for shaders compiled from source. -writeToFile: flushes
+   too; both kinds of folder now use write(2) and rename. These files had no
+   check of their content, so they get one: "NMM3", key, SHA-256 of the
+   library, library. A file in a format before this one is a miss and is
+   replaced; an older driver treats the new files the same way.
+
+Programs in a sandbox also get their Clang module folder back
+(NativeAdrenoMetalV2-msl-modules), which the same question had taken away.
+
+Counters: nmv2-air-cache ends with dir= stored= failed= (a folder was found,
+entries kept, entries lost); new line nmv2-msl-cache n= hits= misses=
+stored= failed=, at the first and every 32nd library of a process, only with
+the disk cache on.
+
+Switches unchanged: nm-shcache-guard=0 asks no question at all,
+nm-disk-cache=0 turns the caches off.
+
+Methods: UniXNU/NativeMetal 830f673c3b (BSD-2-Clause-Patent) and
+nwjq/Snapdragon-Hackintosh dff6df763e (MIT) for the refused flush,
+rodgod-rr/XeGfx-intel-drivers fa2e3e7b4f (BSD-2-Clause) for -writeToFile:.
+The folder question is this tree's own.
+
+Tests: nm_shcache_files_test.cpp (29 checks: the question against the rules
+of the app sandbox and of Chromium, a refused flush, half-written files,
+damaged entries); test_air_cache_tag's write mode now refuses every flush,
+tears an entry in 168 ways and heals it (the code before keeps no file at
+all there).
+---
+ cpp/air-to-nir/README.md                      |   2 +-
+ .../include/air_to_nir/air_cache_cabi.h       |   5 +-
+ cpp/air-to-nir/src/air_cache.cpp              |  19 +-
+ cpp/air-to-nir/tests/test_air_cache_tag.cpp   |  48 ++++-
+ .../NativeAdrenoMetalV2.mm                    | 137 +++++--------
+ objc/NativeAdrenoMetalV2/nm_shcache_files.h   | 104 ++++++++++
+ .../tests/nm_shcache_files_test.cpp           | 189 ++++++++++++++++++
+ 7 files changed, 398 insertions(+), 106 deletions(-)
+ create mode 100644 objc/NativeAdrenoMetalV2/nm_shcache_files.h
+ create mode 100644 objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
+
+diff --git a/cpp/air-to-nir/README.md b/cpp/air-to-nir/README.md
+index 003dbef..02033e7 100644
+--- a/cpp/air-to-nir/README.md
++++ b/cpp/air-to-nir/README.md
+@@ -39,7 +39,7 @@ MTLB / FAT32 (.metallib)
+                              canonical SHA-256 keys (chip_id + compiler rev + AIR bitcode SHA-256 + semantic flags
+                              + sorted FCs/linked funcs/VFTs/sibling MTLB functions), sharded `<dir>/<h01>/<h23>/<sha256>.nmir3`,
+                              128B LE header + full SHA-256(header[0..96) || payload) authentication,
+-                             temp + fsync/F_FULLFSYNC + atomic rename
++                             temp + atomic rename (no flush: the SHA-256 refuses a torn entry)
+ ```
+ 
+ ## Deterministic A740 Bindless Descriptor Slot Map (`desc_set = 0`, or `desc_set = 1` for FS with `NM_AIR_FLAG_FS_DESC_SET_1`)
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index a7f44e7..5b739c8 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -1,6 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ /* Atomic on-disk binary pipeline cache for Zero-m2v Apple AIR -> A740 IR3 compiler.
+- * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + fsync + rename. */
++ * Safe for C11, C++20, ObjC++, and Rust FFI. POSIX atomic write-temp + rename. */
+ #ifndef NATIVE_METAL_AIR_CACHE_CABI_H
+ #define NATIVE_METAL_AIR_CACHE_CABI_H
+ 
+@@ -61,7 +61,8 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+                                            NmAirCompiledShader *out_shader);
+ 
+ /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
+- * via unique temp file + fsync + POSIX atomic rename (never leaves partial/torn cache files). */
++ * via unique temp file + POSIX atomic rename. Not flushed to storage: the loader refuses an entry whose SHA-256 does
++ * not match, so one torn by a power loss is a miss. */
+ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                     const NmAirCacheKey *key,
+                                     const NmAirCompiledShader *shader);
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index e963024..5e80748 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -291,13 +291,6 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
+     return true;
+ }
+ 
+-bool fsync_fd(int fd) {
+-#ifdef F_FULLFSYNC
+-    if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+-#endif
+-    return ::fsync(fd) == 0;
+-}
+-
+ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+     return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
+ }
+@@ -955,10 +948,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+         }
+     }
+ 
++    // Nothing is flushed to storage here. A reader checks the SHA-256 over every byte of the entry, so one cut off by a
++    // power loss is refused, compiled again and replaced. WebKit's GPU process may not flush at all: its sandbox refuses
++    // F_FULLFSYNC and fsync with EPERM, and an entry taken back for that reason meant that nothing was ever kept.
+     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
+-    const bool synced = wrote && fsync_fd(fd);
+     const bool closed = (::close(fd) == 0);
+-    if (!synced || !closed) {
++    if (!wrote || !closed) {
+         (void)::unlink(tmp_path.c_str());
+         return NM_AIR_CACHE_ERR_IO;
+     }
+@@ -968,12 +963,6 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+         return NM_AIR_CACHE_ERR_IO;
+     }
+ 
+-    // Best-effort parent directory fsync for crash durability
+-    const int dfd = ::open(sub.c_str(), O_RDONLY);
+-    if (dfd >= 0) {
+-        (void)::fsync(dfd);
+-        (void)::close(dfd);
+-    }
+     return NM_AIR_CACHE_STORED;
+ }
+ 
+diff --git a/cpp/air-to-nir/tests/test_air_cache_tag.cpp b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+index cfde713..b9b5ba1 100644
+--- a/cpp/air-to-nir/tests/test_air_cache_tag.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+@@ -3,7 +3,9 @@
+ // every cache file's header. Built twice with different -DNM_ICELAND_BUILD_TAG values, against the real air_cache.cpp
+ // and mtlb_parser.cpp (no Mesa: nm_air_compiler_revision() returns the real NM_AIR_COMPILER_REVISION, as
+ // air_to_nir_cabi.cpp does; nm_air_shader_free is that file's; nm_air_compile is never reached).
+-//   test_air_cache_tag write DIR            store one shader under this build's key; print "KEY <hex>"
++//   test_air_cache_tag write DIR            store one shader under this build's key; print "KEY <hex>". A flush to storage
++//                                           is refused with EPERM, as in WebKit's GPU process, and must not matter; the
++//                                           entry cut off, emptied or damaged is refused, and a new store heals it
+ //   test_air_cache_tag check DIR KEYHEX     the other build: its key differs; the file written under KEYHEX is refused
+ //                                           (NM_AIR_CACHE_ERR_MISMATCH), its own key misses (NM_AIR_CACHE_MISS)
+ //   test_air_cache_tag same DIR KEYHEX      the same build again: its key is KEYHEX and the file is a HIT, bytes equal
+@@ -11,10 +13,19 @@
+ #include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/compiler_revision.h"
+ 
++#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <vector>
++
++static int gFlushes = 0;
++extern "C" int fsync(int) {   // wins over libc's for everything linked into this executable
++    ++gFlushes;
++    errno = EPERM;
++    return -1;
++}
+ 
+ extern "C" const char *nm_air_compiler_revision(void) { return NM_AIR_COMPILER_REVISION; }
+ // iceland RENDER (0044): the cache key reads the A840 preamble-immediates switch (air_to_nir_cabi.cpp's); the keys
+@@ -102,6 +113,41 @@ int main(int argc, char **argv) {
+         const bool ok = l == NM_AIR_CACHE_HIT && back.ir3_byte_count == sizeof(gIr3) && std::memcmp(back.ir3_bytes, gIr3, sizeof(gIr3)) == 0;
+         nm_air_shader_free(&back);
+         if (!ok) { std::fprintf(stderr, "FAIL: read back under the writer's own tag: %s\n", st(l)); return 1; }
++        if (gFlushes) { std::fprintf(stderr, "FAIL: %d flushes to storage\n", gFlushes); return 1; }
++
++        // What a power loss can leave behind, since nothing was flushed: every such file is refused, never a hit.
++        const std::string path = std::string(argv[2]) + "/" + std::string(mine.hex, 2) + "/" + std::string(mine.hex + 2, 2) +
++                                 "/" + mine.hex + ".nmir3";
++        std::vector<char> whole(1 << 20);
++        FILE *f = std::fopen(path.c_str(), "rb");
++        whole.resize(f ? std::fread(whole.data(), 1, whole.size(), f) : 0);
++        if (f) std::fclose(f);
++        if (whole.size() < 129) { std::fprintf(stderr, "FAIL: no entry at %s\n", path.c_str()); return 1; }
++        size_t torn = 0;
++        auto refusedAs = [&](const std::vector<char> &bytes, const char *what, size_t at) {
++            FILE *w = std::fopen(path.c_str(), "wb");
++            const bool put = w && std::fwrite(bytes.data(), 1, bytes.size(), w) == bytes.size() && std::fclose(w) == 0;
++            NmAirCompiledShader out{};
++            const NmAirCacheStatus s2 = nm_air_cache_load(argv[2], kChip, &mine, &out);
++            nm_air_shader_free(&out);
++            ++torn;
++            if (put && s2 != NM_AIR_CACHE_HIT) return true;
++            std::fprintf(stderr, "FAIL: an entry %s at byte %zu is a %s\n", what, at, st(s2));
++            return false;
++        };
++        for (size_t n = 0; n < whole.size(); n += 13) {
++            std::vector<char> cut(whole.begin(), whole.begin() + (long)n), empty = whole, bit = whole;
++            std::fill(empty.begin() + (long)n, empty.end(), 0);
++            bit[n] = (char)(bit[n] ^ 4);
++            if (!refusedAs(cut, "cut off", n) || (empty != whole && !refusedAs(empty, "with zeros from", n)) ||
++                !refusedAs(bit, "with one bit changed", n)) return 1;
++        }
++        NmAirCompiledShader healed{};
++        const bool again = nm_air_cache_store(argv[2], &mine, &sh) == NM_AIR_CACHE_STORED &&
++                           nm_air_cache_load(argv[2], kChip, &mine, &healed) == NM_AIR_CACHE_HIT;
++        nm_air_shader_free(&healed);
++        if (!again) { std::fprintf(stderr, "FAIL: a new store does not heal a damaged entry\n"); return 1; }
++        std::printf("PASS: stored without a flush; %zu torn or damaged files refused; the next store heals the entry\n", torn);
+         std::printf("KEY %s\n", mine.hex);
+         return 0;
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 72057eb..0d2f4e7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,7 @@
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
+ #include "nm_ws_capture_skip.h"
++#include "nm_shcache_files.h"
+ #include "nm_surface_use_count.h"
+ #include "nm_xr10.h"
+ 
+@@ -548,11 +549,11 @@ static bool nm_v2_ws_offload_on(void);  // W4 G17, defined before @implementatio
+ 
+ // iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+ // process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+-// denial to the log) whether the exact create about to be tried is allowed, and skip the candidate directory when it
+-// is not. It is asked only for the two operations the probe really does (mkdir of a missing directory, creating the
+-// probe file), never for the directory itself, so a profile that allows only the Metal-named files in a subtree
+-// (the gpu.sb allow-metal-shader-cache rule) is judged on the file it permits. An unsandboxed process (sandbox_check
+-// without a path returns 1 only when sandboxed) and a process without the symbol behave exactly as before.
++// denial to the log) whether the create about to be tried is allowed, and skip the candidate directory when it is not.
++// What is asked about is the nearest folder that takes new files, never the new file alone (nm_shcache_files.h: the
++// kernel answers "no" for everything that does not exist yet; asked that way, Safari, WebKit's GPU process,
++// WallpaperAgent and replayd found no folder at all and kept no shader). An unsandboxed process (sandbox_check without a
++// path returns 1 only when sandboxed) and a process without the symbol behave exactly as before.
+ // Built in (1); off: boot word nm-shcache-guard=0 or NATIVE_METAL_DISABLE_SHCACHE_GUARD=1.
+ static bool nm_v2_shcache_guard_on(void) {
+     static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0");
+@@ -567,7 +568,9 @@ static bool nm_v2_shcache_create_denied(const char *path) {
+     if (!sandboxed) return false;
+     const int kFilterPath = 1;                  // SANDBOX_FILTER_PATH
+     const int kNoReport = 0x40000000;           // SANDBOX_CHECK_NO_REPORT
+-    return fn(getpid(), "file-write-create", kFilterPath | kNoReport, path) != 0;
++    return nm_shcache_create_refused(path, [&](const char *p) {
++        return fn(getpid(), "file-write-create", kFilterPath | kNoReport, p) != 0;
++    });
+ }
+ 
+ // S18 F-156 (opp 45b54b059e, PR 308, BSD-2-Clause-Patent, method only): on an out-of-memory failure of a Metal allocation or
+@@ -670,8 +673,11 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+         //    Explicitly granted by Chromium gpu.sb (allow-metal-shader-cache) and macOS app sandboxes.
+         if (metalSandboxPrefix && metalSandboxPrefix[0] != '\0') {
+             if (bundleId.length > 0) {
+-                NSString *bundleMetal = [[[darwinCache stringByAppendingPathComponent:bundleId]
+-                                          stringByAppendingPathComponent:@"com.apple.metal"]
++                // Chromium's rule opens <bundleId> under that very name and not the folder above it, and the sandbox can
++                // be asked only about what exists (nm_shcache_files.h): so the folder is made first, without asking.
++                NSString *bundleDir = [darwinCache stringByAppendingPathComponent:bundleId];
++                (void)mkdir(bundleDir.fileSystemRepresentation, 0755);
++                NSString *bundleMetal = [[bundleDir stringByAppendingPathComponent:@"com.apple.metal"]
+                                          stringByAppendingPathComponent:subName];
+                 if (tryDir(bundleMetal, metalSandboxPrefix, YES)) return bundleMetal;
+             }
+@@ -19223,6 +19229,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         static std::atomic<uint32_t> sAirCacheSeedHits{0};
+         static std::atomic<uint32_t> sAirCacheColdMisses{0};
+         static std::atomic<uint32_t> sAirCacheTotalQueries{0};
++        static std::atomic<uint32_t> sAirCacheStored{0}, sAirCacheStoreFailed{0};
+         NmAirCacheKey cacheKey{};
+         bool haveKey = false;
+         bool cacheHit = false;
+@@ -19299,13 +19306,14 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                        sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
+             } else if (q == 1u || (q & 31u) == 0u) {
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s",
++                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s dir=%d stored=%u failed=%u",
+                        q,
+                        sAirCacheWritableHits.load(std::memory_order_relaxed),
+                        sAirCacheSysHits.load(std::memory_order_relaxed),
+                        sAirCachePackHits.load(std::memory_order_relaxed),
+                        sAirCacheSeedHits.load(std::memory_order_relaxed),
+-                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
++                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag, cacheDir != nullptr,
++                       sAirCacheStored.load(std::memory_order_relaxed), sAirCacheStoreFailed.load(std::memory_order_relaxed));
+             }
+         }
+         if (!cacheHit) {
+@@ -19335,7 +19343,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+                 if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                    (void)nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    const NmAirCacheStatus kept = nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT ? sAirCacheStored : sAirCacheStoreFailed)
++                        .fetch_add(1u, std::memory_order_relaxed);
+                 }
+                 if (ast == NM_AIR_OK) {
+                     [st _scheduleDebouncedMallocRelief];
+@@ -38714,24 +38724,22 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
+         BOOL metalNaming = NO;
+         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
++        auto sha256 = [](const void *data, size_t len, uint8_t *out) { CC_SHA256(data, (CC_LONG)len, out); };
++        static std::atomic<uint32_t> sMslHits{0}, sMslMisses{0}, sMslStored{0}, sMslFailed{0};
++        auto noteMsl = []() {   // the run's proof, as nmv2-air-cache: the first library of a process, then every 32nd
++            const uint32_t hits = sMslHits.load(std::memory_order_relaxed), misses = sMslMisses.load(std::memory_order_relaxed);
++            const uint32_t n = hits + misses;
++            if (n != 1u && (n & 31u) != 0u) return;
++            os_log(nm_v2_os_log(), "nmv2-msl-cache n=%u hits=%u misses=%u stored=%u failed=%u", n, hits, misses,
++                   sMslStored.load(std::memory_order_relaxed), sMslFailed.load(std::memory_order_relaxed));
++        };
+         if (cachePath.length > 0) {
+             // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
+             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
+             if (cached) {
+-                NSData *cachedMtlb = nil;
+-                if (metalNaming) {
+-                    // Envelope: "NMML" (4B) + full SHA-256 digest (32B) + raw MTLB payload.
+-                    constexpr NSUInteger kHdr = 4u + CC_SHA256_DIGEST_LENGTH;
+-                    const uint8_t *cb = (const uint8_t *)cached.bytes;
+-                    if (cached.length >= kHdr + 4u &&
+-                        memcmp(cb, "NMML", 4) == 0 &&
+-                        memcmp(cb + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH) == 0 &&
+-                        memcmp(cb + kHdr, "MTLB", 4) == 0) {
+-                        cachedMtlb = [cached subdataWithRange:NSMakeRange(kHdr, cached.length - kHdr)];
+-                    }
+-                } else if (cached.length >= 4u && memcmp(cached.bytes, "MTLB", 4) == 0) {
+-                    cachedMtlb = cached;
+-                }
++                NSData *cachedMtlb = nm_msl_entry_ok(cached.bytes, cached.length, cacheDigest, sha256)
++                    ? [cached subdataWithRange:NSMakeRange(kNmMslEntryHead, cached.length - kNmMslEntryHead)]
++                    : nil;
+                 NSError *cacheErr = nil;
+                 id<MTLLibrary> cachedLib = cachedMtlb
+                     ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
+@@ -38740,23 +38748,15 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
+                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                     }
+-                    static std::atomic<uint64_t> sMslHits{0};
+-                    const uint64_t hits = sMslHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+-                    if (nm_v2_log_cache_enabled() && (hits == 1u || (hits % 16u) == 0u)) {
+-                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache hits=%llu\n",
+-                                (int)getpid(), (unsigned long long)hits);
+-                    }
++                    sMslHits.fetch_add(1u, std::memory_order_relaxed);
++                    noteMsl();
+                     return cachedLib;
+                 }
+                 // Evict corrupt/truncated/mismatched cache entry and fall through to cold compile once.
+                 (void)unlink(cachePath.fileSystemRepresentation);
+             }
+-        }
+-        static std::atomic<uint64_t> sMslMisses{0};
+-        const uint64_t misses = sMslMisses.fetch_add(1u, std::memory_order_relaxed) + 1u;
+-        if (nm_v2_log_cache_enabled() && (misses == 1u || (misses % 16u) == 0u)) {
+-            fprintf(stderr, "[NM-V2 pid=%d] msl_cache misses=%llu\n",
+-                    (int)getpid(), (unsigned long long)misses);
++            sMslMisses.fetch_add(1u, std::memory_order_relaxed);
++            noteMsl();
+         }
+         NSString *warnings = nil;
+         NSString *failure = nil;
+@@ -38809,57 +38809,20 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+                                     warnings.UTF8String ?: "");
+                 }
+                 // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
++                // Written with write(2) in both kinds of folder: -writeToFile: also flushes, and WebKit's GPU process may
++                // not. The sandbox naming rule leaves one temporary name per library; elsewhere every writer has its own.
+                 if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
+-                    const char *finalFs = cachePath.fileSystemRepresentation;
+-                    if (metalNaming) {
+-                        NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
+-                        const char *tmpFs = tmpPath.fileSystemRepresentation;
+-                        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+-                        if (fd < 0 && errno == EEXIST) {
+-                            struct stat stTmp{};
+-                            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
+-                                (void)unlink(tmpFs);
+-                                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+-                            }
+-                        }
+-                        if (fd >= 0) {
+-                            uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
+-                            memcpy(hdr, "NMML", 4);
+-                            memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
+-                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+-                                size_t off = 0;
+-                                while (off < n) {
+-                                    ssize_t r = write(wfd, p + off, n - off);
+-                                    if (r < 0) {
+-                                        if (errno == EINTR) continue;
+-                                        return false;
+-                                    }
+-                                    off += (size_t)r;
+-                                }
+-                                return true;
+-                            };
+-                            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
+-                                            writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
+-                            const bool closed = (close(fd) == 0);
+-                            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
+-                                (void)unlink(tmpFs);
+-                                if (nm_v2_log_cache_enabled()) {
+-                                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
+-                                            (int)getpid(), finalFs ?: "", errno);
+-                                }
+-                            }
+-                        }
+-                    } else {
+-                        NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
+-                                             cachePath, (int)getpid(), arc4random()];
+-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
+-                            if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
+-                                unlink(tmpFile.fileSystemRepresentation);
+-                            }
+-                        } else if (nm_v2_log_cache_enabled()) {
+-                            fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s\n",
+-                                    (int)getpid(), finalFs ?: "");
+-                        }
++                    NSString *tmpPath = metalNaming
++                        ? [cachePath stringByAppendingString:@".tmp"]
++                        : [NSString stringWithFormat:@"%@.tmp.%d.%u", cachePath, (int)getpid(), arc4random()];
++                    uint8_t head[kNmMslEntryHead];
++                    nm_msl_entry_head(head, cacheDigest, metallib.bytes, metallib.length, sha256);
++                    const bool stored = nm_shcache_publish(tmpPath.fileSystemRepresentation, cachePath.fileSystemRepresentation,
++                                                           head, sizeof(head), metallib.bytes, metallib.length);
++                    (stored ? sMslStored : sMslFailed).fetch_add(1u, std::memory_order_relaxed);
++                    if (!stored && nm_v2_log_cache_enabled()) {
++                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s errno=%d\n", (int)getpid(),
++                                cachePath.fileSystemRepresentation ?: "", errno);
+                     }
+                 }
+                 return lib;
+diff --git a/objc/NativeAdrenoMetalV2/nm_shcache_files.h b/objc/NativeAdrenoMetalV2/nm_shcache_files.h
+new file mode 100644
+index 0000000..ca6e387
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/nm_shcache_files.h
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: MIT
++// The driver's shader cache files inside a sandbox: where one may be created, and how one is written so that a program
++// that may not flush to storage (WebKit's GPU process) can still keep its shaders. Plain POSIX, tested on the host by
++// tests/nm_shcache_files_test.cpp.
++#pragma once
++
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++// May a file or folder that does not exist yet be created here? Asked in a way that leaves no line in the sandbox log.
++//
++// sandbox_check(pid, "file-write-create", SANDBOX_FILTER_PATH, path) cannot answer that for the path itself: the kernel
++// first looks the path up (vnode_lookup), and when nothing is there the lookup's error is the answer, which the library
++// reports as "refused" (macOS 27.3). A file still to be created is therefore always refused, whatever the rules say. A
++// symbolic link on the way (/var for /private/var) is followed and does not matter.
++//
++// So after the path itself the folder above it is asked, then the one above that, until one says yes. The rules that
++// open a cache folder name the folder with all it holds, so the folder's answer counts for a new file in it too. Yes
++// means "try it": the attempt is the real test and may still fail. When no folder on the way up says yes, the attempt
++// would only be refused and logged, so it is left out.
++//
++// `refuses(p)`: the sandbox's answer for p; true for "no" and also for "there is nothing at p".
++template <typename Refuses>
++bool nm_shcache_create_refused(const char *path, Refuses &&refuses) {
++    char p[1024];
++    const size_t n = strlen(path);
++    if (n >= sizeof(p)) return false;   // too long to ask about: the attempt decides
++    memcpy(p, path, n + 1u);
++    while (p[0] != '\0') {
++        if (!refuses(p)) return false;
++        char *slash = strrchr(p, '/');
++        if (!slash) break;
++        *slash = '\0';
++    }
++    return true;
++}
++
++// Write `head` and `body` into a new file and put it in place with a rename. Nothing is flushed: the reader checks the
++// content (below). false: errno says why, and nothing is left behind.
++inline bool nm_shcache_publish(const char *tmpPath, const char *finalPath, const void *head, size_t headLen,
++                               const void *body, size_t bodyLen) {
++    const int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
++    int fd = open(tmpPath, flags, 0600);
++    if (fd < 0 && errno == EEXIST) {
++        // A writer is at it now, or one died here: after 30 s the file is nobody's.
++        struct stat st {};
++        const bool stale = stat(tmpPath, &st) == 0 && time(nullptr) - st.st_mtime > 30;
++        if (stale) {
++            (void)unlink(tmpPath);
++            fd = open(tmpPath, flags, 0600);
++        } else {
++            errno = EEXIST;
++        }
++    }
++    if (fd < 0) return false;
++    auto writeAll = [fd](const void *data, size_t len) {
++        const uint8_t *p = static_cast<const uint8_t *>(data);
++        while (len > 0) {
++            const ssize_t n = write(fd, p, len);
++            if (n < 0 && errno == EINTR) continue;
++            if (n <= 0) return false;
++            p += n;
++            len -= static_cast<size_t>(n);
++        }
++        return true;
++    };
++    bool ok = writeAll(head, headLen) && writeAll(body, bodyLen);
++    int err = errno;
++    if (close(fd) != 0 && ok) {
++        ok = false;
++        err = errno;
++    }
++    if (ok && rename(tmpPath, finalPath) == 0) return true;
++    if (ok) err = errno;
++    (void)unlink(tmpPath);
++    errno = err;
++    return false;
++}
++
++// A library compiled from source, as the cache keeps it: "NMM3", the key it was stored under, the SHA-256 of the library,
++// the library. The hash makes a file cut off or left empty by a power loss, or damaged, a miss: it is built again.
++static constexpr size_t kNmMslEntryHead = 4u + 32u + 32u;
++// `sha256(data, len, out32)`
++template <typename Sha256>
++void nm_msl_entry_head(uint8_t out[kNmMslEntryHead], const uint8_t key[32], const void *lib, size_t libLen, Sha256 &&sha256) {
++    memcpy(out, "NMM3", 4);
++    memcpy(out + 4, key, 32);
++    sha256(lib, libLen, out + 36);
++}
++template <typename Sha256>
++bool nm_msl_entry_ok(const void *file, size_t fileLen, const uint8_t key[32], Sha256 &&sha256) {
++    const uint8_t *f = static_cast<const uint8_t *>(file);
++    if (fileLen < kNmMslEntryHead + 4u || memcmp(f, "NMM3", 4) != 0 || memcmp(f + 4, key, 32) != 0) return false;
++    if (memcmp(f + kNmMslEntryHead, "MTLB", 4) != 0) return false;
++    uint8_t sum[32];
++    sha256(f + kNmMslEntryHead, fileLen - kNmMslEntryHead, sum);
++    return memcmp(sum, f + 36, 32) == 0;
++}
+diff --git a/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
+new file mode 100644
+index 0000000..e470200
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/tests/nm_shcache_files_test.cpp
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: MIT
++// Host test of nm_shcache_files.h: where a sandboxed program may keep its shaders, and how a file gets there.
++//  1. The question to the sandbox. The stand-in answers like the kernel: it looks the path up first and says "refused"
++//     when nothing is there. Rules as in the profiles of macOS 27.3 (app sandbox, WebKit's GPU process, replayd) and of
++//     Chromium's GPU process. The cache folder is reached through a symbolic link, as /var is.
++//  2. The write. A flush to storage is refused with EPERM, as in WebKit's GPU process: the file must still be kept, and
++//     nothing may try to flush at all.
++//  3. The library entry. Every cut-off, emptied or damaged file is a miss.
++#include "../nm_shcache_files.h"
++
++#include <climits>
++#include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <sys/resource.h>
++#include <vector>
++
++static int gFlushes = 0;
++extern "C" int fsync(int) {   // the executable's own fsync wins over libc's for everything linked into it
++    ++gFlushes;
++    errno = EPERM;
++    return -1;
++}
++
++static int gChecks = 0, gFails = 0;
++static void check(bool ok, const std::string &what) {
++    ++gChecks;
++    if (ok) return;
++    ++gFails;
++    fprintf(stderr, "FAIL: %s\n", what.c_str());
++}
++
++namespace {
++struct Rule {   // a create is allowed at `path` and below it, or only below it with the folder itself
++    std::string path;
++    bool foldersOnly;
++};
++struct Sandbox {
++    std::vector<Rule> rules;
++    int asked = 0;
++    bool allowed(const std::string &p, bool isDir) const {
++        for (const Rule &r : rules) {
++            if (r.foldersOnly && !isDir) continue;
++            if (p == r.path || p.compare(0, r.path.size() + 1u, r.path + "/") == 0) return true;
++        }
++        return false;
++    }
++    bool refuses(const char *path) {
++        ++asked;
++        char real[PATH_MAX];
++        struct stat st {};
++        if (!realpath(path, real) || stat(real, &st) != 0) return true;
++        return !allowed(real, S_ISDIR(st.st_mode));
++    }
++};
++void makeDirs(const std::string &p) {
++    for (size_t i = 1; i <= p.size(); ++i)
++        if (i == p.size() || p[i] == '/') (void)mkdir(p.substr(0, i).c_str(), 0755);
++}
++std::string slurp(const std::string &p) {
++    std::string s;
++    if (FILE *f = fopen(p.c_str(), "rb")) {
++        char b[4096];
++        for (size_t n; (n = fread(b, 1, sizeof(b), f)) > 0;) s.append(b, n);
++        fclose(f);
++    }
++    return s;
++}
++bool exists(const std::string &p) {
++    struct stat st {};
++    return stat(p.c_str(), &st) == 0;
++}
++// Not SHA-256: the entry only needs a function whose result changes with every byte.
++void toyHash(const void *data, size_t len, uint8_t *out) {
++    const uint8_t *p = static_cast<const uint8_t *>(data);
++    uint64_t h[4] = {1469598103934665603ull ^ len, 11400714819323198485ull, 14029467366897019727ull, 1609587929392839161ull};
++    for (size_t i = 0; i < len; ++i)
++        for (int k = 0; k < 4; ++k) h[k] = (h[k] ^ (p[i] + 257u * static_cast<unsigned>(k))) * 1099511628211ull + (h[(k + 1) & 3] >> 7);
++    memcpy(out, h, 32);
++}
++} // namespace
++
++int main() {
++    char tmpl[] = "/tmp/nm_shcache_files_test.XXXXXX";
++    char real[PATH_MAX];
++    if (!mkdtemp(tmpl) || !realpath(tmpl, real)) return 2;
++    const std::string root = real, user = root + "/private/var/folders/_p/u0";
++    makeDirs(user + "/C/com.apple.Safari");
++    makeDirs(root + "/private/var/tmp");
++    if (symlink("private/var", (root + "/var").c_str()) != 0) return 2;
++    const std::string shown = root + "/var/folders/_p/u0/C/";   // as confstr(_CS_DARWIN_USER_CACHE_DIR) gives it
++
++    // 1. The question.
++    auto refused = [](Sandbox &sb, const std::string &p) {
++        return nm_shcache_create_refused(p.c_str(), [&](const char *q) { return sb.refuses(q); });
++    };
++    Sandbox app{{{user + "/C/com.apple.Safari", false}}};
++    const std::string cache = shown + "com.apple.Safari//NativeAdrenoMetalV2-air-cache";   // confstr ends in a slash
++    check(app.refuses(cache.c_str()), "asked about a folder still to be made, the sandbox says no although its rules say yes");
++    check(!refused(app, cache), "the app's own cache folder may be made");
++    makeDirs(user + "/C/com.apple.Safari/NativeAdrenoMetalV2-air-cache");
++    check(!refused(app, cache + "/.nm_probe.1.2"), "a new file in it may be made");
++    check(!refused(app, cache + "/ab/cd/ef.nmir3"), "folders still missing on the way do not matter");
++    check(!refused(app, cache), "the same once the folder is there");
++    check(refused(app, shown + "NativeAdrenoMetalV2-air-cache"), "not in the folder all programs share");
++    check(refused(app, root + "/var/tmp/NativeAdrenoMetalV2-air-cache-501"), "not in /var/tmp");
++    check(refused(app, root + "/Users/o/Library/Caches/x"), "not where nothing exists at all");
++    check(refused(app, "relative/path"), "a relative path ends at its first part");
++    Sandbox none{{}};
++    check(refused(none, cache) && refused(none, "/"), "a program without any cache folder is refused everywhere");
++    check(none.asked < 40, "and asks once for each folder on the way up");
++    // Chromium's GPU process: its folder by name, below it only folders under com.apple.metal and files named by a rule.
++    const std::string chrome = user + "/C/com.google.Chrome.helper";
++    Sandbox gpu{{{chrome, true}}};
++    const std::string metal = shown + "com.google.Chrome.helper/com.apple.metal/NativeAdrenoMetalV2-air-cache";
++    check(refused(gpu, metal), "Chromium's folder cannot be asked about before it exists");
++    makeDirs(chrome);
++    check(!refused(gpu, metal), "once it exists the folders below may be made");
++    makeDirs(chrome + "/com.apple.metal/NativeAdrenoMetalV2-air-cache");
++    check(!refused(gpu, metal + "/functions10001234.data.tmp"), "and the files in them are tried");
++    const std::string longPath(1100u, 'x');
++    int longAsked = 0;
++    check(!nm_shcache_create_refused(longPath.c_str(), [&](const char *) { return ++longAsked > 0; }) && longAsked == 0,
++          "a path too long to ask about is left to the attempt");
++
++    // 2. The write.
++    const std::string dir = user + "/C/com.apple.Safari/", fin = dir + "lib.mtlb", tmp = fin + ".tmp";
++    const std::string head = "HEAD", body(300000u, 'b');
++    auto publish = [&](const std::string &t, const std::string &f, const std::string &h, const std::string &b) {
++        return nm_shcache_publish(t.c_str(), f.c_str(), h.data(), h.size(), b.data(), b.size());
++    };
++    check(publish(tmp, fin, head, body) && slurp(fin) == head + body && !exists(tmp), "a file is written and put in place");
++    check(publish(tmp, fin, "", "second") && slurp(fin) == "second", "a later write replaces it whole");
++    check(gFlushes == 0, "nothing asks for a flush to storage");
++    check(!publish(dir + "missing/x.tmp", dir + "missing/x", head, body) && errno == ENOENT, "no folder: an error, errno kept");
++    makeDirs(dir + "isdir");
++    check(!publish(tmp, dir + "isdir", head, body) && errno == EISDIR && !exists(tmp), "a failed rename leaves no temporary file");
++    // Another writer holds the temporary name (the sandbox's file names allow only one).
++    { FILE *f = fopen(tmp.c_str(), "wb"); fputs("other", f); fclose(f); }
++    check(!publish(tmp, fin, head, body) && errno == EEXIST && slurp(tmp) == "other" && slurp(fin) == "second",
++          "a fresh temporary file belongs to someone else");
++    struct timespec old[2] = {{time(nullptr) - 60, 0}, {time(nullptr) - 60, 0}};
++    check(utimensat(AT_FDCWD, tmp.c_str(), old, 0) == 0 && publish(tmp, fin, head, body) && slurp(fin) == head + body && !exists(tmp),
++          "one left behind 60 s ago is taken over");
++    struct rlimit whole {}, small {};   // a write that stops half way, as on a full disk
++    getrlimit(RLIMIT_FSIZE, &whole);
++    small = whole;
++    small.rlim_cur = 1000;
++    signal(SIGXFSZ, SIG_IGN);
++    setrlimit(RLIMIT_FSIZE, &small);
++    const bool half = publish(tmp, fin, "", std::string(200000u, 'c'));
++    const int halfErr = errno;
++    setrlimit(RLIMIT_FSIZE, &whole);
++    check(!half && halfErr == EFBIG && !exists(tmp) && slurp(fin) == head + body, "a write that stops half way leaves the old file");
++
++    // 3. The library entry.
++    uint8_t key[32], other[32];
++    for (int i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(i * 5 + 1), other[i] = static_cast<uint8_t>(i);
++    std::string lib = "MTLB";
++    for (int i = 0; i < 5000; ++i) lib.push_back(static_cast<char>(i * 31 >> 3));
++    uint8_t h[kNmMslEntryHead];
++    nm_msl_entry_head(h, key, lib.data(), lib.size(), toyHash);
++    const std::string entry = std::string(reinterpret_cast<const char *>(h), sizeof(h)) + lib;
++    auto ok = [&](const std::string &e, const uint8_t *k) { return nm_msl_entry_ok(e.data(), e.size(), k, toyHash); };
++    check(ok(entry, key), "a whole entry is taken");
++    check(!ok(entry, other), "not under another key");
++    int hits = 0;
++    for (size_t n = 0; n < entry.size(); ++n) hits += ok(entry.substr(0, n), key);
++    check(hits == 0, "cut off anywhere: a miss");
++    for (size_t n = 0; n < entry.size(); n += 7) {   // the right length, the rest never written
++        std::string e = entry;
++        for (size_t i = n; i < e.size(); ++i) e[i] = 0;
++        hits += ok(e, key) && e != entry;
++    }
++    check(hits == 0, "zeros from any point on: a miss");
++    for (size_t n = 0; n < entry.size(); n += 3) {
++        std::string e = entry;
++        e[n] = static_cast<char>(e[n] ^ 0x10);
++        hits += ok(e, key);
++    }
++    check(hits == 0, "one changed bit: a miss");
++    check(!ok(lib, key) && !ok("NMML" + entry.substr(4), key) && !ok("", key), "the formats before are a miss, not an error");
++
++    const std::string rm = "rm -rf '" + root + "'";
++    if (system(rm.c_str()) != 0) fprintf(stderr, "note: %s not removed\n", root.c_str());
++    printf("%s: shader cache files: %d checks, %d failed\n", gFails ? "FAIL" : "PASS", gChecks, gFails);
++    return gFails ? 1 : 0;
++}

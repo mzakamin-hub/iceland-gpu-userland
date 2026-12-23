@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:15:43 +0200
+Subject: [PATCH 203/211] P123-121: the test of the early depth table also
+ draws with reversed depth
+
+a8xx_perf_rules_test gmemlrz-on made one random pass in eight with GREATER,
+but cleared the depth picture to 1.0 in all of them, so nothing in such a
+pass passed the depth test and the table was hardly used. Many games draw
+that way with a clear value of 0.0.
+
+The ten fixed passes now run in both directions, and one random pass in
+three has reversed depth with the clear value 0.0. Test only; the driver is
+unchanged.
+
+Result: 18 of 18 fixed passes and 20000 of 20000 random ones (6575 of them
+reversed) give the picture they give without the table. The code before
+dca8426 fails in 6 of the 18 and in 441 of the 20000.
+---
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 68 ++++++++++++---------
+ 1 file changed, 40 insertions(+), 28 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index b78fae8..5c9b34b 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -1806,7 +1806,8 @@ void test_gmem_lrz(bool on, const char *rd_dir = nullptr) {
+ //
+ // Each case is emitted, the table's enable and write bits are read back per draw from the binning IB and from the tile
+ // IB, and a small model of one 16-pixel block runs the draws once with the table and once without. Colour, depth and
+-// stencil must be equal. Fixed cases first (what the third draw may do is checked by name), then random passes.
++// stencil must be equal. Fixed cases first (what the third draw may do is checked by name), then random passes. Both also
++// with reversed depth (clear 0.0, GREATER), as many games draw.
+ struct TableDraw {
+     float z = 0.5f;
+     uint32_t cmp = NM_COMPARE_LESS;
+@@ -1817,7 +1818,7 @@ struct TableDraw {
+     uint32_t sfunc = NM_COMPARE_ALWAYS, sref = 0;
+     uint32_t sfail = 0, zfail = 0, zpass = 0;   // 0 keep, 1 zero, 2 replace, 3 increment
+ };
+-std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws) {
++std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws, float clear) {
+     constexpr uint32_t W = 3392, H = 2400;
+     constexpr uint64_t kColor2Va = 0x0000000130000000ULL;
+     const uint16_t dfmt = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+@@ -1867,7 +1868,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws) {
+     rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+     rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+     rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+-    rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
++    std::memcpy(&rp.depth_stencil.clear_value[0], &clear, sizeof(clear));
+     const uint32_t rp_off = push(&rp, sizeof(rp));
+     uint32_t pipe_off[TableDraw::kPipes], pipe_bytes = 0;
+     for (int k = 0; k < TableDraw::kPipes; ++k) {
+@@ -1923,6 +1924,7 @@ std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws) {
+     TableDraw idle;                 // fills the pass up to 20 draws, so that no few-draw rule takes it off the tile path
+     idle.pipe = TableDraw::NoColour;
+     idle.zwrite = false;
++    idle.cmp = clear == 0.0f ? NM_COMPARE_GREATER : NM_COMPARE_LESS;
+     while (all.size() < 20u) all.push_back(idle);
+     for (size_t i = 0; i < all.size(); ++i) {
+         const TableDraw &d = all[i];
+@@ -1983,8 +1985,8 @@ struct TableBits {
+     bool enable = false, write = false, greater = false;
+ };
+ // Runs the draws on one block that every draw covers. `bin` / `tile`: the table bits per draw, or null for no table.
+-Block run_block(const std::vector<TableDraw> &draws, const std::vector<TableBits> *bin, const std::vector<TableBits> *tile) {
+-    float table = 1.0f;   // the clear depth; for LESS the farthest depth a pixel of the block can have
++Block run_block(const std::vector<TableDraw> &draws, float clear, const std::vector<TableBits> *bin, const std::vector<TableBits> *tile) {
++    float table = clear;   // the farthest depth a pixel of the block can have
+     std::vector<bool> hidden(draws.size(), false);
+     auto rejects = [&](const TableBits &t, float z) { return t.enable && (t.greater ? z < table : z > table); };
+     if (bin) {
+@@ -1996,7 +1998,7 @@ Block run_block(const std::vector<TableDraw> &draws, const std::vector<TableBits
+     }
+     Block b{};
+     // The stencil starts out different from pixel to pixel, as a mask an earlier pass left does.
+-    for (int p = 0; p < Block::N; ++p) b.depth[p] = 1.0f, b.colour[0][p] = b.colour[1][p] = 1u, b.stencil[p] = static_cast<uint32_t>(p % 3);
++    for (int p = 0; p < Block::N; ++p) b.depth[p] = clear, b.colour[0][p] = b.colour[1][p] = 1u, b.stencil[p] = static_cast<uint32_t>(p % 3);
+     for (size_t i = 0; i < draws.size(); ++i) {
+         const TableDraw &d = draws[i];
+         if (hidden[i] || (tile && rejects((*tile)[i], d.z))) continue;
+@@ -2035,9 +2037,9 @@ void test_gmem_lrz_picture() {
+         bool ok = false, tiles = false, table = false;
+         std::vector<TableBits> bin, tile;
+     };
+-    auto emit_draws = [&](const std::vector<TableDraw> &draws) {
++    auto emit_draws = [&](const std::vector<TableDraw> &draws, float clear) {
+         Emitted e;
+-        const std::vector<uint8_t> batch = make_table_batch(draws);
++        const std::vector<uint8_t> batch = make_table_batch(draws, clear);
+         LrzScratch lrz(4u << 20);
+         NmPm4EmitConfig cfg = live_cfg(kA840);
+         cfg.vsc_bo_va = 0x0000000126000000ULL;
+@@ -2082,8 +2084,8 @@ void test_gmem_lrz_picture() {
+         }
+         return e;
+     };
+-    auto same = [](const std::vector<TableDraw> &draws, const Emitted &e) {
+-        return run_block(draws, &e.bin, &e.tile) == run_block(draws, nullptr, nullptr);
++    auto same = [](const std::vector<TableDraw> &draws, float clear, const Emitted &e) {
++        return run_block(draws, clear, &e.bin, &e.tile) == run_block(draws, clear, nullptr, nullptr);
+     };
+ 
+     TableDraw far, mid, near;   // 0.9, 0.5 and 0.7, in this order
+@@ -2120,26 +2122,31 @@ void test_gmem_lrz_picture() {
+         {"discards", kill, true, true},
+         {"reads the picture", reads, false, false},   // such a pass gets no table in the tile path at all
+     };
+-    for (const auto &k : fixed) {
+-        const std::vector<TableDraw> draws = {far, k.second, near};
+-        const Emitted e = emit_draws(draws);
+-        CHECK(e.table == k.table, "table case '%s': the pass %s the table", k.name, e.table ? "uses" : "does not use");
++    for (const bool reversed : {false, true}) for (const auto &k : fixed) {
++        std::vector<TableDraw> draws = {far, k.second, near};
++        if (reversed) for (TableDraw &d : draws) d.z = 1.0f - d.z, d.cmp = NM_COMPARE_GREATER;
++        const float clear = reversed ? 0.0f : 1.0f;
++        const std::string name = std::string(k.name) + (reversed ? " (reversed)" : "");
++        const char *const n = name.c_str();
++        const Emitted e = emit_draws(draws, clear);
++        CHECK(e.table == k.table, "table case '%s': the pass %s the table", n, e.table ? "uses" : "does not use");
+         if (!k.table) {
+-            std::printf("%-36s the pass has no table: %d\n", k.name, e.table ? 0 : 1);
++            std::printf("%-46s the pass has no table: %d\n", n, e.table ? 0 : 1);
+             continue;
+         }
+-        CHECK(e.ok, "table case '%s': not emitted as expected", k.name);
++        CHECK(e.ok, "table case '%s': not emitted as expected", n);
+         if (!e.ok) continue;
+-        CHECK(e.tiles && e.bin[0].enable && e.bin[0].write, "table case '%s': the first draw writes the table", k.name);
++        CHECK(e.tiles && e.bin[0].enable && e.bin[0].write, "table case '%s': the first draw writes the table", n);
++        CHECK(e.bin[0].greater == reversed, "table case '%s': the table's direction", n);
+         CHECK(nm_pm4_a8xx_get_a840_gmem_lrz_passes() == 1u && nm_pm4_a8xx_get_a840_gmem_lrz_stopped() == (k.thirdWrites ? 0u : 1u),
+-              "table case '%s': counters lrz=%llu lrz_stop=%llu", k.name,
++              "table case '%s': counters lrz=%llu lrz_stop=%llu", n,
+               static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_gmem_lrz_passes()),
+               static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_gmem_lrz_stopped()));
+         const bool third = e.bin[2].enable && e.bin[2].write;
+-        CHECK(third == k.thirdWrites, "table case '%s': third draw %s the table, want %s", k.name, third ? "writes" : "does not write",
++        CHECK(third == k.thirdWrites, "table case '%s': third draw %s the table, want %s", n, third ? "writes" : "does not write",
+               k.thirdWrites ? "it to" : "it not to");
+-        CHECK(same(draws, e), "table case '%s': the picture differs from the one without the table (a hole)", k.name);
+-        std::printf("%-36s third draw writes the table: %d, picture as without it: %d\n", k.name, third ? 1 : 0, same(draws, e) ? 1 : 0);
++        CHECK(same(draws, clear, e), "table case '%s': the picture differs from the one without the table (a hole)", n);
++        std::printf("%-46s third draw writes the table: %d, picture as without it: %d\n", n, third ? 1 : 0, same(draws, clear, e) ? 1 : 0);
+     }
+ 
+     uint64_t rng = 0x2545F4914F6CDD1Dull;
+@@ -2149,16 +2156,17 @@ void test_gmem_lrz_picture() {
+         rng ^= rng << 17;
+         return static_cast<uint32_t>((rng >> 20) % n);
+     };
+-    unsigned passes = 0, holes = 0, tiled = 0, writes = 0;
++    unsigned passes = 0, holes = 0, tiled = 0, writes = 0, reversed = 0, drawn = 0;
+     for (; passes < 20000u; ++passes) {
+         std::vector<TableDraw> draws(3u + rnd(7u));
+-        const bool greater = rnd(8u) == 0u;
++        const bool greater = rnd(3u) == 0u;   // reversed depth
++        const float clear = greater ? 0.0f : 1.0f;
+         for (auto &d : draws) {
+             d.z = static_cast<float>(1u + rnd(9u)) / 10.0f;
+             const uint32_t c = rnd(20u);
+             d.cmp = c < 12u ? (greater ? NM_COMPARE_GREATER : NM_COMPARE_LESS)
+                   : c < 16u ? (greater ? NM_COMPARE_GREATER_EQUAL : NM_COMPARE_LESS_EQUAL) : c - 16u == 0u ? NM_COMPARE_EQUAL
+-                  : c - 16u == 1u ? NM_COMPARE_ALWAYS : c - 16u == 2u ? NM_COMPARE_GREATER : NM_COMPARE_NOT_EQUAL;
++                  : c - 16u == 1u ? NM_COMPARE_ALWAYS : c - 16u == 2u ? (greater ? NM_COMPARE_LESS : NM_COMPARE_GREATER) : NM_COMPARE_NOT_EQUAL;
+             d.zwrite = rnd(4u) != 0u;
+             const uint32_t q = rnd(13u);
+             d.pipe = q < 6u ? TableDraw::Solid : q < 8u ? TableDraw::Blend : q == 8u ? TableDraw::PartMask
+@@ -2173,13 +2181,15 @@ void test_gmem_lrz_picture() {
+                 d.zpass = rnd(2u) ? 0u : 1u + rnd(3u);
+             }
+         }
+-        const Emitted e = emit_draws(draws);
++        const Emitted e = emit_draws(draws, clear);
+         CHECK(e.ok, "random pass %u: not emitted as expected", passes);
+         if (!e.ok) break;
+         for (const auto &t : e.bin) writes += t.enable && t.write;
+-        const Block with = run_block(draws, &e.bin, &e.tile), without = run_block(draws, nullptr, nullptr);
++        const Block with = run_block(draws, clear, &e.bin, &e.tile), without = run_block(draws, clear, nullptr, nullptr);
++        reversed += greater;
++        drawn += greater && !(without == run_block({}, clear, nullptr, nullptr));
+         if (!(with == without) && holes++ < 3u) {
+-            std::fprintf(stderr, "random pass %u differs with the table:\n", passes);
++            std::fprintf(stderr, "random pass %u%s differs with the table:\n", passes, greater ? " (reversed)" : "");
+             for (size_t i = 0; i < draws.size(); ++i) {
+                 const TableDraw &d = draws[i];
+                 std::fprintf(stderr, "  %zu z=%.1f cmp=%u zwrite=%d pipe=%d sten=%d func=%u ref=%u ops=%u/%u/%u  bin enable=%d write=%d tile enable=%d\n",
+@@ -2192,7 +2202,9 @@ void test_gmem_lrz_picture() {
+     CHECK(holes == 0u, "%u of %u random passes show another picture with the table", holes, passes);
+     CHECK(tiled == passes && writes > passes / 4u, "the random passes use the tile path (%u of %u) and the table (%u writes)", tiled,
+           passes, writes);
+-    std::printf("random passes: %u, table writes in binning: %u, other picture with the table: %u\n", passes, writes, holes);
++    CHECK(drawn > reversed / 2u, "only %u of %u passes with reversed depth draw anything", drawn, reversed);
++    std::printf("random passes: %u (%u with reversed depth, %u of them draw), table writes in binning: %u, other picture with the table: %u\n",
++                passes, reversed, drawn, writes, holes);
+ }
+ 
+ // NM_A840_DSRESOLVE (iceland NM-B7, row 14; default ON gen8, =0 rejects): a sysmem MSAA

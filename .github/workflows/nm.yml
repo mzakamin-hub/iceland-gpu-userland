@@ -42,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nm-a840
+  group: nm-a840-${{ github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -593,6 +593,16 @@ jobs:
           NM_A840_BORDER: 0
           NMV2_OBJC_TEST_FILTER: test_r4_purgeable
         run: bash scripts/nm-objc-tests.sh run workingset-border-off
+
+      - name: ObjC host runtime tests, A840, parallel shader compile on (nm-par)
+        # Patch 0206: with NATIVE_METAL_PAR_COMPILE=1 test_async_compile_in_parallel runs instead of skipping.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NM_V2_MOCK_DEVICE: a840
+          NATIVE_METAL_PAR_COMPILE: 1
+          NMV2_OBJC_TEST_FILTER: test_async_compile
+        run: bash scripts/nm-objc-tests.sh run par-compile-on
 
       - name: Upload the bundle and the link record
         if: always()
