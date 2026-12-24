@@ -184,6 +184,26 @@ int main(void) {
         "/private/var/containers/Bundle/Application/UUID-1234/not_an_app",
         norm, sizeof(norm)));
 
+    // 9. Fake-IP (198.18.0.0/15) detection and single-A-record system DNS stop policy
+    assert(fuxi_ani_is_fake_ip_v4(0xc6120001u));  // 198.18.0.1
+    assert(fuxi_ani_is_fake_ip_v4(0xc6120087u));  // 198.18.0.135
+    assert(fuxi_ani_is_fake_ip_v4(0xc613fffeu));  // 198.19.255.254
+    assert(!fuxi_ani_is_fake_ip_v4(0xc611ffffu)); // 198.17.255.255
+    assert(!fuxi_ani_is_fake_ip_v4(0xc6140000u)); // 198.20.0.0
+    assert(!fuxi_ani_is_fake_ip_v4(0x11fd900au)); // 17.253.144.10
+
+    assert(!fuxi_ani_dns_should_stop(0u, true, false));
+    assert(fuxi_ani_dns_should_stop(1u, true, true));
+    assert(fuxi_ani_dns_should_stop(1u, true, false));
+    assert(fuxi_ani_dns_should_stop(1u, false, false));
+
+    assert(!fuxi_ani_dns_should_try_public_fallback(1u, true, false));
+    assert(!fuxi_ani_dns_should_try_public_fallback(1u, true, true));
+    assert(!fuxi_ani_dns_should_try_public_fallback(0u, true, true));
+    assert(!fuxi_ani_dns_should_try_public_fallback(1u, false, false));
+    assert(fuxi_ani_dns_should_try_public_fallback(0u, false, false));
+    assert(fuxi_ani_dns_should_try_public_fallback(1u, false, true));
+
     puts("PASS: test_anisetted_http");
     return 0;
 }

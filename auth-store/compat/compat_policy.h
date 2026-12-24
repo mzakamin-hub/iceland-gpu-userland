@@ -12,6 +12,7 @@
 #ifndef UNIXNU_APPLE_AUTH_STORE_COMPAT_POLICY_H
 #define UNIXNU_APPLE_AUTH_STORE_COMPAT_POLICY_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -501,6 +502,13 @@ rw_proc_is_fp_guard_only(const char *proc)
 		"videosubscriptionsd",
 		"askpermissiond",
 		"Spotlight",
+		"managedappdistributiond",
+		"CategoriesService",
+		"SeymourMetricsService",
+		"clipserviced",
+		"appstorecomponentsd",
+		"AppStoreWidgetsExtension",
+		"ProductPageExtension",
 	};
 	if (proc == NULL || proc[0] == '\0') {
 		return false;
@@ -620,6 +628,143 @@ rw_proc_needs_kc_compat(const char *proc)
 		}
 	}
 	return false;
+}
+
+/* ============================================================================
+ * App Store / Anisette / Media Token / Main-Thread / SAPD Policy Helpers
+ * ============================================================================ */
+
+/*
+ * Under stock iOS 27 Sandbox.kext, container apps (AppStore, Music, Preferences)
+ * receive EPERM or EACCES when opening /private/var/db/unixnu-auth/anisette_url.txt.
+ * Treat EPERM/EACCES identically to ENOENT so Anisette hooks cleanly default to
+ * http://127.0.0.1:6969/ instead of silently failing closed.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_anisette_open_err_uses_default(int err)
+{
+	return err == ENOENT || err == EPERM || err == EACCES;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_media_token_is_poisoned_fake(const char *tok, size_t len)
+{
+	static const char k_fake[] = "redwood-media-token";
+	if (tok == NULL) {
+		return false;
+	}
+	return len == (sizeof(k_fake) - 1u) && memcmp(tok, k_fake, sizeof(k_fake) - 1u) == 0;
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_media_token_is_valid_jwt(const char *tok, size_t len)
+{
+	if (tok == NULL || len < 40u || len >= 1536u) {
+		return false;
+	}
+	if (rw_media_token_is_poisoned_fake(tok, len)) {
+		return false;
+	}
+	if (memcmp(tok, "eyJ", 3u) != 0) {
+		return false;
+	}
+	size_t dots = 0u;
+	size_t seg_start = 0u;
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)tok[i];
+		if (c == '.') {
+			size_t seg_len = i - seg_start;
+			if (seg_len < 8u) {
+				return false;
+			}
+			dots++;
+			if (dots > 2u) {
+				return false;
+			}
+			seg_start = i + 1u;
+			continue;
+		}
+		bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '=';
+		if (!ok) {
+			return false;
+		}
+	}
+	if (dots != 2u || (len - seg_start) < 8u) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Main-thread blocking guard: NEVER run NSURLSession + dispatch_semaphore_wait
+ * on the main thread (prevents trap=-36 / 0x8BADF00D watchdog kills).
+ * Loopback POSIX requests on the main thread are strictly capped to 250 ms
+ * with zero retries and zero usleep; background threads cap at 15 s.
+ */
+static inline RW_COMPAT_UNUSED bool
+rw_sync_http_allow_nsurlsession(bool is_main_thread)
+{
+	return !is_main_thread;
+}
+
+static inline RW_COMPAT_UNUSED int64_t
+rw_sync_http_loopback_timeout_ms(int64_t requested_sec, bool is_main_thread)
+{
+	if (requested_sec <= 0LL) {
+		return 0LL;
+	}
+	if (is_main_thread) {
+		return 250LL;
+	}
+	if (requested_sec > 15LL) {
+		requested_sec = 15LL;
+	}
+	return requested_sec * 1000LL;
+}
+
+static inline RW_COMPAT_UNUSED void
+rw_sapd_backoff_bounds_ms(int connect_errno, int64_t *base_ms_out, int64_t *max_ms_out)
+{
+	bool hard_absent = (connect_errno == ECONNREFUSED || connect_errno == EPERM ||
+	    connect_errno == EACCES || connect_errno == ENOENT);
+	if (base_ms_out != NULL) {
+		*base_ms_out = hard_absent ? 30000LL : 3000LL;
+	}
+	if (max_ms_out != NULL) {
+		*max_ms_out = hard_absent ? 120000LL : 30000LL;
+	}
+}
+
+static inline RW_COMPAT_UNUSED bool
+rw_store_should_register_late_hooks_v23(
+    bool is_passd,
+    bool is_preferences,
+    bool is_akd,
+    bool is_fp_guard_only,
+    bool is_appstore,
+    bool passd_all_done,
+    bool pref_all_done,
+    bool akd_all_done,
+    bool fp_guard_only_all_done,
+    bool appstore_all_done)
+{
+	if (is_passd && passd_all_done) {
+		return false;
+	}
+	if (is_preferences && pref_all_done) {
+		return false;
+	}
+	if (is_akd && akd_all_done) {
+		return false;
+	}
+	if (is_fp_guard_only && fp_guard_only_all_done) {
+		return false;
+	}
+	if (is_appstore && appstore_all_done) {
+		return false;
+	}
+	return true;
 }
 
 #ifdef __cplusplus

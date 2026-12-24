@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <os/log.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -113,6 +114,14 @@ static bool g_needs_kc_compat = false;
 static bool g_fp_force_probe = false;
 static volatile int g_itunescloudd_all_done = 0;
 static volatile int g_fp_guard_only_all_done = 0;
+static volatile int g_appstore_all_done = 0;
+static volatile int g_mescal_ams_done = 0;
+static volatile int g_store_ams_done = 0;
+static volatile int g_store_rp_done = 0;
+static volatile int g_store_req_done = 0;
+static volatile int g_ams_ani_done = 0;
+static volatile int g_ams_kb_done = 0;
+static volatile int g_ani_url_sandbox_denied = 0;
 
 /* BEGIN RW_V54_AUTH_LOGIC */
 typedef enum {
@@ -1463,14 +1472,11 @@ rw_backoff_record_success(rw_backoff_state_t *b)
 static inline __attribute__((unused)) int64_t
 rw_sync_effective_timeout_sec(int64_t requested_sec, bool is_main_thread)
 {
-	if (requested_sec <= 0LL) {
+	if (requested_sec <= 0LL || !rw_sync_http_allow_nsurlsession(is_main_thread)) {
 		return 0LL;
 	}
 	if (requested_sec > 60LL) {
 		requested_sec = 60LL;
-	}
-	if (is_main_thread && requested_sec > 3LL) {
-		return 3LL;
 	}
 	return requested_sec;
 }
@@ -2252,7 +2258,7 @@ rw_aa_absinthe_signer_should_skip_local(
 static inline __attribute__((unused)) bool
 rw_anisette_should_retry_connect(bool is_loopback, long status, int attempt)
 {
-	return is_loopback && status == 0L && attempt >= 0 && attempt < 2;
+	return is_loopback && status == 0L && attempt >= 0 && attempt < 1;
 }
 
 static inline __attribute__((unused)) bool
@@ -3799,13 +3805,34 @@ rw_log_tee_appstored(const char *line, size_t len)
 	pthread_mutex_unlock(&g_store_log_mu);
 }
 
+static os_log_t
+rw_os_log_handle(void)
+{
+	static os_log_t s_log = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		s_log = os_log_create("org.unixnu.apple-auth-store", "compat");
+	});
+	return s_log != NULL ? s_log : OS_LOG_DEFAULT;
+}
+
+static dispatch_queue_t
+rw_rehook_queue(void)
+{
+	static dispatch_queue_t s_q = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		s_q = dispatch_queue_create("org.unixnu.apple-auth-store.rehook", DISPATCH_QUEUE_SERIAL);
+	});
+	return s_q;
+}
+
 static void
 rw_log(const char *fmt, ...)
 {
 	char line[1024];
 	va_list ap;
 	int n;
-	int fd;
 
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -3816,24 +3843,25 @@ rw_log(const char *fmt, ...)
 	if (n > (int)sizeof(line) - 1) {
 		n = (int)sizeof(line) - 1;
 	}
-	if (line[n - 1] != '\n') {
-		if (n >= (int)sizeof(line) - 1) {
-			line[n - 1] = '\n';
-		} else {
-			line[n++] = '\n';
-			line[n] = '\0';
-		}
+	size_t msg_len = (size_t)n;
+	while (msg_len > 0u && (line[msg_len - 1u] == '\n' || line[msg_len - 1u] == '\r')) {
+		msg_len--;
 	}
-	fd = rw_open_retry("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC, 0);
-	if (fd >= 0) {
-		ssize_t wr;
-		do {
-			wr = write(fd, line, (size_t)n);
-		} while (wr < 0 && errno == EINTR);
-		(void)wr;
-		close(fd);
+	if (msg_len > 0u) {
+		char saved = line[msg_len];
+		line[msg_len] = '\0';
+		os_log_with_type(rw_os_log_handle(), OS_LOG_TYPE_DEFAULT, "%{public}s", line);
+		line[msg_len] = saved;
 	}
 	if (g_is_appstored) {
+		if (line[n - 1] != '\n') {
+			if (n >= (int)sizeof(line) - 1) {
+				line[n - 1] = '\n';
+			} else {
+				line[n++] = '\n';
+				line[n] = '\0';
+			}
+		}
 		rw_log_tee_appstored(line, (size_t)n);
 	}
 }
@@ -4162,6 +4190,328 @@ rw_sapd_session(void)
 	return session;
 }
 
+static pthread_mutex_t g_sapd_port_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_sapd_port_cb = { 0u, 0LL };
+static int64_t g_sapd_alive_until_ms = 0LL;
+
+static bool
+rw_is_main_thread(void)
+{
+	return (pthread_main_np() != 0) || [NSThread isMainThread];
+}
+
+static bool
+rw_loopback_port_probe(uint16_t port, int timeout_ms, int *err_out)
+{
+	if (err_out != NULL) {
+		*err_out = 0;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		if (err_out != NULL) *err_out = errno;
+		return false;
+	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+		if (err_out != NULL) *err_out = errno;
+		close(fd);
+		return false;
+	}
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	if (rc == 0) {
+		close(fd);
+		return true;
+	}
+	if (errno != EINPROGRESS) {
+		if (err_out != NULL) *err_out = errno;
+		close(fd);
+		return false;
+	}
+	struct pollfd pfd;
+	pfd.fd = fd;
+	pfd.events = POLLOUT;
+	pfd.revents = 0;
+	int pr;
+	do {
+		pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 50);
+	} while (pr < 0 && errno == EINTR);
+	if (pr <= 0) {
+		if (err_out != NULL) *err_out = (pr == 0) ? ETIMEDOUT : errno;
+		close(fd);
+		return false;
+	}
+	int so_err = 0;
+	socklen_t slen = sizeof(so_err);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+		if (err_out != NULL) *err_out = (so_err != 0) ? so_err : errno;
+		close(fd);
+		return false;
+	}
+	close(fd);
+	return true;
+}
+
+static bool
+rw_sapd_probe_ready(void)
+{
+	if (rw_cb_is_open(&g_sapd_port_mu, &g_sapd_port_cb)) {
+		return false;
+	}
+	int64_t now_ms = rw_monotonic_ms();
+	if (now_ms < __atomic_load_n(&g_sapd_alive_until_ms, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	int perr = 0;
+	if (rw_loopback_port_probe(8099u, 50, &perr)) {
+		rw_cb_ok(&g_sapd_port_mu, &g_sapd_port_cb);
+		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
+		return true;
+	}
+	int64_t base_ms = 30000LL, max_ms = 120000LL;
+	rw_sapd_backoff_bounds_ms(perr, &base_ms, &max_ms);
+	rw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+	__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+	return false;
+}
+
+/*
+ * Direct non-blocking POSIX TCP HTTP/1.1 client for loopback (127.0.0.1) endpoints.
+ * Completely bypasses NSURLSession / nsurlsessiond XPC and dispatch_semaphore_wait
+ * (eliminating trap=-36 / 0x8BADF00D main-thread stalls and yielding <0.1 ms ECONNREFUSED).
+ */
+static NSData *
+rw_loopback_http_request(uint16_t port, const char *path, NSString *method,
+    NSDictionary<NSString *, NSString *> *hdrs, NSData *reqBody,
+    int connect_ms, int total_ms, size_t max_body, long *status_out, int *connect_err_out)
+{
+	if (status_out != NULL) *status_out = 0;
+	if (connect_err_out != NULL) *connect_err_out = 0;
+	if (port == 0u || path == NULL || path[0] != '/' || total_ms <= 0 || max_body == 0u) {
+		return nil;
+	}
+	int64_t deadline_ms = rw_monotonic_ms() + (int64_t)total_ms;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		if (connect_err_out != NULL) *connect_err_out = errno;
+		return nil;
+	}
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	int fl = fcntl(fd, F_GETFL, 0);
+	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+		if (connect_err_out != NULL) *connect_err_out = errno;
+		close(fd);
+		return nil;
+	}
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) {
+			if (connect_err_out != NULL) *connect_err_out = errno;
+			close(fd);
+			return nil;
+		}
+		int64_t conn_deadline = rw_monotonic_ms() + (int64_t)(connect_ms > 0 ? connect_ms : 100);
+		if (conn_deadline > deadline_ms) conn_deadline = deadline_ms;
+		for (;;) {
+			int64_t rem = conn_deadline - rw_monotonic_ms();
+			if (rem <= 0LL) {
+				if (connect_err_out != NULL) *connect_err_out = ETIMEDOUT;
+				close(fd);
+				return nil;
+			}
+			struct pollfd pfd = { fd, POLLOUT, 0 };
+			int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
+			if (pr < 0 && errno == EINTR) continue;
+			if (pr == 0) continue;
+			if (pr < 0) {
+				if (connect_err_out != NULL) *connect_err_out = errno;
+				close(fd);
+				return nil;
+			}
+			break;
+		}
+		int so_err = 0;
+		socklen_t slen = sizeof(so_err);
+		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+			if (connect_err_out != NULL) *connect_err_out = (so_err != 0) ? so_err : errno;
+			close(fd);
+			return nil;
+		}
+	}
+
+	NSString *mstr = (method != nil && method.length > 0) ? method : @"GET";
+	NSMutableString *reqHdr = [NSMutableString stringWithFormat:
+	    @"%@ %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n",
+	    mstr, path, (unsigned)port];
+	for (id k in hdrs) {
+		if (![k isKindOfClass:[NSString class]]) continue;
+		NSString *ks = (NSString *)k;
+		if ([ks caseInsensitiveCompare:@"Host"] == NSOrderedSame ||
+		    [ks caseInsensitiveCompare:@"Connection"] == NSOrderedSame ||
+		    [ks caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame) {
+			continue;
+		}
+		id v = hdrs[ks];
+		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+			[reqHdr appendFormat:@"%@: %@\r\n", ks, (NSString *)v];
+		}
+	}
+	if (reqBody.length > 0 || [mstr isEqualToString:@"POST"] || [mstr isEqualToString:@"PUT"]) {
+		[reqHdr appendFormat:@"Content-Length: %lu\r\n", (unsigned long)reqBody.length];
+	}
+	[reqHdr appendString:@"\r\n"];
+
+	NSData *hdrData = [reqHdr dataUsingEncoding:NSUTF8StringEncoding];
+	if (hdrData.length == 0) {
+		close(fd);
+		return nil;
+	}
+	auto send_buf = [&](const uint8_t *buf, size_t len) -> bool {
+		size_t sent = 0u;
+		while (sent < len) {
+			ssize_t nw = send(fd, buf + sent, len - sent, 0);
+			if (nw > 0) {
+				sent += (size_t)nw;
+				continue;
+			}
+			if (nw < 0 && errno == EINTR) continue;
+			if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				int64_t rem = deadline_ms - rw_monotonic_ms();
+				if (rem <= 0LL) return false;
+				struct pollfd pfd = { fd, POLLOUT, 0 };
+				int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
+				if (pr < 0) {
+					if (errno == EINTR) continue;
+					return false;
+				}
+				continue;
+			}
+			return false;
+		}
+		return true;
+	};
+	if (!send_buf((const uint8_t *)hdrData.bytes, hdrData.length) ||
+	    (reqBody.length > 0 && !send_buf((const uint8_t *)reqBody.bytes, reqBody.length))) {
+		close(fd);
+		return nil;
+	}
+
+	size_t raw_cap = max_body + 16384u;
+	NSMutableData *raw = [NSMutableData dataWithCapacity:4096u];
+	uint8_t chunk[4096];
+	size_t hdr_end = 0u;
+	bool parsed_hdr = false;
+	bool is_chunked = false;
+	bool has_cl = false;
+	size_t expected_cl = 0u;
+
+	for (;;) {
+		int64_t rem = deadline_ms - rw_monotonic_ms();
+		if (rem <= 0LL) {
+			close(fd);
+			return nil;
+		}
+		struct pollfd pfd = { fd, POLLIN, 0 };
+		int pr = poll(&pfd, 1, (int)(rem > 250LL ? 250LL : rem));
+		if (pr < 0 && errno == EINTR) continue;
+		if (pr == 0) continue;
+		if (pr < 0) {
+			close(fd);
+			return nil;
+		}
+		ssize_t nr = recv(fd, chunk, sizeof(chunk), 0);
+		if (nr < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+		if (nr <= 0) break;
+		if (raw.length + (size_t)nr > raw_cap) {
+			close(fd);
+			return nil;
+		}
+		[raw appendBytes:chunk length:(size_t)nr];
+		if (!parsed_hdr &&
+		    fuxi_ani_find_hdr_end((const char *)raw.bytes, raw.length, &hdr_end)) {
+			parsed_hdr = true;
+			NSString *hs = [[NSString alloc] initWithBytes:raw.bytes
+			                                        length:(hdr_end >= 4u ? hdr_end - 4u : hdr_end)
+			                                      encoding:NSISOLatin1StringEncoding];
+			if (hs != nil) {
+				NSString *low = hs.lowercaseString;
+				if ([low containsString:@"transfer-encoding: chunked"]) {
+					is_chunked = true;
+				} else {
+					NSRange r = [low rangeOfString:@"content-length:"];
+					if (r.location != NSNotFound) {
+						const char *cs = low.UTF8String;
+						if (cs != NULL) {
+							const char *p = strstr(cs, "content-length:");
+							if (p != NULL) {
+								p += 15;
+								while (*p == ' ' || *p == '\t') p++;
+								if (*p >= '0' && *p <= '9') {
+									char *ep = NULL;
+									unsigned long long v = strtoull(p, &ep, 10);
+									if (v <= max_body) {
+										has_cl = true;
+										expected_cl = (size_t)v;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if (parsed_hdr && has_cl && !is_chunked && raw.length >= hdr_end + expected_cl) {
+			break;
+		}
+	}
+	close(fd);
+
+	if (!parsed_hdr || hdr_end < 4u) {
+		return nil;
+	}
+	const char *bytes = (const char *)raw.bytes;
+	long code = 0;
+	if (!fuxi_ani_parse_http_status_line(bytes, hdr_end - 4u, &code)) {
+		return nil;
+	}
+	if (status_out != NULL) *status_out = code;
+	const uint8_t *bptr = (const uint8_t *)(bytes + hdr_end);
+	size_t blen = raw.length - hdr_end;
+	if (is_chunked) {
+		size_t cap = (blen <= max_body) ? blen : max_body;
+		uint8_t *dec = (uint8_t *)malloc(cap > 0u ? cap : 1u);
+		if (dec == NULL) return nil;
+		size_t out_len = 0u;
+		bool ok = fuxi_ani_decode_chunked_bounds(bptr, blen, dec, cap, &out_len);
+		NSData *out = (ok && out_len > 0u && out_len <= max_body)
+		    ? [NSData dataWithBytes:dec length:out_len] : nil;
+		free(dec);
+		return out;
+	}
+	if (has_cl && blen > expected_cl) {
+		blen = expected_cl;
+	}
+	return (blen > 0u && blen <= max_body) ? [NSData dataWithBytes:bptr length:blen] : nil;
+}
+
 static NSData *
 rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
     size_t max_body, long *status_out, NSString *__autoreleasing *redir_out)
@@ -4172,10 +4522,35 @@ rw_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 	if (redir_out != NULL) {
 		*redir_out = nil;
 	}
-	if (sess == nil || req == nil || timeout_sec <= 0 || max_body == 0u) {
+	if (req == nil || timeout_sec <= 0 || max_body == 0u) {
 		return nil;
 	}
-	int64_t eff_timeout = rw_sync_effective_timeout_sec(timeout_sec, pthread_main_np() != 0);
+	bool is_main = rw_is_main_thread();
+
+	/* Direct non-blocking POSIX loopback path: never invokes NSURLSession or dispatch_semaphore_wait. */
+	NSString *urlAbs = req.URL.absoluteString;
+	if (urlAbs != nil && rw_anisette_is_loopback_url(urlAbs.UTF8String)) {
+		char host[64] = "";
+		char path[512] = "";
+		uint16_t port = 0u;
+		if (rw_anisette_parse_http_endpoint(urlAbs.UTF8String, host, sizeof(host),
+		        &port, path, sizeof(path))) {
+			int64_t total_ms = rw_sync_http_loopback_timeout_ms(timeout_sec, is_main);
+			if (total_ms <= 0LL) {
+				return nil;
+			}
+			int conn_ms = is_main ? 80 : 1000;
+			return rw_loopback_http_request(port, path, req.HTTPMethod,
+			    req.allHTTPHeaderFields, req.HTTPBody, conn_ms, (int)total_ms,
+			    max_body, status_out, NULL);
+		}
+	}
+
+	if (sess == nil) {
+		return nil;
+	}
+	/* NEVER block the main thread on NSURLSession + dispatch_semaphore_wait (prevents 0x8BADF00D). */
+	int64_t eff_timeout = rw_sync_effective_timeout_sec(timeout_sec, is_main);
 	if (eff_timeout <= 0) {
 		return nil;
 	}
@@ -4256,26 +4631,30 @@ rw_sapd_sign(NSData *data)
 	    data.length == 0 || data.length > 4 * 1024 * 1024) {
 		return nil;
 	}
-	if (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb)) {
+	if (rw_is_main_thread()) {
 		return nil;
 	}
-	NSURL *url = [NSURL URLWithString:@SAPD_SIGN_URL];
-	if (url == nil) {
+	if (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb) || !rw_sapd_probe_ready()) {
 		return nil;
 	}
-	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-	req.HTTPMethod = @"POST";
-	req.HTTPBody = data;
-	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
-
 	t_in_sapd_sign++;
 	long status = 0;
-	NSData *body = rw_sync_http_request(rw_sapd_session(), req, 15, 65536u, &status, NULL);
+	int conn_err = 0;
+	NSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
+	    @{ @"Content-Type": @"application/octet-stream" }, data,
+	    250, 8000, 65536u, &status, &conn_err);
 	t_in_sapd_sign--;
 	if (status > 0) {
 		rw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
 	} else {
-		rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 2000LL, 16000LL);
+		int64_t base_ms = 3000LL, max_ms = 30000LL;
+		rw_sapd_backoff_bounds_ms(conn_err, &base_ms, &max_ms);
+		rw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, base_ms, max_ms);
+		if (conn_err != 0) {
+			rw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+			__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+		}
 	}
 	return (status == 200 && body.length > 0) ? body : nil;
 }
@@ -4330,10 +4709,13 @@ hook_mescal_sigPromise(id self, SEL _cmd, id data, NSInteger type, id bag)
 	return orig_mescal_sigPromise != NULL ? orig_mescal_sigPromise(self, _cmd, data, type, bag) : nil;
 }
 
+static const void *kRwFpStubKey = &kRwFpStubKey;
+
 static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
 static id
 hook_fp_signData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
 {
+	bool is_stub = (objc_getAssociatedObject(self, kRwFpStubKey) != nil);
 	NSData *sig = rw_sapd_sign(data);
 	if (sig.length > 0) {
 		rw_log("unixnu_auth[%s]: mescal fp signData %lu -> %lu B\n",
@@ -4343,7 +4725,43 @@ hook_fp_signData(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
 		}
 		return sig;
 	}
+	if (is_stub) {
+		/* NEVER fall through to orig_fp_signData on an alloc-only zeroed stub object! */
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:204
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		}
+		return nil;
+	}
 	return orig_fp_signData != NULL ? orig_fp_signData(self, _cmd, data, error) : nil;
+}
+
+static id (*orig_fp_primingSig)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_primingSig(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:204
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"sapd loopback unavailable" }];
+		}
+		return nil;
+	}
+	return orig_fp_primingSig != NULL ? orig_fp_primingSig(self, _cmd, data, error) : nil;
+}
+
+static void (*orig_fp_teardown)(id, SEL);
+static void
+hook_fp_teardown(id self, SEL _cmd)
+{
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		return;
+	}
+	if (orig_fp_teardown != NULL) {
+		orig_fp_teardown(self, _cmd);
+	}
 }
 
 /* ARC-safe init ABI: self is ns_consumed (+1), return value is ns_returns_retained (+1). */
@@ -4353,7 +4771,6 @@ typedef id (*rw_objc_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
 typedef id (*rw_objc_init_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
 typedef id (*rw_objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
 static rw_fp_init_fn_t orig_fp_initType = NULL;
-static const void *kRwFpStubKey = &kRwFpStubKey;
 
 __attribute__((ns_returns_retained))
 static id
@@ -4405,9 +4822,10 @@ static BOOL (*orig_fp_isComplete)(id, SEL);
 static BOOL
 hook_fp_isComplete(id self, SEL _cmd)
 {
-	(void)self;
-	(void)_cmd;
-	return YES;
+	if (objc_getAssociatedObject(self, kRwFpStubKey) != nil) {
+		return YES;
+	}
+	return orig_fp_isComplete != NULL ? orig_fp_isComplete(self, _cmd) : NO;
 }
 
 static BOOL (*orig_fp_verifySig)(id, SEL, id, id, NSError *__autoreleasing *);
@@ -4508,9 +4926,10 @@ static BOOL (*orig_ssv_primed)(id, SEL);
 static BOOL
 hook_ssv_primed(id self, SEL _cmd)
 {
-	(void)self;
-	(void)_cmd;
-	return YES;
+	if (rw_sapd_probe_ready()) {
+		return YES;
+	}
+	return orig_ssv_primed != NULL ? orig_ssv_primed(self, _cmd) : NO;
 }
 
 /*
@@ -5147,6 +5566,10 @@ install_mescal_hooks(void)
 		    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
 		    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "primingSignatureForData:error:", false,
+		    (IMP)hook_fp_primingSig, (IMP *)&orig_fp_primingSig) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "_teardownSession", false,
+		    (IMP)hook_fp_teardown, (IMP *)&orig_fp_teardown) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
 		    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "exchangeData:error:", false,
@@ -5159,6 +5582,7 @@ install_mescal_hooks(void)
 		    (IMP)hook_fp_verifyPrime, (IMP *)&orig_fp_verifyPrime) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = 1;
+			__atomic_store_n(&g_mescal_ams_done, 1, __ATOMIC_RELEASE);
 			rw_record_boot_hooks(RW_GRP_MESCAL, cnt);
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
@@ -5193,50 +5617,70 @@ install_mescal_hooks(void)
 static pthread_mutex_t g_token_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_token_cv = PTHREAD_COND_INITIALIZER;
 static char g_api_token[1536] = "";
+static int64_t g_api_token_ts_ms = 0LL;
+static volatile int g_api_token_inflight = 0;
+
+static void
+rw_store_captured_jwt_cstr(const char *tok, size_t len)
+{
+	if (!rw_media_token_is_valid_jwt(tok, len)) {
+		return;
+	}
+	int64_t now_ms = rw_monotonic_ms();
+	pthread_mutex_lock(&g_token_mu);
+	bool changed = (strcmp(g_api_token, tok) != 0);
+	strlcpy(g_api_token, tok, sizeof(g_api_token));
+	g_api_token_ts_ms = now_ms;
+	pthread_cond_broadcast(&g_token_cv);
+	pthread_mutex_unlock(&g_token_mu);
+	if (changed) {
+		rw_log("unixnu_auth[%s]: captured genuine storefront media JWT (%zu chars)\n", g_proc, len);
+	}
+}
 
 static void
 rw_capture_api_token(NSData *data)
 {
-	if (data == nil || data.length < 40 || data.length > 65536) {
+	if (data == nil || data.length < 40u || data.length > 65536u) {
 		return;
 	}
-	NSString *str = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-	if (str == nil) {
+	id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
 		return;
 	}
-	const char *body = str.UTF8String;
-	if (body == NULL) {
+	NSDictionary *dict = (NSDictionary *)parsed;
+	id tokObj = dict[@"token"];
+	if (![tokObj isKindOfClass:[NSString class]]) {
+		tokObj = dict[@"mediaToken"];
+	}
+	if (![tokObj isKindOfClass:[NSString class]]) {
+		id sub = dict[@"data"];
+		if ([sub isKindOfClass:[NSDictionary class]]) {
+			tokObj = ((NSDictionary *)sub)[@"token"];
+		}
+	}
+	if (![tokObj isKindOfClass:[NSString class]]) {
 		return;
 	}
-	char best[1536] = "";
-	size_t best_len = 0;
-	for (const char *p = body; *p != '\0'; p++) {
-		if (*p == '"') {
-			const char *end = strchr(p + 1, '"');
-			if (end == NULL) {
-				break;
-			}
-			size_t len = (size_t)(end - p - 1);
-			if (len > best_len && len < sizeof(best)) {
-				best_len = len;
-				memcpy(best, p + 1, len);
-				best[len] = '\0';
-			}
-			p = end;
-		}
+	const char *cs = [(NSString *)tokObj UTF8String];
+	if (cs == NULL) {
+		return;
 	}
-	if (best_len > 40) {
-		pthread_mutex_lock(&g_token_mu);
-		bool changed = (strcmp(g_api_token, best) != 0);
-		if (changed) {
-			strlcpy(g_api_token, best, sizeof(g_api_token));
-			pthread_cond_broadcast(&g_token_cv);
-		}
-		pthread_mutex_unlock(&g_token_mu);
-		if (changed) {
-			rw_log("unixnu_auth[%s]: captured storefront apiToken (%zu chars)\n", g_proc, best_len);
-		}
+	rw_store_captured_jwt_cstr(cs, strlen(cs));
+}
+
+static bool
+rw_media_token_obj_is_poisoned(id tokObj)
+{
+	if (tokObj == nil || ![tokObj respondsToSelector:sel_registerName("tokenString")]) {
+		return false;
 	}
+	id ts = ((id (*)(id, SEL))objc_msgSend)(tokObj, sel_registerName("tokenString"));
+	if (![ts isKindOfClass:[NSString class]]) {
+		return false;
+	}
+	const char *cs = [(NSString *)ts UTF8String];
+	return cs != NULL && rw_media_token_is_poisoned_fake(cs, strlen(cs));
 }
 
 static id
@@ -5247,12 +5691,24 @@ rw_make_media_token(void)
 		return nil;
 	}
 	char buf[1536] = "";
+	int64_t ts_ms = 0LL;
 	pthread_mutex_lock(&g_token_mu);
 	strlcpy(buf, g_api_token, sizeof(buf));
+	ts_ms = g_api_token_ts_ms;
 	pthread_mutex_unlock(&g_token_mu);
 
-	NSString *tokStr = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : @"redwood-media-token";
-	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
+	size_t blen = strlen(buf);
+	int64_t now_ms = rw_monotonic_ms();
+	/* NEVER fabricate a fake token string; only construct from a fresh genuine JWT. */
+	if (blen == 0u || !rw_media_token_is_valid_jwt(buf, blen) ||
+	    ts_ms <= 0LL || now_ms < ts_ms || (now_ms - ts_ms) >= 3600000LL) {
+		return nil;
+	}
+	NSString *tokStr = [NSString stringWithUTF8String:buf];
+	if (tokStr == nil) {
+		return nil;
+	}
+	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:3600.0];
 	typedef id (*rw_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL)
 	    __attribute__((ns_returns_retained));
 	id alloc = ((rw_objc_alloc_fn_t)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
@@ -5261,7 +5717,7 @@ rw_make_media_token(void)
 	}
 	return ((rw_media_tok_init_fn_t)objc_msgSend)(
 	    alloc, sel_registerName("initWithString:expirationDate:lifetime:valid:"),
-	    tokStr, exp, 36000.0, YES);
+	    tokStr, exp, 3600.0, YES);
 }
 
 /* accountsd: initialize iTunes Store account type once on daemon queue */
@@ -5338,9 +5794,15 @@ static id (*orig_fp_devtype)(id, SEL);
 static id
 hook_fp_devtype(id self, SEL _cmd)
 {
-	(void)self;
-	(void)_cmd;
-	return @"REDWOOD-STORE-CLIENT";
+	/*
+	 * Return nil on non-SEP boards (matching hook_fp_devtype_accountsd and
+	 * hook_fp_devtype_nil_only) to avoid FairPlay -42184 without polluting
+	 * AppStore's User-Agent with a bogus client token.
+	 */
+	if (!rw_fp_can_probe_native()) {
+		return nil;
+	}
+	return orig_fp_devtype != NULL ? orig_fp_devtype(self, _cmd) : nil;
 }
 
 /*
@@ -5362,13 +5824,44 @@ static id
 rw_account_continue_block(id self, SEL _cmd, id block)
 {
 	(void)_cmd;
-	if (block != nil) {
-		void (^cb)(id, id) = (void (^)(id, id))block;
-		cb(self, nil);
-	}
 	Class promiseCls = objc_getClass("AMSPromise");
-	return promiseCls != Nil ? ((id (*)(id, SEL, id))objc_msgSend)(
-	    (id)promiseCls, sel_registerName("promiseWithResult:"), nil) : nil;
+	if (promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)(
+		    (id)promiseCls, sel_registerName("promiseWithResult:"), self);
+		if (p != nil) {
+			if (block != nil) {
+				return ((id (*)(id, SEL, id))objc_msgSend)(p, sel_registerName("continueWithBlock:"), block);
+			}
+			return p;
+		}
+	}
+	if (block != nil) {
+		id (^cb)(id, id) = (id (^)(id, id))block;
+		return cb(self, nil);
+	}
+	return nil;
+}
+
+static id
+rw_account_then_block(id self, SEL _cmd, id block)
+{
+	(void)_cmd;
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)(
+		    (id)promiseCls, sel_registerName("promiseWithResult:"), self);
+		if (p != nil) {
+			if (block != nil) {
+				return ((id (*)(id, SEL, id))objc_msgSend)(p, sel_registerName("thenWithBlock:"), block);
+			}
+			return p;
+		}
+	}
+	if (block != nil) {
+		id (^cb)(id) = (id (^)(id))block;
+		return cb(self);
+	}
+	return nil;
 }
 
 static void
@@ -5389,16 +5882,30 @@ rw_teach_account_promise(void)
 		class_addMethod(acctCls, sel_registerName("continueWithBlock:"), (IMP)rw_account_continue_block, "@@:@?");
 	}
 	if (class_getInstanceMethod(acctCls, sel_registerName("thenWithBlock:")) == NULL) {
-		class_addMethod(acctCls, sel_registerName("thenWithBlock:"), (IMP)rw_account_continue_block, "@@:@?");
+		class_addMethod(acctCls, sel_registerName("thenWithBlock:"), (IMP)rw_account_then_block, "@@:@?");
 	}
 }
 
+static __thread int t_in_acct_for_media = 0;
 static id (*orig_acct_for_media)(id, SEL, id, BOOL);
 static id
 hook_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf)
 {
 	rw_teach_account_promise();
-	id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
+	/*
+	 * Never invoke synchronous ams_localiTunesAccount XPC on the main thread
+	 * or re-entrantly; delegate straight to Apple's asynchronous promise path.
+	 */
+	if (rw_is_main_thread() || t_in_acct_for_media > 0) {
+		return orig_acct_for_media != NULL ? orig_acct_for_media(self, _cmd, mediaType, updateSf) : nil;
+	}
+	id local = nil;
+	SEL localSel = sel_registerName("ams_localiTunesAccount");
+	if ([self respondsToSelector:localSel]) {
+		t_in_acct_for_media++;
+		local = ((id (*)(id, SEL))objc_msgSend)(self, localSel);
+		t_in_acct_for_media--;
+	}
 	Class promiseCls = objc_getClass("AMSPromise");
 	if (rw_store_acct_for_media_decide(local != nil, promiseCls != Nil) == RW_LOCAL_ACCT_PROMISE_LOCAL) {
 		return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
@@ -5677,15 +6184,15 @@ static void rw_dd_capture_request_headers(id req);
 static void rw_dd_capture_response_cookies(id result);
 
 /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
-static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
+static __thread int t_in_ams_sess_create = 0;
+
 static void
-hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
+rw_prepare_ams_sess_args(id req, id h2, id __autoreleasing *effReqOut, id __autoreleasing *effH2Out)
 {
+	*effReqOut = req;
+	*effH2Out = h2;
 	if (g_is_accountsd) {
-		id effReq = rw_rewrite_accountsd_auth_request(req);
-		if (orig_sess_create != NULL) {
-			orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
-		}
+		*effReqOut = rw_rewrite_accountsd_auth_request(req);
 		return;
 	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
@@ -5700,28 +6207,101 @@ hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, 
 		}
 	}
 	if ((want_api_tok || want_dd_cap) && h2 != nil) {
+		if (want_api_tok) {
+			pthread_mutex_lock(&g_token_mu);
+			__atomic_fetch_add(&g_api_token_inflight, 1, __ATOMIC_ACQ_REL);
+			pthread_mutex_unlock(&g_token_mu);
+		}
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
+		__block int32_t tok_done = 0;
 		void (^wrapped)(id, id) = ^(id result, id error) {
-			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
-				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
-				rw_capture_api_token(d);
+			if (want_api_tok) {
+				if (error == nil && result != nil && [result respondsToSelector:sel_registerName("data")]) {
+					long http_st = 200L;
+					if ([result respondsToSelector:@selector(response)]) {
+						id r = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+						if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+							http_st = (long)[(NSHTTPURLResponse *)r statusCode];
+						}
+					}
+					if (http_st == 200L) {
+						NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+						rw_capture_api_token(d);
+					}
+				}
+				if (__atomic_exchange_n(&tok_done, 1, __ATOMIC_ACQ_REL) == 0) {
+					pthread_mutex_lock(&g_token_mu);
+					if (__atomic_fetch_sub(&g_api_token_inflight, 1, __ATOMIC_ACQ_REL) <= 1) {
+						pthread_cond_broadcast(&g_token_cv);
+					}
+					pthread_mutex_unlock(&g_token_mu);
+				}
 			}
 			if (want_dd_cap && result != nil) {
 				rw_dd_capture_response_cookies(result);
 			}
 			origDone(result, error);
 		};
-		if (orig_sess_create != NULL) {
-			orig_sess_create(self, _cmd, req, sp, activity, h1, wrapped);
-		}
-		return;
-	}
-	if (orig_sess_create != NULL) {
-		orig_sess_create(self, _cmd, req, sp, activity, h1, h2);
+		*effH2Out = wrapped;
 	}
 }
 
-/* AppStore fetchMediaToken: wait cleanly on condvar for real token or storefront apiToken */
+static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
+static void
+hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
+{
+	if (orig_sess_create == NULL) {
+		return;
+	}
+	if (t_in_ams_sess_create > 0) {
+		orig_sess_create(self, _cmd, req, sp, activity, h1, h2);
+		return;
+	}
+	id effReq = req;
+	id effH2 = h2;
+	rw_prepare_ams_sess_args(req, h2, &effReq, &effH2);
+	t_in_ams_sess_create++;
+	orig_sess_create(self, _cmd, effReq, sp, activity, h1, effH2);
+	t_in_ams_sess_create--;
+}
+
+static void (*orig_sess_create4)(id, SEL, id, id, id, id);
+static void
+hook_sess_create4(id self, SEL _cmd, id req, id activity, id h1, id h2)
+{
+	if (orig_sess_create4 == NULL) {
+		return;
+	}
+	if (t_in_ams_sess_create > 0) {
+		orig_sess_create4(self, _cmd, req, activity, h1, h2);
+		return;
+	}
+	id effReq = req;
+	id effH2 = h2;
+	rw_prepare_ams_sess_args(req, h2, &effReq, &effH2);
+	t_in_ams_sess_create++;
+	orig_sess_create4(self, _cmd, effReq, activity, h1, effH2);
+	t_in_ams_sess_create--;
+}
+
+/* Purge any stale poisoned @"redwood-media-token" left in persistent store by older builds */
+static id (*orig_token_store_retrieve)(id, SEL);
+static id
+hook_token_store_retrieve(id self, SEL _cmd)
+{
+	id tok = orig_token_store_retrieve != NULL ? orig_token_store_retrieve(self, _cmd) : nil;
+	if (tok != nil && rw_media_token_obj_is_poisoned(tok)) {
+		rw_log("unixnu_auth[%s]: purging poisoned cached media token\n", g_proc);
+		SEL delSel = sel_registerName("deleteToken");
+		if ([self respondsToSelector:delSel]) {
+			(void)((id (*)(id, SEL))objc_msgSend)(self, delSel);
+		}
+		return nil;
+	}
+	return tok;
+}
+
+/* AppStore fetchMediaToken: preserve genuine Apple media tokens, never fabricate a fake token or stall 12s */
 static id (*orig_fetch_media_token)(id, SEL);
 static id
 hook_fetch_media_token(id self, SEL _cmd)
@@ -5738,61 +6318,97 @@ hook_fetch_media_token(id self, SEL _cmd)
 	if (ours == nil || real == nil || ![real respondsToSelector:sel_registerName("addFinishBlock:")]) {
 		return real;
 	}
+	void (^finishWithErr)(id) = ^(id errObj) {
+		if (((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+			return;
+		}
+		if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
+			NSError *ferr = [errObj isKindOfClass:[NSError class]]
+			    ? (NSError *)errObj
+			    : [NSError errorWithDomain:@"AMSErrorDomain"
+			                          code:301
+			                      userInfo:@{ NSLocalizedDescriptionKey: @"media token unavailable" }];
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+		}
+	};
 	void (^finishBlock)(id, id) = ^(id result, id error) {
 		if (((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 			return;
 		}
 		if (result != nil) {
+			if (rw_media_token_obj_is_poisoned(result)) {
+				rw_log("unixnu_auth[%s]: rejecting poisoned media token from native cache\n", g_proc);
+				SEL invSel = sel_registerName("invalidateMediaToken");
+				if ([self respondsToSelector:invSel]) {
+					((void (*)(id, SEL))objc_msgSend)(self, invSel);
+				}
+				finishWithErr(error);
+				return;
+			}
+			if ([result respondsToSelector:sel_registerName("tokenString")]) {
+				id ts = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("tokenString"));
+				if ([ts isKindOfClass:[NSString class]] && [(NSString *)ts UTF8String] != NULL) {
+					const char *cs = [(NSString *)ts UTF8String];
+					rw_store_captured_jwt_cstr(cs, strlen(cs));
+				}
+			}
 			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
-		} else {
-			/* Wait up to 12s on condvar (monotonic relative on Apple) for storefront apiToken */
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-				int64_t end_ms = rw_monotonic_ms() + 12000LL;
-				pthread_mutex_lock(&g_token_mu);
-				while (g_api_token[0] == '\0') {
-					int64_t rem_ms = end_ms - rw_monotonic_ms();
-					if (rem_ms <= 0LL) {
-						break;
-					}
-#ifdef __APPLE__
-					struct timespec rel;
-					rel.tv_sec = (time_t)(rem_ms / 1000LL);
-					rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
-					if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
-						break;
-					}
-#else
-					struct timespec ts;
-					struct timeval tv;
-					gettimeofday(&tv, NULL);
-					ts.tv_sec = tv.tv_sec + (time_t)(rem_ms / 1000LL);
-					ts.tv_nsec = tv.tv_usec * 1000L + (long)((rem_ms % 1000LL) * 1000000LL);
-					if (ts.tv_nsec >= 1000000000L) {
-						ts.tv_sec++;
-						ts.tv_nsec -= 1000000000L;
-					}
-					if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
-						break;
-					}
-#endif
-				}
-				pthread_mutex_unlock(&g_token_mu);
-
-				if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
-					id made = rw_make_media_token();
-					if (made != nil) {
-						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
-					} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
-						NSError *ferr = [error isKindOfClass:[NSError class]]
-						    ? (NSError *)error
-						    : [NSError errorWithDomain:@"AMSErrorDomain"
-						                          code:301
-						                      userInfo:@{ NSLocalizedDescriptionKey: @"media token unavailable" }];
-						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
-					}
-				}
-			});
+			return;
 		}
+
+		id immediate = rw_make_media_token();
+		if (immediate != nil) {
+			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), immediate);
+			return;
+		}
+		if (__atomic_load_n(&g_api_token_inflight, __ATOMIC_ACQUIRE) <= 0) {
+			finishWithErr(error);
+			return;
+		}
+
+		/* Bounded <=2s wait ONLY while an apiToken request is actually in flight. */
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			int64_t end_ms = rw_monotonic_ms() + 2000LL;
+			pthread_mutex_lock(&g_token_mu);
+			while (g_api_token[0] == '\0' &&
+			       __atomic_load_n(&g_api_token_inflight, __ATOMIC_ACQUIRE) > 0) {
+				int64_t rem_ms = end_ms - rw_monotonic_ms();
+				if (rem_ms <= 0LL) {
+					break;
+				}
+#ifdef __APPLE__
+				struct timespec rel;
+				rel.tv_sec = (time_t)(rem_ms / 1000LL);
+				rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
+				if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
+					break;
+				}
+#else
+				struct timespec ts;
+				struct timeval tv;
+				gettimeofday(&tv, NULL);
+				ts.tv_sec = tv.tv_sec + (time_t)(rem_ms / 1000LL);
+				ts.tv_nsec = tv.tv_usec * 1000L + (long)((rem_ms % 1000LL) * 1000000LL);
+				if (ts.tv_nsec >= 1000000000L) {
+					ts.tv_sec++;
+					ts.tv_nsec -= 1000000000L;
+				}
+				if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
+					break;
+				}
+#endif
+			}
+			pthread_mutex_unlock(&g_token_mu);
+
+			if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+				id made = rw_make_media_token();
+				if (made != nil) {
+					((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
+				} else {
+					finishWithErr(error);
+				}
+			}
+		});
 	};
 	((void (*)(id, SEL, id))objc_msgSend)(real, sel_registerName("addFinishBlock:"), finishBlock);
 	return ours;
@@ -5975,6 +6591,9 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSURLSession",
 		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
 		    false, (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLSession",
+		    "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
+		    false, (IMP)hook_sess_create4, (IMP *)&orig_sess_create4) ? 1 : 0;
 		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true,
 		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false,
@@ -5998,6 +6617,7 @@ install_store_hooks(void)
 		    (IMP)hook_ams_should_enable_rp, (IMP *)&orig_ams_should_enable_rp) ? 1 : 0;
 		if (cnt > 0) {
 			done_rp = true;
+			__atomic_store_n(&g_store_rp_done, 1, __ATOMIC_RELEASE);
 			rw_record_boot_hooks(RW_GRP_RP, cnt);
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: AMS Reverse Push disabled (%d)\n", g_proc, cnt);
@@ -6010,6 +6630,7 @@ install_store_hooks(void)
 			rw_hook_method("NSMutableURLRequest", "setURL:", false,
 			    (IMP)hook_mreq_setURL, (IMP *)&orig_mreq_setURL);
 			done_req = true;
+			__atomic_store_n(&g_store_req_done, 1, __ATOMIC_RELEASE);
 		}
 	}
 	if (!g_is_accountsd && !done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
@@ -6027,11 +6648,15 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false, (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
 		    (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLSession", "createDataTaskWithRequest:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false,
+		    (IMP)hook_sess_create4, (IMP *)&orig_sess_create4) ? 1 : 0;
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
+		cnt += rw_hook_method("AMSMediaTokenServiceStore", "retrieveToken", false, (IMP)hook_token_store_retrieve, (IMP *)&orig_token_store_retrieve) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
 		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams = true;
+			__atomic_store_n(&g_store_ams_done, 1, __ATOMIC_RELEASE);
 			rw_record_boot_hooks(RW_GRP_AMS, cnt);
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
@@ -6483,6 +7108,9 @@ install_mad_hooks(void)
 
 static __thread int t_in_anisette_fetch = 0;
 
+static volatile int g_ani_warmup_inflight = 0;
+static volatile int g_store_amd_warmup_inflight = 0;
+
 static NSString *
 rw_anisette_configured_url(void)
 {
@@ -6491,9 +7119,16 @@ rw_anisette_configured_url(void)
 	if (g_disabled) {
 		return nil;
 	}
+	if (__atomic_load_n(&g_ani_url_sandbox_denied, __ATOMIC_ACQUIRE) != 0) {
+		return @UNIXNU_AUTH_DEFAULT_ANI_URL;
+	}
 	int fd = rw_open_retry(RW_ANISETTE_URL_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
 	if (fd < 0) {
-		if (errno == ENOENT) {
+		int saved_errno = errno;
+		if (rw_anisette_open_err_uses_default(saved_errno)) {
+			if (saved_errno == EPERM || saved_errno == EACCES) {
+				__atomic_store_n(&g_ani_url_sandbox_denied, 1, __ATOMIC_RELEASE);
+			}
 			return @UNIXNU_AUTH_DEFAULT_ANI_URL;
 		}
 		return nil;
@@ -6533,26 +7168,43 @@ rw_fetch_anisette_headers_ex(bool include_gsa_meta)
 		return nil;
 	}
 
+	bool is_main = rw_is_main_thread();
+	bool is_loopback = rw_anisette_is_loopback_url(urlStr.UTF8String);
+	if (is_main && !is_loopback) {
+		return nil;
+	}
+
 	t_in_anisette_fetch++;
 	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
 	req.HTTPMethod = @"GET";
 	[req setValue:@"UnixnuAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
-	bool is_loopback = rw_anisette_is_loopback_url(urlStr.UTF8String);
 	long status = 0;
 	NSData *respData = nil;
 	for (int attempt = 0; ; attempt++) {
 		status = 0;
-		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
-		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+		respData = rw_sync_http_request(rw_sapd_session(), req, 12, 65536u, &status, NULL);
+		if (is_main || !rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
 			break;
 		}
-		usleep(150000);
+		usleep(100000);
 	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
+		if (is_main && status == 0 && is_loopback) {
+			/* Main-thread 250 ms cap hit while anisetted may still be provisioning: warm async without tripping shared CB. */
+			if (__atomic_exchange_n(&g_ani_warmup_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					@autoreleasepool {
+						(void)rw_fetch_anisette_headers_ex(include_gsa_meta);
+					}
+					__atomic_store_n(&g_ani_warmup_inflight, 0, __ATOMIC_RELEASE);
+				});
+			}
+			return nil;
+		}
 		rw_cb_fail(&g_ani_cb_mu, &g_ani_cb, 2000LL, 16000LL);
 		return nil;
 	}
@@ -7811,20 +8463,32 @@ rw_fetch_store_amd_headers(void)
 	[req setValue:@"UnixnuAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
 	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 
+	bool is_main = rw_is_main_thread();
 	bool is_loopback = rw_anisette_is_loopback_url(baseStr.UTF8String);
 	long status = 0;
 	NSData *respData = nil;
 	for (int attempt = 0; ; attempt++) {
 		status = 0;
-		respData = rw_sync_http_request(rw_sapd_session(), req, 18, 65536u, &status, NULL);
-		if (!rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
+		respData = rw_sync_http_request(rw_sapd_session(), req, 12, 65536u, &status, NULL);
+		if (is_main || !rw_anisette_should_retry_connect(is_loopback, status, attempt)) {
 			break;
 		}
-		usleep(150000);
+		usleep(100000);
 	}
 	t_in_anisette_fetch--;
 
 	if (status == 0 || status == 503) {
+		if (is_main && status == 0 && is_loopback) {
+			if (__atomic_exchange_n(&g_store_amd_warmup_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					@autoreleasepool {
+						(void)rw_fetch_store_amd_headers();
+					}
+					__atomic_store_n(&g_store_amd_warmup_inflight, 0, __ATOMIC_RELEASE);
+				});
+			}
+			return nil;
+		}
 		rw_cb_fail(&g_ani_cb_mu, &g_ani_cb, 2000LL, 16000LL);
 		return nil;
 	}
@@ -9418,24 +10082,30 @@ static rw_backoff_state_t g_sapd_nac_cb = { 0u, 0LL };
 static NSData *
 unixnu_sapd_absinthe_sign(NSData *body)
 {
-	if (rw_cb_is_open(&g_sapd_nac_cb_mu, &g_sapd_nac_cb)) {
+	if (rw_is_main_thread()) {
 		return nil;
 	}
-	NSURL *url = [NSURL URLWithString:@UNIXNU_SAPD_ABSINTHE_URL];
-	if (url == nil) {
+	if (rw_cb_is_open(&g_sapd_nac_cb_mu, &g_sapd_nac_cb) || !rw_sapd_probe_ready()) {
 		return nil;
 	}
-	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-	req.HTTPMethod = @"POST";
-	req.HTTPBody = body != nil ? body : [NSData data];
-	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+	NSData *payload = body != nil ? body : [NSData data];
 	long status = 0;
-	NSData *resp = rw_sync_http_request(rw_sapd_session(), req, 10, 65536u, &status, NULL);
+	int conn_err = 0;
+	NSData *resp = rw_loopback_http_request(8099u, "/absinthe-sign", @"POST",
+	    @{ @"Content-Type": @"application/octet-stream" }, payload,
+	    250, 8000, 65536u, &status, &conn_err);
 	if (status == 200 && resp != nil && resp.length > 0u && resp.length <= 16384u) {
 		rw_cb_ok(&g_sapd_nac_cb_mu, &g_sapd_nac_cb);
+		__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
 		return resp;
 	}
-	rw_cb_fail(&g_sapd_nac_cb_mu, &g_sapd_nac_cb, 3000LL, 30000LL);
+	int64_t base_ms = 3000LL, max_ms = 30000LL;
+	rw_sapd_backoff_bounds_ms(conn_err, &base_ms, &max_ms);
+	rw_cb_fail(&g_sapd_nac_cb_mu, &g_sapd_nac_cb, base_ms, max_ms);
+	if (conn_err != 0) {
+		rw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+		__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+	}
 	return nil;
 }
 
@@ -10664,6 +11334,7 @@ install_anisette_hooks(void)
 		}
 		if (cnt > 0) {
 			done_ams_ani = true;
+			__atomic_store_n(&g_ams_ani_done, 1, __ATOMIC_RELEASE);
 			rw_record_boot_hooks(RW_GRP_AMS_ANI, cnt);
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: AMSAnisette V1+V1.5 & ProvisionTask opt-in relay armed (%d)\n", g_proc, cnt);
@@ -10684,6 +11355,7 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_kb_import_legacy, (IMP *)&orig_kb_import_legacy) ? 1 : 0;
 		if (cnt > 0) {
 			done_ams_kb = true;
+			__atomic_store_n(&g_ams_kb_done, 1, __ATOMIC_RELEASE);
 			rw_record_boot_hooks(RW_GRP_AMS_KB, cnt);
 			if (g_store_verbose) {
 				rw_log("unixnu_auth[%s]: AMSKeybag opt-in kbsync fallback armed (%d)\n", g_proc, cnt);
@@ -14169,7 +14841,12 @@ rw_cloudd_image_added(const struct mach_header *hdr, intptr_t slide)
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
 	if (rw_cloudd_image_wants_rehook(base)) {
-		install_cloudd_compat_hooks();
+		/* Defer ObjC swizzling outside dyld4's loader lock. */
+		dispatch_async(rw_rehook_queue(), ^{
+			if (__atomic_load_n(&g_cloudd_all_hooks_done, __ATOMIC_ACQUIRE) == 0) {
+				install_cloudd_compat_hooks();
+			}
+		});
 	}
 }
 
@@ -14179,6 +14856,7 @@ rw_cloudd_register_add_image_if_needed(void)
 	if (!g_is_cloudd || __atomic_load_n(&g_cloudd_all_hooks_done, __ATOMIC_ACQUIRE) != 0) {
 		return;
 	}
+	(void)rw_rehook_queue();
 	__atomic_store_n(&g_cloudd_in_add_image_reg, 1, __ATOMIC_RELEASE);
 	_dyld_register_func_for_add_image(rw_cloudd_image_added);
 	__atomic_store_n(&g_cloudd_in_add_image_reg, 0, __ATOMIC_RELEASE);
@@ -14981,13 +15659,25 @@ install_nehelper_hooks(void)
 	pthread_mutex_unlock(&g_ne_hook_lock);
 }
 
+static volatile int g_ne_in_add_image_reg = 0;
+static volatile int g_ne_rehook_armed = 0;
+
 static void
 unixnu_ne_image_added(const struct mach_header *mh, intptr_t slide)
 {
 	(void)mh;
 	(void)slide;
-	if (__atomic_load_n(&g_ne_hook_installed, __ATOMIC_ACQUIRE) == 0) {
-		install_nehelper_hooks();
+	if (__atomic_load_n(&g_ne_in_add_image_reg, __ATOMIC_ACQUIRE) != 0 ||
+	    __atomic_load_n(&g_ne_hook_installed, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	if (__atomic_exchange_n(&g_ne_rehook_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+		dispatch_async(rw_rehook_queue(), ^{
+			__atomic_store_n(&g_ne_rehook_armed, 0, __ATOMIC_RELEASE);
+			if (__atomic_load_n(&g_ne_hook_installed, __ATOMIC_ACQUIRE) == 0) {
+				install_nehelper_hooks();
+			}
+		});
 	}
 }
 
@@ -15025,6 +15715,16 @@ rw_install_all_objc_hooks(void)
 	install_store_hooks();
 	install_anisette_hooks();
 	install_appstored_download_hooks();
+	if (g_is_appstore &&
+	    __atomic_load_n(&g_store_ams_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_store_rp_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_store_req_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mescal_ams_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_ams_ani_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_ams_kb_done, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_pat_hooked, __ATOMIC_ACQUIRE) != 0) {
+		__atomic_store_n(&g_appstore_all_done, 1, __ATOMIC_RELEASE);
+	}
 	pthread_mutex_unlock(&g_store_hook_lock);
 }
 
@@ -15112,12 +15812,13 @@ static_assert(RW_STORE_MH_MAGIC_64 == MH_MAGIC_64 &&
 static bool
 rw_store_hooks_complete_for_proc(void)
 {
-	return !rw_store_should_register_late_hooks_w22(
-	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only,
+	return !rw_store_should_register_late_hooks_v23(
+	    g_is_passd, g_is_preferences, g_is_akd, g_is_fp_guard_only, g_is_appstore,
 	    __atomic_load_n(&g_passd_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_pref_all_done, __ATOMIC_ACQUIRE) != 0,
 	    __atomic_load_n(&g_akd_all_done, __ATOMIC_ACQUIRE) != 0,
-	    __atomic_load_n(&g_fp_guard_only_all_done, __ATOMIC_ACQUIRE) != 0);
+	    __atomic_load_n(&g_fp_guard_only_all_done, __ATOMIC_ACQUIRE) != 0,
+	    __atomic_load_n(&g_appstore_all_done, __ATOMIC_ACQUIRE) != 0);
 }
 
 static volatile int g_in_add_image_register = 0;
@@ -15181,19 +15882,23 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if ((act & RW_STORE_IMG_ACT_REHOOK) != 0u) {
 		__atomic_fetch_add(&g_late_image_epoch, 1u, __ATOMIC_ACQ_REL);
-		rw_install_all_objc_hooks();
-		/* Coalesced delayed fallback for raw dlopen() callers that bypass NSBundle:
-		 * dyld4 invokes add_image before libobjc map_images registers newly mapped classes.
-		 * Skip scheduling any GCD timer if this daemon's hooks are already 100% complete. */
+		/*
+		 * NEVER run ObjC swizzling or acquire g_store_hook_lock synchronously inside
+		 * dyld4's add_image callback (loader lock AB/BA deadlock risk, and libobjc
+		 * map_images has not registered newly loaded classes yet).
+		 * NSBundle -load* callers re-hook synchronously via g_late_image_epoch right
+		 * after dlopen releases dyld4's lock; raw dlopen() callers are covered by a
+		 * coalesced async pass on rw_rehook_queue() outside the loader lock.
+		 */
 		if (!rw_store_hooks_complete_for_proc() &&
 		    __atomic_exchange_n(&g_late_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
-			dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_MSEC), q, ^{
+			dispatch_queue_t q = rw_rehook_queue();
+			dispatch_async(q, ^{
 				if (!rw_store_hooks_complete_for_proc()) {
 					rw_install_all_objc_hooks();
 				}
 			});
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150LL * NSEC_PER_MSEC), q, ^{
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50LL * NSEC_PER_MSEC), q, ^{
 				__atomic_store_n(&g_late_retry_armed, 0, __ATOMIC_RELEASE);
 				if (!rw_store_hooks_complete_for_proc()) {
 					rw_install_all_objc_hooks();
@@ -15207,11 +15912,13 @@ static void
 rw_register_add_image_cb(void)
 {
 	/*
+	 * Pre-initialize the serial rehook queue BEFORE registering rw_image_added so the
+	 * add_image callback never executes dispatch_once under dyld4's loader lock.
 	 * _dyld_register_func_for_add_image replays every already-loaded image synchronously
-	 * before returning. Suppress that 400-600x replay storm since redwood_store26_init()
-	 * just completed the full initial hook pass (eliminating redundant mutex/ObjC lookups
-	 * and spurious +30ms/+150ms boot GCD worker wakeups across all 16 daemons).
+	 * before returning; suppress that 400-600x replay storm since unixnu_apple_auth_store_init()
+	 * just completed the full initial hook pass.
 	 */
+	(void)rw_rehook_queue();
 	__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
 	_dyld_register_func_for_add_image(rw_image_added);
 	__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
@@ -15290,7 +15997,10 @@ unixnu_apple_auth_store_init(void)
 	if (g_is_nehelper) {
 		install_nehelper_hooks();
 		if (__atomic_load_n(&g_ne_hook_installed, __ATOMIC_ACQUIRE) == 0) {
+			(void)rw_rehook_queue();
+			__atomic_store_n(&g_ne_in_add_image_reg, 1, __ATOMIC_RELEASE);
 			_dyld_register_func_for_add_image(unixnu_ne_image_added);
+			__atomic_store_n(&g_ne_in_add_image_reg, 0, __ATOMIC_RELEASE);
 		}
 		return;
 	}

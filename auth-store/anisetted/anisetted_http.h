@@ -1088,6 +1088,43 @@ rw_fpdec_normalize_bundle_path(const char *apps_root, const char *raw, char *out
 }
 /* END RW_V58_FPDEC_WATCH_LOGIC */
 
+/* ============================================================================
+ * Fake-IP (198.18.0.0/15) & System-First DNS Selection Helpers
+ * ============================================================================ */
+
+static inline __attribute__((unused)) bool
+fuxi_ani_is_fake_ip_v4(uint32_t ipv4_host_order)
+{
+	/* RFC 2544 benchmark range 198.18.0.0/15 used by transparent Fake-IP proxy routers */
+	return (ipv4_host_order & 0xfffe0000u) == 0xc6120000u;
+}
+
+static inline __attribute__((unused)) bool
+fuxi_ani_dns_should_stop(size_t good_count, bool is_system_dns, bool has_fake_ip)
+{
+	if (good_count == 0u) {
+		return false;
+	}
+	/*
+	 * Accept a single usable A-record from the system/router resolver (critical for
+	 * Fake-IP proxy routers returning one 198.18.x.x address) or fallback DNS without
+	 * forcing additional UDP/53 queries to reach good >= 2.
+	 */
+	(void)is_system_dns;
+	(void)has_fake_ip;
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+fuxi_ani_dns_should_try_public_fallback(size_t sys_good_count, bool has_fake_ip, bool sys_connect_failed)
+{
+	/* Never bypass a Fake-IP proxy router with direct public UDP/53 DNS queries. */
+	if (has_fake_ip) {
+		return false;
+	}
+	return (sys_good_count == 0u) || sys_connect_failed;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -333,6 +333,13 @@ test_role_classifiers(void)
 		"videosubscriptionsd",
 		"askpermissiond",
 		"Spotlight",
+		"managedappdistributiond",
+		"CategoriesService",
+		"SeymourMetricsService",
+		"clipserviced",
+		"appstorecomponentsd",
+		"AppStoreWidgetsExtension",
+		"ProductPageExtension",
 	};
 	for (size_t i = 0u; i < sizeof(k_fp_guard) / sizeof(k_fp_guard[0]); i++) {
 		assert(rw_proc_is_fp_guard_only(k_fp_guard[i]));
@@ -372,6 +379,13 @@ test_role_classifiers(void)
 	assert(!rw_proc_needs_kc_compat("Music"));
 	assert(!rw_proc_needs_kc_compat("MobileStore"));
 	assert(!rw_proc_needs_kc_compat("Podcasts"));
+	assert(!rw_proc_needs_kc_compat("managedappdistributiond"));
+	assert(!rw_proc_needs_kc_compat("CategoriesService"));
+	assert(!rw_proc_needs_kc_compat("SeymourMetricsService"));
+	assert(!rw_proc_needs_kc_compat("clipserviced"));
+	assert(!rw_proc_needs_kc_compat("appstorecomponentsd"));
+	assert(!rw_proc_needs_kc_compat("AppStoreWidgetsExtension"));
+	assert(!rw_proc_needs_kc_compat("ProductPageExtension"));
 
 	/* Null/empty/unrelated safety */
 	assert(!rw_proc_is_fp_guard_only(NULL));
@@ -384,6 +398,71 @@ test_role_classifiers(void)
 	assert(!rw_proc_needs_kc_compat("SpringBoard"));
 }
 
+static void
+test_appstore_sandbox_token_and_main_thread_policies(void)
+{
+	/* Anisette URL Seatbelt EPERM/EACCES fallback */
+	assert(rw_anisette_open_err_uses_default(ENOENT));
+	assert(rw_anisette_open_err_uses_default(EPERM));
+	assert(rw_anisette_open_err_uses_default(EACCES));
+	assert(!rw_anisette_open_err_uses_default(ELOOP));
+	assert(!rw_anisette_open_err_uses_default(EISDIR));
+	assert(!rw_anisette_open_err_uses_default(EIO));
+	assert(!rw_anisette_open_err_uses_default(0));
+
+	/* Media token JWT validation & fake-token poisoning rejection */
+	const char *fake = "redwood-media-token";
+	assert(rw_media_token_is_poisoned_fake(fake, strlen(fake)));
+	assert(!rw_media_token_is_valid_jwt(fake, strlen(fake)));
+
+	const char *good_jwt =
+	    "eyJhbGciOiJFUzI1NiIsImtpZCI6IkFCQ0QxMjM0In0."
+	    "eyJpc3MiOiJhcHBsZSIsImV4cCI6MTkwMDAwMDAwMH0."
+	    "abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEF";
+	assert(!rw_media_token_is_poisoned_fake(good_jwt, strlen(good_jwt)));
+	assert(rw_media_token_is_valid_jwt(good_jwt, strlen(good_jwt)));
+
+	/* Reject non-JWT strings, error messages, spaces, wrong dot count, short segments */
+	const char *err_msg = "Unauthorized request missing valid authentication token";
+	assert(!rw_media_token_is_valid_jwt(err_msg, strlen(err_msg)));
+	const char *two_seg = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSIsImV4cCI6MTIzfQ";
+	assert(!rw_media_token_is_valid_jwt(two_seg, strlen(two_seg)));
+	const char *four_seg = "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSJ9.abcdefghijkl.mnopqrstuvwx";
+	assert(!rw_media_token_is_valid_jwt(four_seg, strlen(four_seg)));
+	const char *bad_prefix = "abcJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhcHBsZSJ9.abcdefghijklmnopqrstuvwxyz";
+	assert(!rw_media_token_is_valid_jwt(bad_prefix, strlen(bad_prefix)));
+	const char *short_sig = "eyJhbGciOiJFUzI1NiIsImtpZCI6IjEifQ.eyJpc3MiOiJhcHBsZSJ9.abc";
+	assert(!rw_media_token_is_valid_jwt(short_sig, strlen(short_sig)));
+	assert(!rw_media_token_is_valid_jwt(NULL, 0u));
+
+	/* Main-thread NSURLSession ban + bounded loopback timeout */
+	assert(!rw_sync_http_allow_nsurlsession(true));
+	assert(rw_sync_http_allow_nsurlsession(false));
+	assert(rw_sync_http_loopback_timeout_ms(18LL, true) == 250LL);
+	assert(rw_sync_http_loopback_timeout_ms(18LL, false) == 15000LL);
+	assert(rw_sync_http_loopback_timeout_ms(4LL, false) == 4000LL);
+	assert(rw_sync_http_loopback_timeout_ms(0LL, false) == 0LL);
+
+	/* Dead port 8099 sapd backoff bounds */
+	int64_t base_ms = 0LL, max_ms = 0LL;
+	rw_sapd_backoff_bounds_ms(ECONNREFUSED, &base_ms, &max_ms);
+	assert(base_ms == 30000LL && max_ms == 120000LL);
+	rw_sapd_backoff_bounds_ms(EPERM, &base_ms, &max_ms);
+	assert(base_ms == 30000LL && max_ms == 120000LL);
+	rw_sapd_backoff_bounds_ms(ETIMEDOUT, &base_ms, &max_ms);
+	assert(base_ms == 3000LL && max_ms == 30000LL);
+
+	/* Late-hook completion for AppStore + existing daemons */
+	assert(rw_store_should_register_late_hooks_v23(
+	    false, false, false, false, true, false, false, false, false, false));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, false, false, false, true, false, false, false, false, true));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, false, false, true, false, false, false, false, true, false));
+	assert(!rw_store_should_register_late_hooks_v23(
+	    false, true, false, false, false, false, true, false, false, false));
+}
+
 int
 main(void)
 {
@@ -392,6 +471,7 @@ main(void)
 	test_fp_daemon_effective_presence();
 	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
+	test_appstore_sandbox_token_and_main_thread_policies();
 	puts("PASS: test_compat_policy");
 	return 0;
 }
