@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/private/var/db/unixnu-auth/disable_auth_compat</key>
+			<false/>
+		</dict>
+	</dict>
+	<key>Label</key>
+	<string>org.unixnu.anisetted</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/ngpu/auth/unixnu-anisetted</string>
+		<string>--state-dir</string>
+		<string>/private/var/db/unixnu-auth/adi</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/unixnu-anisetted.log</string>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/unixnu-anisetted.log</string>
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

@@ -1,0 +1,147 @@
+name: AppleAuthStore (macOS 27.3, iceland)
+
+on:
+  push:
+    branches:
+      - 'test/auth-macos-*'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select: /Applications/Xcode_<version>.app (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auth-macos
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build iceland-auth-macos-bundle
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Ensure cmake and ninja
+        run: |
+          set -euo pipefail
+          which cmake >/dev/null 2>&1 || brew install cmake
+          which ninja >/dev/null 2>&1 || brew install ninja
+          cmake --version
+          ninja --version
+
+      - name: Run 5 host ASan+UBSan unit tests
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/auth-tests"
+          mkdir -p "$T"
+          FLAGS="-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer"
+          clang $FLAGS -Iauth-store/anisetted auth-store/tests/test_anisetted_http.c -o "$T/test_anisetted_http"
+          clang $FLAGS -Iauth-store/sapd auth-store/tests/test_absinthe_nac.c auth-store/sapd/absinthe_nac.c -o "$T/test_absinthe_nac"
+          clang $FLAGS -Iauth-store/kernel-pager auth-store/tests/test_fairplay_pager.c -o "$T/test_fairplay_pager"
+          clang $FLAGS -Wno-unused-function -DUNIXNU_FPDEC_LIBRARY_ONLY -Iauth-store/anisetted -Iauth-store/kernel-pager auth-store/tests/test_fpdec_crypto.c auth-store/anisetted/fpdec.c -o "$T/test_fpdec_crypto"
+          clang $FLAGS -Iauth-store/compat auth-store/tests/test_compat_policy.c -o "$T/test_compat_policy"
+          for bin in test_anisetted_http test_absinthe_nac test_fairplay_pager test_fpdec_crypto test_compat_policy; do
+            echo "=== running $bin ==="
+            "$T/$bin"
+          done
+
+      - name: Build libunixnu_apple_auth_store.dylib (macOS 27.3 arm64e, 4 KiB pages)
+        run: |
+          set -euo pipefail
+          python3 auth-store/scripts/build-compat-macos.py \
+            --output "$RUNNER_TEMP/compat-out" \
+            --target arm64e-apple-macos27.0 \
+            --pagesize 4096
+
+      - name: Build unixnu-anisetted (macOS 27.3 arm64e, 4 KiB pages)
+        run: |
+          set -euo pipefail
+          python3 auth-store/scripts/build-anisetted-macos.py \
+            --cache-dir "$RUNNER_TEMP/cache-anisetted" \
+            --output "$RUNNER_TEMP/bundle/auth/unixnu-anisetted" \
+            --target arm64e-apple-macos27.0 \
+            --pagesize 4096 \
+            --sign
+
+      - name: Build unixnu-sapd (macOS 15.0 pure arm64, 4 KiB pages)
+        run: |
+          set -euo pipefail
+          python3 auth-store/sapd/scripts/build-sapd-macos.py \
+            --cache-dir "$RUNNER_TEMP/cache-unicorn" \
+            --output "$RUNNER_TEMP/bundle/auth/unixnu-sapd" \
+            --pagesize 4096 \
+            --sign
+
+      - name: Assemble bundle, verify signatures/plists, and emit manifests
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/bundle"
+          mkdir -p "$B/auth" "$B/daemons"
+          cp -p "$RUNNER_TEMP/compat-out/auth/libunixnu_apple_auth_store.dylib" "$B/auth/libunixnu_apple_auth_store.dylib"
+          install -m 0644 auth-store/anisetted/org.unixnu.anisetted.plist "$B/daemons/org.unixnu.anisetted.plist"
+          install -m 0644 auth-store/sapd/org.unixnu.sapd.plist "$B/daemons/org.unixnu.sapd.plist"
+          plutil -lint "$B/daemons/org.unixnu.anisetted.plist"
+          plutil -lint "$B/daemons/org.unixnu.sapd.plist"
+
+          python3 - "$B" <<'PY'
+          import hashlib, json, re, subprocess, sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          bins = [
+              'auth/libunixnu_apple_auth_store.dylib',
+              'auth/unixnu-anisetted',
+              'auth/unixnu-sapd',
+          ]
+          out = {'binaries': {}, 'cdhashes': {}}
+          for rel in bins:
+              p = root / rel
+              subprocess.run(['codesign', '--verify', '--strict', str(p)], check=True)
+              det = subprocess.run(['codesign', '--display', '--verbose=4', str(p)], check=True, capture_output=True, text=True).stderr
+              m_cd = re.search(r'^CDHash=([0-9a-f]{40})$', det, re.M)
+              m_ps = re.search(r'^Page size=(\d+)$', det, re.M)
+              if not m_cd:
+                  raise SystemExit(f'Missing CDHash on {rel}')
+              if not m_ps or int(m_ps.group(1)) != 4096:
+                  raise SystemExit(f'Expected Page size=4096 on {rel}, got:\n{det}')
+              archs = subprocess.check_output(['lipo', '-archs', str(p)], text=True).strip()
+              sha = hashlib.sha256(p.read_bytes()).hexdigest()
+              out['cdhashes'][rel] = m_cd.group(1)
+              out['binaries'][rel] = {
+                  'cdhash': m_cd.group(1),
+                  'pagesize': int(m_ps.group(1)),
+                  'archs': archs,
+                  'size': p.stat().st_size,
+                  'sha256': sha,
+              }
+              print(f'{rel}: archs={archs} pagesize={m_ps.group(1)} cdhash={m_cd.group(1)} sha256={sha}')
+          (root / 'cdhashes.json').write_text(json.dumps(out, indent=2) + '\n', encoding='utf-8')
+          PY
+
+          (cd "$B" && shasum -a 256 auth/* daemons/* cdhashes.json > sha256.txt)
+          cat "$B/sha256.txt"
+
+      - name: Upload iceland-auth-macos-bundle
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: iceland-auth-macos-bundle
+          path: ${{ runner.temp }}/bundle
+          retention-days: 7
+          if-no-files-found: error
