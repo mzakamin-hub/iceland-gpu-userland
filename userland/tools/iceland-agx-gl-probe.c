@@ -46,56 +46,56 @@ int main(void) {
     } else {
         uint64_t out[4] = {0};
         uint32_t ocnt = 1;
-        kr = IOConnectCallScalarMethod(c20, 5, NULL, 0, out, &ocnt);
-        printf("surf GetState(5) rc=0x%x state=0x%llx\n", (unsigned)kr, (unsigned long long)out[0]);
+        kr = IOConnectCallScalarMethod(c20, 2, NULL, 0, out, &ocnt);
+        printf("surf GetState(2) rc=0x%x state=0x%llx\n", (unsigned)kr, (unsigned long long)out[0]);
         if (kr != KERN_SUCCESS) fails++;
 
-        uint64_t in2[2] = {6, 0}; /* kCtrlSupportsIOSurface */
+        uint64_t in2[2] = {0x10, 0}; /* kCtrlSupportsIOSurface */
         ocnt = 1; out[0] = 0;
-        kr = IOConnectCallScalarMethod(c20, 17, in2, 2, out, &ocnt);
-        printf("surf Control(SupportsIOSurface=6) rc=0x%x val=%llu\n", (unsigned)kr, (unsigned long long)out[0]);
+        kr = IOConnectCallScalarMethod(c20, 16, in2, 2, out, &ocnt);
+        printf("surf Control(SupportsIOSurface=0x10) rc=0x%x val=%llu\n", (unsigned)kr, (unsigned long long)out[0]);
         if (kr != KERN_SUCCESS || out[0] != 1) fails++;
 
-        in2[0] = 8; in2[1] = 0; /* kCtrlGetBufferCount */
+        in2[0] = 0x11; in2[1] = 0; /* kCtrlGetBufferCount */
         ocnt = 1; out[0] = 0;
-        kr = IOConnectCallScalarMethod(c20, 17, in2, 2, out, &ocnt);
-        printf("surf Control(GetBufferCount=8) rc=0x%x val=%llu\n", (unsigned)kr, (unsigned long long)out[0]);
+        kr = IOConnectCallScalarMethod(c20, 16, in2, 2, out, &ocnt);
+        printf("surf Control(GetBufferCount=0x11) rc=0x%x val=%llu\n", (unsigned)kr, (unsigned long long)out[0]);
         if (kr != KERN_SUCCESS || out[0] != 2) fails++;
 
-        /* kSelSurfSetIDMode (8): sid=0x7778, mode=0x80000004 (BGRA32 windowed) */
+        /* kSelSurfSetIDMode (7): sid=0x7778, mode=0x80000004 (BGRA32 windowed) */
         uint64_t id_in[2] = {0x7778ULL, 0x80000004ULL};
-        kr = IOConnectCallScalarMethod(c20, 8, id_in, 2, NULL, NULL);
-        printf("surf SetIDMode(8) rc=0x%x\n", (unsigned)kr);
+        kr = IOConnectCallScalarMethod(c20, 7, id_in, 2, NULL, NULL);
+        printf("surf SetIDMode(7) rc=0x%x\n", (unsigned)kr);
         if (kr != KERN_SUCCESS) fails++;
 
-        /* kSelSurfSetShape (10): 64x64 region */
+        /* kSelSurfSetShape (9): 64x64 region */
         struct accel_region rgn;
         memset(&rgn, 0, sizeof(rgn));
         rgn.num_rects = 1;
         rgn.bounds.w = 64; rgn.bounds.h = 64;
         rgn.rect0.w = 64; rgn.rect0.h = 64;
         uint64_t sh_in[2] = {0, 0};
-        kr = IOConnectCallMethod(c20, 10, sh_in, 2, &rgn, sizeof(rgn), NULL, NULL, NULL, NULL);
-        printf("surf SetShape(10) rc=0x%x\n", (unsigned)kr);
+        kr = IOConnectCallMethod(c20, 9, sh_in, 2, &rgn, sizeof(rgn), NULL, NULL, NULL, NULL);
+        printf("surf SetShape(9) rc=0x%x\n", (unsigned)kr);
         if (kr != KERN_SUCCESS) fails++;
 
-        /* kSelSurfControl cmd=14 (CopyBufferPort, GL idx 0 -> slot 1 BACK) */
-        in2[0] = 14; in2[1] = 0;
+        /* kSelSurfControl cmd=0x14 (CopyBufferPort, GL idx 0 -> slot 1 BACK) */
+        in2[0] = 0x14; in2[1] = 0;
         ocnt = 1; out[0] = 0;
-        kr = IOConnectCallScalarMethod(c20, 17, in2, 2, out, &ocnt);
-        printf("surf Control(CopyBufferPort=14) rc=0x%x port=0x%llx\n", (unsigned)kr, (unsigned long long)out[0]);
+        kr = IOConnectCallScalarMethod(c20, 16, in2, 2, out, &ocnt);
+        printf("surf Control(CopyBufferPort=0x14) rc=0x%x port=0x%llx\n", (unsigned)kr, (unsigned long long)out[0]);
         if (kr != KERN_SUCCESS || out[0] == 0) {
             fails++;
         } else {
             mach_port_deallocate(mach_task_self(), (mach_port_t)out[0]);
         }
 
-        /* kSelSurfReadLock (1) */
+        /* kSelSurfReadLock (12) */
         struct accel_surf_info info;
         memset(&info, 0, sizeof(info));
         size_t info_sz = sizeof(info);
-        kr = IOConnectCallStructMethod(c20, 1, NULL, 0, &info, &info_sz);
-        printf("surf ReadLock(1) rc=0x%x out_sz=%zu\n", (unsigned)kr, info_sz);
+        kr = IOConnectCallStructMethod(c20, 12, NULL, 0, &info, &info_sz);
+        printf("surf ReadLock(12) rc=0x%x out_sz=%zu\n", (unsigned)kr, info_sz);
         if (kr != KERN_SUCCESS) fails++;
 
         IOServiceClose(c20);
