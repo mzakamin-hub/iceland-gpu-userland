@@ -37,3 +37,6 @@ tool iceland-audio-rec "AudioToolbox CoreAudio CoreFoundation" "-std=c11 -O2 -se
 # 16 KiB, and prints the executable's and dyld's slides (kernel branch m16-1, word icevm16; runs/m16/REPORT.txt). Its
 # entitlement (com.apple.security.cs.allow-jit) is for the MAP_JIT class alone.
 tool iceland-vm16 "" "-std=c11 -O2" "$here/iceland-vm16.c"
+
+# Track B5: live AGXAccelerator OpenGL window-surface + broker verification probe.
+tool iceland-agx-gl-probe "IOKit CoreFoundation" "-std=c11 -O2 -Wextra" "$here/iceland-agx-gl-probe.c"
