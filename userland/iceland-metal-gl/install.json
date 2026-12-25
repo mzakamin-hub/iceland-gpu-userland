@@ -1,0 +1,10 @@
+{
+  "component": "iceland-metal-gl",
+  "products": [
+    {
+      "path": "BaldurMetalGL.bundle",
+      "identifier": "org.baldur.BaldurMetalGL",
+      "install": "GPUBundles/BaldurMetalGL.bundle"
+    }
+  ]
+}

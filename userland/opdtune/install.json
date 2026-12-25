@@ -1,0 +1,10 @@
+{
+  "component": "opdtune",
+  "products": [
+    {
+      "path": "OPDTune.app",
+      "identifier": "org.iceland.OPDTune",
+      "install": "Applications/OPDTune.app"
+    }
+  ]
+}

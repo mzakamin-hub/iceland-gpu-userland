@@ -1,0 +1,69 @@
+name: Track C Userland + B5 Probe (macOS 27, arm64e)
+
+on:
+  push:
+    branches:
+      - 'test/track-c-*'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: track-c-userland-${{ github.ref_name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: host tests + arm64e Track C userland & B5 probe
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Run Track C host unit tests (BaldurMetalGL, OPDTune, baldur-osk)
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/track-c-tests"
+          mkdir -p "$T"
+          clang++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined             -Iuserland/iceland-metal-gl userland/iceland-metal-gl/baldur_metal_gl_host.cpp -o "$T/baldur_metal_gl_host"
+          "$T/baldur_metal_gl_host"
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined             -Iuserland/opdtune userland/opdtune/tests/opdtune_host_test.c userland/opdtune/dsp_engine.c -lm -o "$T/opdtune_host_test"
+          "$T/opdtune_host_test"
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined             -Iuserland/iceland-osk userland/iceland-osk/tests/baldur_osk_core_test.c -o "$T/baldur_osk_core_test"
+          "$T/baldur_osk_core_test"
+
+      - name: Build, ad-hoc sign (4 KiB), and pack Track C + B5 probe
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          for comp in tools iceland-metal-gl opdtune iceland-osk; do
+            echo "::group::$comp"
+            bash scripts/build-userland.sh "$comp" "$GITHUB_WORKSPACE/artifacts"
+            echo "::endgroup::"
+          done
+          ls -la "$GITHUB_WORKSPACE/artifacts"
+
+      - name: Upload Track C userland artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: track-c-userland-macos27
+          path: artifacts
+          retention-days: 14
