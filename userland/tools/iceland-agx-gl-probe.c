@@ -21,12 +21,15 @@ struct accel_region {
 };
 
 struct accel_surf_info {
+    uint64_t address[4];
     uint32_t rowbytes;
     uint32_t width;
     uint32_t height;
-    uint32_t bytes_per_pixel;
-    uint32_t pad[12];
-};
+    uint32_t pixel_format;
+    uint32_t flags;
+    uint32_t color_temp[4];
+    uint32_t type_dep[4];
+}; /* 0x58 = 88 bytes, matches IcelandGlSurface.h AccelSurfaceInfo */
 
 int main(void) {
     int fails = 0;
@@ -63,7 +66,7 @@ int main(void) {
         if (kr != KERN_SUCCESS || out[0] != 2) fails++;
 
         /* kSelSurfSetIDMode (7): sid=0x7778, mode=0x80000004 (BGRA32 windowed) */
-        uint64_t id_in[2] = {0x7778ULL, 0x80000004ULL};
+        uint64_t id_in[2] = {0x7778ULL, 0x0024ULL};
         kr = IOConnectCallScalarMethod(c20, 7, id_in, 2, NULL, NULL);
         printf("surf SetIDMode(7) rc=0x%x\n", (unsigned)kr);
         if (kr != KERN_SUCCESS) fails++;
