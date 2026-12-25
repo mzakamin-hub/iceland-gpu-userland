@@ -736,6 +736,35 @@ rw_sapd_backoff_bounds_ms(int connect_errno, int64_t *base_ms_out, int64_t *max_
 	}
 }
 
+static inline RW_COMPAT_UNUSED void
+rw_sock_timeval_from_ms(int64_t ms, long *sec_out, int *usec_out)
+{
+	if (ms < 1LL) {
+		ms = 1LL;
+	} else if (ms > 300000LL) {
+		ms = 300000LL;
+	}
+	if (sec_out != NULL) {
+		*sec_out = (long)(ms / 1000LL);
+	}
+	if (usec_out != NULL) {
+		*usec_out = (int)((ms % 1000LL) * 1000LL);
+	}
+}
+
+static inline RW_COMPAT_UNUSED int
+rw_loopback_connect_timeout_sec(int64_t connect_ms)
+{
+	if (connect_ms <= 1000LL) {
+		return 1;
+	}
+	int64_t sec = (connect_ms + 999LL) / 1000LL;
+	if (sec > 30LL) {
+		sec = 30LL;
+	}
+	return (int)sec;
+}
+
 static inline RW_COMPAT_UNUSED bool
 rw_store_should_register_late_hooks_v23(
     bool is_passd,

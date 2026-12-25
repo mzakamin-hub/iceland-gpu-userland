@@ -2,18 +2,23 @@
 """Extract and verify Apple Music arm64-v8a FairPlay SAP ELF libraries (libCoreFP.so, libstoreapi.so).
 
 Accepts a .zip, .apk, nested .apks/.xapk, or .tar/.tar.gz/.tgz archive (or a directory).
-Only stages libCoreFP.so and libstoreapi.so needed by on-device unixnu-sapd.
+Accepts either libstoreapi.so (preferred) or libstoreservicescore.so as the store library
+(staging it as libstoreapi.so) and verifies all required SAP symbols are exported.
 """
 import argparse
 import io
-import shutil
 import struct
 import tarfile
 import zipfile
 from pathlib import Path
 
 REQUIRED = ('libCoreFP.so', 'libstoreapi.so')
-WANTED = set(REQUIRED)
+STORE_CANDIDATES = ('libstoreapi.so', 'libstoreservicescore.so')
+WANTED = {'libCoreFP.so', *STORE_CANDIDATES}
+REQUIRED_SAP_SYMBOLS = ('N8jdR29h', 'cp2g1b9ro', 'Mib5yocT', 'Fc3vhtJDvr', 'IPaI1oem5iL')
+
+SHT_DYNSYM = 11
+SHN_UNDEF = 0
 
 
 def verify_aarch64_elf(name: str, data: bytes) -> None:
@@ -29,46 +34,138 @@ def verify_aarch64_elf(name: str, data: bytes) -> None:
         )
 
 
-def collect_from_zip_bytes(raw: bytes, found: dict[str, bytes], depth: int = 0) -> None:
+def list_elf_defined_dynsyms(name: str, data: bytes) -> set[str]:
+    verify_aarch64_elf(name, data)
+    e_shoff = struct.unpack_from('<Q', data, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from('<HH', data, 58)
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < 64:
+        raise SystemExit(f'{name}: missing ELF section header table')
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        raise SystemExit(f'{name}: truncated ELF section header table')
+
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sections.append(struct.unpack_from('<IIQQQQIIQQ', data, off))
+
+    exports: set[str] = set()
+    for sh in sections:
+        sh_type, sh_offset, sh_size, sh_link, sh_entsize = sh[1], sh[4], sh[5], sh[6], sh[9]
+        if sh_type != SHT_DYNSYM:
+            continue
+        if sh_entsize < 24:
+            sh_entsize = 24
+        if sh_link >= len(sections):
+            raise SystemExit(f'{name}: invalid .dynsym sh_link={sh_link}')
+        str_sh = sections[sh_link]
+        str_off, str_size = str_sh[4], str_sh[5]
+        if sh_offset + sh_size > len(data) or str_off + str_size > len(data):
+            raise SystemExit(f'{name}: truncated .dynsym or .dynstr section')
+        dynstr = data[str_off:str_off + str_size]
+        count = sh_size // sh_entsize
+        for j in range(count):
+            sym_off = sh_offset + j * sh_entsize
+            st_name, _st_info, _st_other, st_shndx, st_value, _st_size = struct.unpack_from('<IBBHQQ', data, sym_off)
+            if st_name == 0 or st_shndx == SHN_UNDEF or st_shndx >= e_shnum or st_value == 0:
+                continue
+            if st_name >= len(dynstr):
+                continue
+            end = dynstr.find(b'\x00', st_name)
+            if end < 0:
+                end = len(dynstr)
+            exports.add(dynstr[st_name:end].decode('utf-8', errors='ignore'))
+    return exports
+
+
+def verify_sap_symbols(name: str, data: bytes) -> None:
+    exports = list_elf_defined_dynsyms(name, data)
+    missing = [sym for sym in REQUIRED_SAP_SYMBOLS if sym not in exports]
+    if missing:
+        raise SystemExit(
+            f'{name}: missing required exported SAP symbol(s) in .dynsym: {", ".join(missing)}'
+        )
+
+
+def _record_candidate(found: dict[str, tuple[bool, bytes]], base: str, rel_path: str, data: bytes) -> None:
+    is_arm64 = 'arm64-v8a' in rel_path.replace('\\', '/').split('/')
+    prev = found.get(base)
+    if prev is None or (is_arm64 and not prev[0]):
+        found[base] = (is_arm64, data)
+
+
+def _collect_from_zipfile(zf: zipfile.ZipFile, found: dict[str, tuple[bool, bytes]], depth: int = 0) -> None:
     if depth > 2:
         return
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            base = Path(info.filename).name
-            if base in WANTED and ('arm64-v8a' in info.filename or base not in found):
-                found[base] = zf.read(info)
-            elif depth < 2 and base.endswith('.apk') and ('arm64' in base.lower() or 'config' in base.lower() or base == 'base.apk'):
-                collect_from_zip_bytes(zf.read(info), found, depth + 1)
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        base = Path(info.filename).name
+        if base in WANTED:
+            _record_candidate(found, base, info.filename, zf.read(info))
+        elif depth < 2 and base.endswith('.apk') and (
+            'arm64' in base.lower() or 'config' in base.lower() or base == 'base.apk'
+        ):
+            with zipfile.ZipFile(io.BytesIO(zf.read(info))) as nested:
+                _collect_from_zipfile(nested, found, depth + 1)
 
 
-def collect_from_archive(src: Path) -> dict[str, bytes]:
-    found: dict[str, bytes] = {}
+def collect_from_archive(src: Path) -> tuple[dict[str, bytes], str]:
+    found: dict[str, tuple[bool, bytes]] = {}
     if src.is_dir():
         for p in sorted(src.rglob('*.so')):
             if p.name in WANTED:
-                found[p.name] = p.read_bytes()
-        return found
+                _record_candidate(found, p.name, str(p.relative_to(src)), p.read_bytes())
+    elif zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src) as zf:
+            _collect_from_zipfile(zf, found, depth=0)
+    else:
+        try:
+            with tarfile.open(src, mode='r:*') as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    base = Path(member.name).name
+                    if base in WANTED:
+                        f = tf.extractfile(member)
+                        if f is not None:
+                            _record_candidate(found, base, member.name, f.read())
+        except tarfile.TarError as exc:
+            raise SystemExit(f'Unsupported fp-engines archive format ({src}): {exc}') from exc
 
-    raw = src.read_bytes()
-    if raw[:4] == b'PK\x03\x04':
-        collect_from_zip_bytes(raw, found, depth=0)
-        return found
+    resolved: dict[str, bytes] = {}
+    if 'libCoreFP.so' in found:
+        resolved['libCoreFP.so'] = found['libCoreFP.so'][1]
 
-    try:
-        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:*') as tf:
-            for member in tf.getmembers():
-                if not member.isfile():
-                    continue
-                base = Path(member.name).name
-                if base in WANTED:
-                    f = tf.extractfile(member)
-                    if f is not None:
-                        found[base] = f.read()
-    except tarfile.TarError as exc:
-        raise SystemExit(f'Unsupported fp-engines archive format ({src}): {exc}') from exc
-    return found
+    store_source = ''
+    for cand in STORE_CANDIDATES:
+        if cand in found:
+            resolved['libstoreapi.so'] = found[cand][1]
+            store_source = cand
+            break
+
+    missing = [name for name in REQUIRED if name not in resolved]
+    if missing:
+        raise SystemExit(
+            f'Missing required Apple Music arm64-v8a libraries in {src}: {", ".join(missing)} '
+            f'(found: {", ".join(sorted(found)) or "none"})'
+        )
+    return resolved, store_source
+
+
+def verify_and_write_engines(resolved: dict[str, bytes], out_dir: Path, store_source: str = 'libstoreapi.so') -> None:
+    verify_aarch64_elf('libCoreFP.so', resolved['libCoreFP.so'])
+    verify_sap_symbols(store_source or 'libstoreapi.so', resolved['libstoreapi.so'])
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in REQUIRED:
+        blob = resolved[name]
+        tmp = out_dir / f'.{name}.tmp'
+        dst = out_dir / name
+        tmp.write_bytes(blob)
+        tmp.chmod(0o644)
+        tmp.replace(dst)
+        extra = f', from {store_source}, {len(REQUIRED_SAP_SYMBOLS)} SAP exports' if name == 'libstoreapi.so' else ''
+        print(f'Verified {name}: {len(blob)} bytes (ELF64 AArch64{extra})')
 
 
 def main():
@@ -81,22 +178,8 @@ def main():
     if not src.exists():
         raise SystemExit(f'Missing source: {src}')
 
-    found = collect_from_archive(src)
-    missing = [name for name in REQUIRED if name not in found]
-    if missing:
-        raise SystemExit(
-            f'Missing required Apple Music arm64-v8a libraries in {src}: {", ".join(missing)} '
-            f'(found: {", ".join(sorted(found)) or "none"})'
-        )
-
-    out = args.output.expanduser().resolve()
-    out.mkdir(parents=True, exist_ok=True)
-
-    for name in REQUIRED:
-        blob = found[name]
-        verify_aarch64_elf(name, blob)
-        (out / name).write_bytes(blob)
-        print(f'Verified {name}: {len(blob)} bytes (ELF64 AArch64)')
+    resolved, store_source = collect_from_archive(src)
+    verify_and_write_engines(resolved, args.output.expanduser().resolve(), store_source)
 
 
 if __name__ == '__main__':

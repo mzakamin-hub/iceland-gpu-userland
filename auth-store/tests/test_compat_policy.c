@@ -461,6 +461,27 @@ test_appstore_sandbox_token_and_main_thread_policies(void)
 	    false, false, false, true, false, false, false, false, true, false));
 	assert(!rw_store_should_register_late_hooks_v23(
 	    false, true, false, false, false, false, true, false, false, false));
+
+	/* Blocking socket timeout helpers (zero-poll Autobox compatibility) */
+	long tv_sec = -1;
+	int tv_usec = -1;
+	rw_sock_timeval_from_ms(0LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 1000);
+	rw_sock_timeval_from_ms(-50LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 1000);
+	rw_sock_timeval_from_ms(250LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 0 && tv_usec == 250000);
+	rw_sock_timeval_from_ms(1500LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 1 && tv_usec == 500000);
+	rw_sock_timeval_from_ms(999999LL, &tv_sec, &tv_usec);
+	assert(tv_sec == 300 && tv_usec == 0);
+
+	assert(rw_loopback_connect_timeout_sec(0LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(80LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(1000LL) == 1);
+	assert(rw_loopback_connect_timeout_sec(1500LL) == 2);
+	assert(rw_loopback_connect_timeout_sec(2000LL) == 2);
+	assert(rw_loopback_connect_timeout_sec(60000LL) == 30);
 }
 
 int
