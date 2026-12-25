@@ -4,7 +4,10 @@
     {
       "path": "BaldurMetalGL.bundle",
       "identifier": "org.baldur.BaldurMetalGL",
-      "install": "GPUBundles/BaldurMetalGL.bundle"
+      "install": "GPUBundles/BaldurMetalGL.bundle",
+      "executables": [
+        "Contents/MacOS/BaldurMetalGL"
+      ]
     }
   ]
 }

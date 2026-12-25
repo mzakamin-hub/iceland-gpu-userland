@@ -4,7 +4,10 @@
     {
       "path": "OPDTune.app",
       "identifier": "org.iceland.OPDTune",
-      "install": "Applications/OPDTune.app"
+      "install": "Applications/OPDTune.app",
+      "executables": [
+        "Contents/MacOS/OPDTune"
+      ]
     }
   ]
 }
