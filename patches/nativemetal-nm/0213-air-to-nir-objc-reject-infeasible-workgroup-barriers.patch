@@ -1,0 +1,95 @@
+From ead430c7b72aef879eb64335bde31e004c73d4b4 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 07:50:52 +0200
+Subject: [PATCH] air-to-nir,objc: reject infeasible compute workgroup barriers
+ (NativeMetal PR #122)
+
+---
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 31 ++++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    | 15 +++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index c38423c..da431df 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -975,6 +975,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     nir_shader *nir = built.nir;
+     res.meta = std::move(built.meta);
+ 
++    // NativeMetal PR #122: prevent Mesa ir3_get_reg_independent_max_waves from calling exit(1)
++    // when a fixed compute workgroup cannot reach a control barrier together.
++    const auto &ls = res.meta.local_size;
++    const uint64_t cs_wg_size = static_cast<uint64_t>(ls[0]) * ls[1] * ls[2];
++    if (entry.stage == AirStage::Compute && nir->info.uses_control_barrier &&
++        !nir->info.workgroup_size_variable) {
++        const auto *info = compiler->info;
++        const unsigned stack_waves = compiler->branchstack_size / compiler->max_branchstack;
++        const unsigned min_waves = std::min<unsigned>(info->max_waves, stack_waves);
++        const unsigned guaranteed = (min_waves - min_waves % info->wave_granularity) * info->threadsize_base;
++        if (cs_wg_size > guaranteed || nir->info.shared_size > info->cs_shared_mem_size) {
++            nir->info.workgroup_size_variable = true;
++            std::memset(nir->info.workgroup_size, 0, sizeof(nir->info.workgroup_size));
++        }
++    }
++
+     // A program that will need much memory takes a place now, when it holds a fifth of that and has done a hundredth of
+     // the work (kLargeProgramInstrs). Loop unrolling can make a small one large, so it is asked again after it.
+     LargeCompilePlace place(opts.large_gate);
+@@ -1343,6 +1359,19 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    uint32_t clamped_max_waves = v->info.max_waves;
++    if (entry.stage == AirStage::Compute && v->has_barrier) {
++        clamped_max_waves -= clamped_max_waves % compiler->info->wave_granularity;
++        if (!clamped_max_waves ||
++            (cs_wg_size > 0ULL && cs_wg_size > static_cast<uint64_t>(clamped_max_waves) * v->info.subgroup_size) ||
++            v->shared_size > compiler->info->cs_shared_mem_size) {
++            ir3_shader_destroy(shader);
++            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++            res.error_detail = "Workgroup exceeds IR3 barrier residency";
++            return res;
++        }
++    }
++
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
+@@ -1366,7 +1395,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     refl.shared_size_bytes = v->shared_size;
+     refl.pvtmem_size_bytes = v->pvtmem_size;
+     refl.subgroup_size = v->info.subgroup_size;
+-    refl.max_waves = v->info.max_waves;
++    refl.max_waves = clamped_max_waves;
+     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
+     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a0e6e5d..1c894fb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30632,6 +30632,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+         }
+     } restoreSpecPipe{self, origPipe, swappedSpecPipe};
++    // NativeMetal PR #122: reject infeasible compute barrier threadgroups cleanly instead of deadlocking the GPU.
++    if (_pipeline->_hasBarrier) {
++        const NSUInteger limit = _pipeline.maxTotalThreadsPerThreadgroup;
++        const MTLSize t = threadsPerThreadgroup;
++        if (limit > 0 && (t.width > limit || t.height > limit || t.depth > limit ||
++            t.width * t.height * t.depth > limit)) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                        @"Threadgroup exceeds the compute pipeline's barrier residency limit");
++                }
++            }
++            return;
++        }
++    }
+ 
+     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch via bitmasks (reusing
+     // _scratchPhysAcc with zero heap allocs!) and record them ATOMICALLY in one call.
+-- 
+2.43.0
