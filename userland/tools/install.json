@@ -18,9 +18,15 @@
       "entitlements": "iceland-audio-rec.entitlements"
     },
     {
-      "path": "tu-create-timing",
-      "identifier": "org.iceland.tu-create-timing",
-      "install": "bin/tu-create-timing"
+      "path": "iceland-vm16",
+      "identifier": "org.iceland.vm16",
+      "install": "bin/iceland-vm16",
+      "entitlements": "iceland-vm16.entitlements"
+    },
+    {
+      "path": "iceland-agx-gl-probe",
+      "identifier": "org.iceland.agx-gl-probe",
+      "install": "bin/iceland-agx-gl-probe"
     }
   ]
 }

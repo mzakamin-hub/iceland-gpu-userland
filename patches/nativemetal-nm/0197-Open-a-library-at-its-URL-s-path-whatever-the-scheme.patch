@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:22:15 +0200
+Subject: [PATCH 197/211] Open a library at its URL's path whatever the scheme;
+ one line for a library file that cannot be used
+
+Metal opens the file at the URL's path and does not look at the URL's
+scheme. This driver handed the URL to Foundation's URL loading, which
+refuses one without a scheme (NSURLErrorDomain -1002), and took the path
+only for file: URLs. Apple's machine learning runtime (Espresso) names its
+kernel libraries by URLs without a scheme, so its GPU path had no library:
+text recognition in pictures, other Vision requests and Core ML models.
+
+newLibraryWithURL: now takes the path and goes through newLibraryWithFile:,
+as newLibraryWithDescriptor: and newDynamicLibraryWithURL: do through it. A
+URL without a path is an error. The URL is no longer loaded over the
+network, which Metal does not do either.
+
+Lines: "nmv2-liburl first library named by a URL without the file scheme:
+<file>" once in a process, and "library file error <code>: <file>: <reason>"
+once for each file that cannot be read or holds no library (the client often
+drops the error). Outside /System and /Library only the file's name is
+shown.
+
+No switch: a plain fix.
+
+Method: the rule is described in steelbrain/reims-vgpu docs/lessons.md
+(99906e1dc5, no standard licence, method only).
+
+Tests: an ObjC runtime test with a file URL, a URL without a scheme and one
+with another scheme, for a file that is there and one that is gone.
+nm-ml-sweep gets a case vision_text: it draws "HELLO 2468" and reads it back
+with VNRecognizeTextRequest.
+---
+ .../NativeAdrenoMetalV2.mm                    | 40 +++++++++++-------
+ .../tests/nmv2_objc_runtime_test.mm           | 41 +++++++++++++++++++
+ tools/nm-ml-sweep/nm_ml_sweep.m               | 41 ++++++++++++++++++-
+ tools/nm-ml-sweep/run.sh                      |  2 +-
+ 4 files changed, 106 insertions(+), 18 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0d2f4e7..b23e2e6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -37995,18 +37995,22 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
+     return buf;
+ }
+ 
++// Metal opens the file at the URL's path whatever the URL's scheme, so a URL without one is a path. Apple's machine
++// learning runtime (Espresso: text recognition, other Vision and Core ML requests) names its kernel libraries that way,
++// and Foundation's URL loading, asked before, refuses such a URL (NSURLErrorDomain -1002).
+ - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+-    if (!url) {
+-        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
++    NSString *path = url.path;
++    if (path.length == 0) {
++        NSError *noPath = nm_make_error(NM_V2_ERR_INVALID_ARG, url ? @"metallib URL has no path" : @"metallib URL is nil");
++        if (error) *error = noPath;
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+-    if (!data && url.isFileURL && url.path.length > 0) {
+-        data = nm_v2_mmap_read_file(url.path.UTF8String);
+-        if (data && error) *error = nil;
++    static std::atomic<bool> sNoted{false};
++    if (!url.isFileURL && !sNoted.exchange(true, std::memory_order_relaxed)) {
++        os_log(nm_v2_os_log(), "nmv2-liburl first library named by a URL without the file scheme: %{public}s",
++               path.lastPathComponent.UTF8String ?: "");
+     }
+-    if (!data) return nil;
+-    return [self _newLibraryFromMetallibNSData:data error:error];
++    return [self newLibraryWithFile:path error:error];
+ }
+ 
+ - (id<MTLLibrary>)newLibraryWithFile:(NSString *)filepath error:(NSError **)error {
+@@ -38014,13 +38018,19 @@ static NSData *nm_v2_mmap_read_file(const char *path) {
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib filepath is empty");
+         return nil;
+     }
+-    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:error];
+-    if (!data) {
+-        data = nm_v2_mmap_read_file(filepath.UTF8String);
+-        if (data && error) *error = nil;
+-    }
+-    if (!data) return nil;
+-    return [self _newLibraryFromMetallibNSData:data error:error];
++    NSError *why = nil;
++    NSData *data = [NSData dataWithContentsOfFile:filepath options:NSDataReadingMappedIfSafe error:&why];
++    if (!data) data = nm_v2_mmap_read_file(filepath.UTF8String);
++    id<MTLLibrary> lib = data ? [self _newLibraryFromMetallibNSData:data error:&why] : nil;
++    if (lib) return lib;
++    // One line a file: clients drop the error (the machine learning runtime goes on without the GPU). Outside the system's
++    // own folders only the file's name is shown.
++    const BOOL system = [filepath hasPrefix:@"/System/"] || [filepath hasPrefix:@"/Library/"];
++    nm_v2_note_error_once("library file", why.code,
++                          [NSString stringWithFormat:@"%@: %@", system ? filepath : filepath.lastPathComponent,
++                                                     why.localizedDescription ?: @"not readable"]);
++    if (error) *error = why;
++    return nil;
+ }
+ 
+ - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 6cf8e1e..cbc23f9 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -1291,6 +1291,46 @@ static void test_unknown_and_long_function_names(id<MTLDevice> dev) {
+     printf("PASS: an unknown function name is nil and named once in the log%s\n",
+            canReadLog ? "" : " (log not readable here)");
+ }
++// -newLibraryWithURL: opens the file at the URL's path whatever its scheme (Apple's machine learning runtime names its
++// libraries by URLs without one). A file that was read but holds no library gives the driver's own error, a file that
++// was not found gives Foundation's; one that cannot be used is named once in the log.
++static void test_library_url_is_opened_at_its_path(id<MTLDevice> dev) {
++    NSString *name = [NSString stringWithFormat:@"nmv2 url test %d.metallib", (int)getpid()];
++    NSString *path = [@"/tmp" stringByAppendingPathComponent:name];
++    assert([[@"MTLB, but nothing more" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:path atomically:YES]);
++    NSString *escaped = [path stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
++    NSArray<NSURL *> *there = @[[NSURL fileURLWithPath:path], [NSURL URLWithString:escaped],
++                                [NSURL URLWithString:[@"espresso:" stringByAppendingString:escaped]]];
++    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
++    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary-liburl");
++    const BOOL canReadLog = nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary-liburl") > 0;
++    assert(!there[1].isFileURL && [there[1].path isEqualToString:path]);
++    for (NSURL *url in there) {
++        NSError *err = nil;
++        id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
++        if (lib || ![err.domain isEqualToString:@"org.blu-sharky.NativeAdrenoMetalV2"]) {
++            fprintf(stderr, "FAIL: %s was not read: %s\n", url.absoluteString.UTF8String, err.description.UTF8String ?: "-");
++        }
++        assert(lib == nil && [err.domain isEqualToString:@"org.blu-sharky.NativeAdrenoMetalV2"]);
++    }
++    unlink(path.fileSystemRepresentation);
++    for (NSURL *url in there) {
++        NSError *err = nil;
++        assert([dev newLibraryWithURL:url error:&err] == nil && [err.domain isEqualToString:NSCocoaErrorDomain]);
++        assert([dev newLibraryWithURL:url error:nil] == nil);
++    }
++    NSError *noPath = nil;
++    assert([dev newLibraryWithURL:[NSURL URLWithString:@"data:,x"] error:&noPath] == nil && noPath != nil);
++    if (canReadLog) {
++        NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
++        NSUInteger unreadable = 0;
++        for (NSString *m in msgs) unreadable += [m containsString:@"library file error 260"] && [m containsString:name];
++        assert(unreadable == 1u);   // six requests for the same missing file
++        assert(nmv2_count_containing(msgs, @"nmv2-liburl") == 1u);
++    }
++    printf("PASS: a library is opened at its URL's path with and without the file scheme%s\n",
++           canReadLog ? "" : " (log not readable here)");
++}
+ static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
+     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+     if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
+@@ -5970,6 +6010,7 @@ int main() {
+         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+         NMV2_RUN_TEST(test_unknown_and_long_function_names, dev);
++        NMV2_RUN_TEST(test_library_url_is_opened_at_its_path, dev);
+         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
+         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
+diff --git a/tools/nm-ml-sweep/nm_ml_sweep.m b/tools/nm-ml-sweep/nm_ml_sweep.m
+index 3660b55..428241b 100644
+--- a/tools/nm-ml-sweep/nm_ml_sweep.m
++++ b/tools/nm-ml-sweep/nm_ml_sweep.m
+@@ -5,10 +5,12 @@
+ // REFUSED = the framework says "no GPU path here / API unavailable" (a gap to read from the os_log, not a crash).
+ // Exit status = number of FAIL cases. Build and run with run.sh next to this file (macOS 27.3 on the tablet, or any Mac).
+ // Cases: mps_matmul (MPSMatrixMultiplication vs a CPU reference), mps_blur (MPSImageGaussianBlur on a constant image
+-// must stay constant), vision_featureprint and vision_classify (Vision requests, CoreML under the hood), coreml_devices
+-// (lists MLAllComputeDevices and notes whether a GPU device is offered).
++// must stay constant), vision_featureprint and vision_classify (Vision requests, CoreML under the hood), vision_text (text
++// recognition, as Live Text does it, on a line of text drawn here), coreml_devices (lists MLAllComputeDevices and notes
++// whether a GPU device is offered).
+ #import <CoreGraphics/CoreGraphics.h>
+ #import <CoreML/CoreML.h>
++#import <CoreText/CoreText.h>
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+@@ -141,6 +143,40 @@ static void test_vision(const char *name, VNImageBasedRequest *req) {
+     report(req.results.count > 0 ? "PASS" : "FAIL", name, [NSString stringWithFormat:@"%lu results", (unsigned long)req.results.count]);
+ }
+ 
++static void test_vision_text(void) {
++    const size_t w = 900, h = 220;
++    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
++    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
++    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
++    CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
++    CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 100, NULL);
++    NSAttributedString *text = [[NSAttributedString alloc] initWithString:@"HELLO 2468"
++                                                               attributes:@{(id)kCTFontAttributeName: (__bridge id)font}];
++    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
++    CGContextSetTextPosition(ctx, 60, 75);
++    CTLineDraw(line, ctx);
++    CGImageRef img = CGBitmapContextCreateImage(ctx);
++    CFRelease(line);
++    CFRelease(font);
++    CGContextRelease(ctx);
++    CGColorSpaceRelease(cs);
++
++    VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
++    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
++    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
++    NSError *err = nil;
++    const BOOL ok = [handler performRequests:@[ req ] error:&err];
++    CGImageRelease(img);
++    if (!ok) {
++        report("REFUSED", "vision_text", [NSString stringWithFormat:@"%@", err]);
++        return;
++    }
++    NSMutableString *got = [NSMutableString string];
++    for (VNRecognizedTextObservation *o in req.results) [got appendFormat:@"%@ ", [o topCandidates:1].firstObject.string];
++    report([got containsString:@"HELLO"] && [got containsString:@"2468"] ? "PASS" : "FAIL", "vision_text",
++           [NSString stringWithFormat:@"read \"%@\"", got]);
++}
++
+ static void test_coreml_devices(void) {
+     if (@available(macOS 14.0, *)) {
+         NSArray<id<MLComputeDeviceProtocol>> *devs = MLAllComputeDevices();
+@@ -168,6 +204,7 @@ int main(void) {
+         test_mps_blur(dev);
+         test_vision("vision_featureprint", [[VNGenerateImageFeaturePrintRequest alloc] init]);
+         test_vision("vision_classify", [[VNClassifyImageRequest alloc] init]);
++        test_vision_text();
+         test_coreml_devices();
+     }
+     printf("SUMMARY fails=%d\n", gFails);
+diff --git a/tools/nm-ml-sweep/run.sh b/tools/nm-ml-sweep/run.sh
+index 86b7d76..4c44c6f 100755
+--- a/tools/nm-ml-sweep/run.sh
++++ b/tools/nm-ml-sweep/run.sh
+@@ -9,7 +9,7 @@ OUT="${1:-/tmp/nm_ml_sweep}"
+ mkdir -p "$OUT"
+ clang -fobjc-arc -O1 -o "$OUT/nm_ml_sweep" "$HERE/nm_ml_sweep.m" \
+   -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework CoreML -framework Vision \
+-  -framework CoreGraphics || { echo "BUILD FAILED"; exit 2; }
++  -framework CoreGraphics -framework CoreText || { echo "BUILD FAILED"; exit 2; }
+ T0="$(date '+%Y-%m-%d %H:%M:%S')"
+ # one hard limit per run: a hung GPU job must not wedge the session
+ perl -e 'alarm shift; exec @ARGV' 120 "$OUT/nm_ml_sweep" | tee "$OUT/result.txt"

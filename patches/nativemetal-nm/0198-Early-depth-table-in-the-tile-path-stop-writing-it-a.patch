@@ -1,0 +1,923 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 20:36:38 +0200
+Subject: [PATCH 198/211] Early depth table in the tile path: stop writing it
+ after a draw that lets earlier colour show
+
+In a GMEM pass with binning every draw's vertex work runs before the first
+tile, so a draw that writes the early depth table (LRZ) there also rejects
+fragments of the draws before it. After a draw that writes depth and lets
+earlier colour stay visible that is no longer right. Example with LESS: a
+solid surface at 0.9, a see-through one at 0.5 that writes depth, a solid one
+at 0.7. The third fails against 0.5, but its table entry rejected the first,
+and the see-through surface showed a hole in its place. The driver stopped
+only the one draw from writing the table; now the table is not written for
+the rest of the pass, as Mesa does:
+- a draw that blends or masks channels and writes depth (tu_lrz.cc "Depth
+  write + blending");
+- a draw that writes one colour attachment of the pass and leaves another
+  alone (Mesa d1fe9a152e); found by the random test below;
+- a draw whose shader reads the picture (Mesa cc3586074d); such passes get no
+  table in the tile path today, so this only keeps the rule complete;
+- a draw whose stencil test may reject fragments (tu_lrz.cc "Stencil may
+  kill fragments"). No picture was found that needs it, it follows Mesa.
+Mesa is MIT; rules only. Passes drawn straight to memory and the A7XX
+instance are unchanged: 3750 random passes give the same command stream
+before and after, and so do 979 random tile passes without such a draw.
+
+The nmv2-vsc line gets two numbers at its end: lrz=<tile passes that filled
+the table> lrz_stop=<of these, passes with such a draw>. (a840_lrz= in
+nmv2-pass-emit counts only passes drawn straight to memory.)
+
+No switch: a plain fix. NM_A840_GMEM_LRZ=0 is still the run without the
+table in the tile path.
+
+Tests: a8xx_perf_rules_test gmemlrz-on reads the table bits of every draw
+back from the binning and the tile IB and runs a model of one block with and
+without the table: ten fixed passes and 20000 random ones, all equal (before:
+three of the ten and 405 of the 20000 differ). nm-gpubench gets a scene
+depthholes that draws the same surfaces on the GPU and compares every pixel.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   3 +-
+ cpp/pm4-a740/src/emitter.cpp                  |  39 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  14 +-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   4 +
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 400 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |   9 +-
+ tools/nm-gpubench/README.md                   |   1 +
+ tools/nm-gpubench/nm_gpubench.mm              | 192 ++++++++-
+ 8 files changed, 645 insertions(+), 17 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 5d5db26..80b4510 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -687,13 +687,14 @@ struct NmSysmemLrzState {
+     bool disable_write_for_rp = false;   // Permanently disable lrz_write for rest of pass
+     bool is_gmem_binning = false;        // VSC BINNING_PASS mode: strict Mesa tu_lrz binning write guards (NM-P4, PR #71 rank 3)
+     bool color_written_with_z_test = false;
++    uint32_t pass_colors = 0u;           // binning pass: bit i = the pass has colour attachment i (0: not looked at)
+     uint8_t prev_dir = 0u;               // 0=UNKNOWN, 1=LESS(LE), 2=GREATER(GE)
+     // Pipeline-derived LRZ inputs updated on NM_CMD_BIND_RENDER_PIPELINE:
+     bool pipe_force_late_z = false;      // writes_z, writes_sref, no_earlyz (disables LRZ)
+     bool pipe_fs_kill_fragments = false; // discard/kill or writes_smask (disables lrz_write only, allows EARLY_Z_LATE_Z)
+     bool pipe_sample_shading = false;    // per-sample FS (incompatible with EARLY_Z_LATE_Z)
+     bool pipe_alpha_to_coverage = false;
+-    bool pipe_blend_reads_or_partial = false;
++    bool pipe_blend_reads_or_partial = false; // earlier colour stays visible: blends, reads the picture, or not all written
+     bool pipe_all_color_writes_skipped = false;
+     bool has_depth_plane = true;
+     bool ds_is_s8_only = false;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b29b1f6..5eb3bba 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -183,6 +183,8 @@ std::atomic<uint64_t> g_pm4_a840_ubwc_passes{0};
+ // Sysmem passes begun on the Adreno 840 with hardware LRZ on: a depth target whose LRZ image was cleared for the
+ // pass or kept from the pass before.
+ std::atomic<uint64_t> g_pm4_a840_lrz_passes{0};
++// GMEM passes on the Adreno 840 whose binning pass filled LRZ, and those in which a draw ended the LRZ writes early.
++std::atomic<uint64_t> g_pm4_a840_gmem_lrz_passes{0}, g_pm4_a840_gmem_lrz_stopped{0};
+ 
+ // NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 turns the compositor rule off.
+ bool a840_compositor_sysmem_enabled() {
+@@ -1414,6 +1416,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_a840_compositor_sysmem = 0ULL;
+     uint64_t batch_a840_ubwc_passes = 0ULL;
+     uint64_t batch_a840_lrz_passes = 0ULL;
++    uint64_t batch_a840_gmem_lrz_passes = 0ULL, batch_a840_gmem_lrz_stopped = 0ULL;
+     uint64_t batch_a840_fbd_draws = 0ULL;
+     uint64_t batch_a840_fbd_fetch_draws = 0ULL;
+     uint64_t batch_a840_fbd_passes = 0ULL;
+@@ -1927,8 +1930,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pstate.lrz.zmode_dirty = true;
+                     }
+                     if (pstate.lrz.active) {
+-                        bool blend_or_partial = false;
+-                        bool any_color_written = false;
++                        bool blend_or_partial = reads_fb;   // a shader that reads the picture lets it show through too
++                        uint32_t written = 0u;              // colour attachments the pipeline writes
+                         if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 0u) {
+                             const uint32_t mc = std::min<uint32_t>(mrt_ext_ptr->mrt_count, 8u);
+                             for (uint32_t mi = 0u; mi < mc; ++mi) {
+@@ -1936,7 +1939,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (m.pixel_format == NM_FMT_NONE) continue;
+                                 const uint8_t wm = m.color_write_mask & 0xFu;
+                                 if (wm != 0u) {
+-                                    any_color_written = true;
++                                    written |= 1u << mi;
+                                     if (m.blend_enable != 0u || wm != 0xFu) {
+                                         blend_or_partial = true;
+                                     }
+@@ -1945,14 +1948,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         } else if (rp_pl.mrt0_format != NM_FMT_NONE) {
+                             const uint32_t wm = rp_pl.color_write_mask & 0xFu;
+                             if (wm != 0u) {
+-                                any_color_written = true;
++                                written = 1u;
+                                 if (rp_pl.blend_enable != 0u || wm != 0xFu) {
+                                     blend_or_partial = true;
+                                 }
+                             }
+                         }
++                        // One attachment written and another left alone: earlier colour stays in that one (Mesa
++                        // d1fe9a152e, MIT). No attachment written at all is pipe_all_color_writes_skipped.
++                        if (written != 0u && (pstate.lrz.pass_colors & ~written) != 0u) blend_or_partial = true;
+                         pstate.lrz.pipe_blend_reads_or_partial = blend_or_partial;
+-                        pstate.lrz.pipe_all_color_writes_skipped = !any_color_written;
++                        pstate.lrz.pipe_all_color_writes_skipped = written == 0u;
+                         pstate.lrz.dirty = true;
+                     }
+                 }
+@@ -4747,6 +4753,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     bin_pstate.lrz.is_gmem_binning = true;
+                                     bin_pstate.lrz.disable_write_for_rp = false;
+                                     bin_pstate.lrz.prev_dir = gmem_lrz_init_prev_dir;
++                                    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
++                                        if (rp.colors[i].pixel_format != NM_FMT_NONE) bin_pstate.lrz.pass_colors |= 1u << i;
++                                    }
+                                 }
+                                 for (uint32_t j = fused_spans[si].first + 1u; bst == NM_EMIT_OK && j < fused_spans[si].second; ++j) {
+                                     const uint16_t op = commands[j].opcode;
+@@ -5077,6 +5086,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (st != NM_EMIT_OK) return st;
+                                 st = emit_gmem_binning_pass_end(writer, limits.vsc_bo_va, gmem_lrz_state.active);
+                                 if (st != NM_EMIT_OK) return st;
++#if NM_PM4_GEN8
++                                if (gmem_lrz_state.active) {
++                                    batch_a840_gmem_lrz_passes += 1ULL;
++                                    batch_a840_gmem_lrz_stopped += bin_lrz_result.disable_write_for_rp ? 1ULL : 0ULL;
++                                }
++#endif
+ 
+                                 const uint64_t vp = g_hw_vsc_passes.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                                 g_hw_vsc_tiles.fetch_add(gmem_active_tiles, std::memory_order_relaxed);
+@@ -8292,6 +8307,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         if (batch_a840_lrz_passes > 0ULL) {
+             g_pm4_a840_lrz_passes.fetch_add(batch_a840_lrz_passes, std::memory_order_relaxed);
+         }
++        if (batch_a840_gmem_lrz_passes > 0ULL) {
++            g_pm4_a840_gmem_lrz_passes.fetch_add(batch_a840_gmem_lrz_passes, std::memory_order_relaxed);
++            g_pm4_a840_gmem_lrz_stopped.fetch_add(batch_a840_gmem_lrz_stopped, std::memory_order_relaxed);
++        }
+         if (batch_a840_fbd_draws > 0ULL) {
+             g_pm4_a840_fbd_draws.fetch_add(batch_a840_fbd_draws, std::memory_order_relaxed);
+         }
+@@ -8935,6 +8954,8 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_lrz_passes.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_gmem_lrz_passes.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_gmem_lrz_stopped.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fbd_fetch_draws.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fbd_passes.store(0ULL, std::memory_order_relaxed);
+@@ -8995,6 +9016,14 @@ uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void) {
+     return nm::pm4::g_pm4_a840_lrz_passes.load(std::memory_order_relaxed);
+ }
+ 
++uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_passes(void) {
++    return nm::pm4::g_pm4_a840_gmem_lrz_passes.load(std::memory_order_relaxed);
++}
++
++uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_stopped(void) {
++    return nm::pm4::g_pm4_a840_gmem_lrz_stopped.load(std::memory_order_relaxed);
++}
++
+ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->mode = nm::pm4::a840_fb_fetch_drain_mode();
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index e4d9aaa..45128b2 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4332,7 +4332,8 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+                 // Stencil test happens after LRZ is written, so if stencil could reject fragments
+                 // we cannot write LRZ on this draw.
+                 draw_disable_lrz_write = true;
+-                if (sDisableLrzV126) {
++                // In a binning pass also for the rest of the pass, as Mesa does ("Stencil may kill fragments").
++                if (sDisableLrzV126 || lrz.is_gmem_binning) {
+                     lrz.disable_write_for_rp = true;
+                 }
+             }
+@@ -4349,13 +4350,14 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+             }
+         }
+ 
++        // In a GMEM binning pass every draw's LRZ write also rejects fragments of the draws before it. After a draw that
++        // writes depth and lets earlier colour show through (it blends, reads the picture, or leaves channels alone) that
++        // is no longer right: solid at 0.9, see-through at 0.5, solid at 0.7; the third fails against 0.5, but its LRZ
++        // value would reject the first, which must be seen through the second. So LRZ writes stop for the rest of the
++        // pass (Mesa tu_lrz.cc tu6_calculate_lrz_state, MIT: "Depth write + blending", "... + input attachment read").
+         if (sDisableLrzV126 || lrz.is_gmem_binning) {
+             if (lrz.pipe_blend_reads_or_partial && z_write) {
+-                if (lrz.is_gmem_binning) {
+-                    draw_disable_lrz_write = true;
+-                } else {
+-                    lrz.disable_write_for_rp = true;
+-                }
++                lrz.disable_write_for_rp = true;
+             }
+             if (lrz.pipe_all_color_writes_skipped && z_write) {
+                 if (lrz.color_written_with_z_test) {
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 5a2d314..fb4b118 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -87,6 +87,10 @@ uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void);
+ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void);
+ /* Sysmem passes begun on the Adreno 840 with hardware LRZ on (0 with NATIVE_METAL_DISABLE_LRZ=1). */
+ uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void);
++/* GMEM passes on the Adreno 840 whose binning pass filled LRZ (0 with NM_A840_GMEM_LRZ=0), and how many of them had a
++ * draw after which LRZ is not written any more (see-through, not all colour written, stencil test: sysmem_3d.cpp). */
++uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_passes(void);
++uint64_t nm_pm4_a8xx_get_a840_gmem_lrz_stopped(void);
+ /* iceland FBF (0038): the Adreno 840 framebuffer-fetch drain. mode: 0 off (NATIVE_METAL_FB_FETCH_DRAIN=0 or the
+  * boot word nm-fbfetch-drain=0), 1 before each sysmem draw whose pipeline reads its attachments (default), 2 before
+  * every draw of a sysmem pass with such a pipeline. spm_overlap: NATIVE_METAL_FB_FETCH_SPM=1 (FLUSH_PER_OVERLAP).
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 549a7e0..b78fae8 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -1799,6 +1799,402 @@ void test_gmem_lrz(bool on, const char *rd_dir = nullptr) {
+     }
+ }
+ 
++// The early depth table in the tile path may never change a picture. The binning pass runs every draw's vertex work ahead
++// of the tiles, so a draw that writes the table there also rejects fragments of draws BEFORE it. That is right only while
++// the earlier draw is hidden by it. Example (LESS): a solid surface at 0.9, a see-through one at 0.5 that writes depth, a
++// solid one at 0.7. The third fails against 0.5, yet its table entry rejects the first, which shows through the second.
++//
++// Each case is emitted, the table's enable and write bits are read back per draw from the binning IB and from the tile
++// IB, and a small model of one 16-pixel block runs the draws once with the table and once without. Colour, depth and
++// stencil must be equal. Fixed cases first (what the third draw may do is checked by name), then random passes.
++struct TableDraw {
++    float z = 0.5f;
++    uint32_t cmp = NM_COMPARE_LESS;
++    bool zwrite = true;
++    // The pass has two colour attachments. OneOfTwo writes the first and leaves the second alone (write mask 0).
++    enum Pipe { Solid, Blend, PartMask, NoColour, Discard, ReadsPicture, OneOfTwo, kPipes } pipe = Solid;
++    bool sten = false;
++    uint32_t sfunc = NM_COMPARE_ALWAYS, sref = 0;
++    uint32_t sfail = 0, zfail = 0, zpass = 0;   // 0 keep, 1 zero, 2 replace, 3 increment
++};
++std::vector<uint8_t> make_table_batch(const std::vector<TableDraw> &draws) {
++    constexpr uint32_t W = 3392, H = 2400;
++    constexpr uint64_t kColor2Va = 0x0000000130000000ULL;
++    const uint16_t dfmt = NM_FMT_DEPTH32_FLOAT_STENCIL8;
++    NmA740Tiled63Layout dl{};
++    CHECK(nm_a740_compute_tiled63_layout(W, H, dfmt, 1, 1, &dl) == NM_EMIT_OK, "depth-stencil layout");
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(W) * 4u * H, NM_FMT_BGRA8_UNORM, W, H, W * 4u),
++        make_res(5, NM_RES_TEXTURE_2D, kColor2Va, static_cast<uint64_t>(W) * 4u * H, NM_FMT_BGRA8_UNORM, W, H, W * 4u),
++        make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, dfmt, W, H, dl.pixel_pitch),
++        make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
++        make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
++    };
++    ress[2].layout = NM_LAYOUT_TILED_6_3;
++    std::vector<uint8_t> payload;
++    auto push = [&](const void *v, size_t n) {
++        const uint32_t off = static_cast<uint32_t>(payload.size());
++        payload.resize(off + n);
++        std::memcpy(payload.data() + off, v, n);
++        return off;
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_GMEM;
++    rp.color_count = 2;
++    rp.sample_count = 1;
++    rp.render_width = W;
++    rp.render_height = H;
++    rp.colors[0].va = kColorVa;
++    rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
++    rp.colors[0].width = W;
++    rp.colors[0].height = H;
++    rp.colors[0].stride_bytes = W * 4u;
++    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(W) * 4u * H;
++    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++    rp.colors[1] = rp.colors[0];
++    rp.colors[1].va = kColor2Va;
++    rp.has_depth_stencil = 1;
++    rp.depth_stencil.va = kDepthVa;
++    rp.depth_stencil.size_bytes = dl.total_bo_bytes;
++    rp.depth_stencil.width = W;
++    rp.depth_stencil.height = H;
++    rp.depth_stencil.stride_bytes = dl.pixel_pitch;
++    rp.depth_stencil.array_pitch_bytes = dl.layer_size;
++    rp.depth_stencil.pixel_format = dfmt;
++    rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++    rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
++    rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
++    rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
++    const uint32_t rp_off = push(&rp, sizeof(rp));
++    uint32_t pipe_off[TableDraw::kPipes], pipe_bytes = 0;
++    for (int k = 0; k < TableDraw::kPipes; ++k) {
++        Pipe p = blend_pipe();
++        const uint32_t blend = k == TableDraw::Blend ? 1u : 0u;
++        const uint32_t mask = k == TableDraw::PartMask ? 0x7u : k == TableDraw::NoColour ? 0u : 0xFu;
++        p.pl.blend_enable = p.mrt.mrts[0].blend_enable = blend;
++        p.pl.color_write_mask = p.mrt.mrts[0].color_write_mask = mask;
++        p.mrt.mrt_count = 2;
++        p.mrt.mrts[1] = p.mrt.mrts[0];
++        p.mrt.mrts[1].ps_output_regid = 0x25;
++        if (k == TableDraw::OneOfTwo) p.mrt.mrts[1].color_write_mask = 0u;
++        if (k == TableDraw::Discard) p.link.flags |= NM_LINK_FLAG_FS_HAS_KILL;
++        if (k == TableDraw::ReadsPicture) p.pl.fs_flags |= (1u << 8);
++        pipe_off[k] = push(&p.pl, sizeof(p.pl));
++        push(&p.mrt, sizeof(p.mrt));
++        push(&p.link, sizeof(p.link));
++        push(&p.ext2, sizeof(p.ext2));
++        pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off[k];
++    }
++    NmViewportScissorPayload vp{};
++    vp.width = static_cast<float>(W);
++    vp.height = static_cast<float>(H);
++    vp.zfar = 1.0f;
++    vp.scissor_w = W;
++    vp.scissor_h = H;
++    vp.viewport_count = 1;
++    vp.guardband_horz = 511;
++    vp.guardband_vert = 511;
++    const uint32_t vp_off = push(&vp, sizeof(vp));
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmRelocEntry> rels;
++    auto cmd = [&](uint16_t op, uint32_t off, uint32_t bytes) -> NmCommandRecord & {
++        NmCommandRecord c{};
++        c.opcode = op;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        c.pass_id = 1;
++        c.payload_offset = off;
++        c.payload_bytes = bytes;
++        cmds.push_back(c);
++        return cmds.back();
++    };
++    {
++        NmCommandRecord &c = cmd(NM_CMD_BEGIN_PASS, rp_off, sizeof(rp));
++        c.resource_count = 3;
++        c.inline_args[0] = 1;
++        c.inline_args[1] = 1;
++        rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
++        rels.push_back(NmRelocEntry{0, 1, 0, kColor2Va, 2, 0});
++        rels.push_back(NmRelocEntry{0, 2, 0, kDepthVa, 2, 0});
++    }
++    std::vector<TableDraw> all = draws;
++    TableDraw idle;                 // fills the pass up to 20 draws, so that no few-draw rule takes it off the tile path
++    idle.pipe = TableDraw::NoColour;
++    idle.zwrite = false;
++    while (all.size() < 20u) all.push_back(idle);
++    for (size_t i = 0; i < all.size(); ++i) {
++        const TableDraw &d = all[i];
++        const uint32_t ci = static_cast<uint32_t>(cmds.size());
++        NmCommandRecord &b = cmd(NM_CMD_BIND_RENDER_PIPELINE, pipe_off[d.pipe], pipe_bytes);
++        b.resource_start = 3;
++        b.resource_count = 2;
++        rels.push_back(NmRelocEntry{ci, 3, 0, kVsVa, 4, 0});
++        rels.push_back(NmRelocEntry{ci, 4, 0, kFsVa, 4, 0});
++        if (i == 0) cmd(NM_CMD_SET_VIEWPORT_SCISSOR, vp_off, sizeof(vp));
++        NmDepthStencilPayload ds{};
++        ds.depth_test_enable = 1;
++        ds.depth_write_enable = d.zwrite ? 1u : 0u;
++        ds.depth_compare_func = d.cmp;
++        if (d.sten) {
++            ds.stencil_enable = 1;
++            ds.stencil_front_word = d.sfunc | (d.sfail << 4) | (d.zpass << 8) | (d.zfail << 12) | (1u << 16);
++            ds.stencil_back_word = ds.stencil_front_word;
++            ds.stencil_read_write_mask = 0xFFFFFFFFu;
++        }
++        cmd(NM_CMD_SET_DEPTH_STENCIL_STATE, push(&ds, sizeof(ds)), sizeof(ds));
++        NmCommandRecord &c = cmd(NM_CMD_DRAW_PRIMITIVES, 0, 0);
++        c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
++        c.inline_args[1] = 0ULL | (4ULL << 32);
++        c.inline_args[2] = 1ULL;
++    }
++    NmCommandRecord &e = cmd(NM_CMD_END_PASS, 0, 0);
++    e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    e.inline_args[0] = 1;
++    return build_batch(cmds, ress, rels, payload);
++}
++
++bool cmp_ok(uint32_t f, float a, float b) {
++    switch (f) {
++    case NM_COMPARE_NEVER: return false;
++    case NM_COMPARE_LESS: return a < b;
++    case NM_COMPARE_EQUAL: return a == b;
++    case NM_COMPARE_LESS_EQUAL: return a <= b;
++    case NM_COMPARE_GREATER: return a > b;
++    case NM_COMPARE_NOT_EQUAL: return a != b;
++    case NM_COMPARE_GREATER_EQUAL: return a >= b;
++    default: return true;
++    }
++}
++
++struct Block {
++    static constexpr int N = 16;
++    uint64_t colour[2][N];
++    float depth[N];
++    uint32_t stencil[N];
++    bool operator==(const Block &o) const {
++        return std::equal(colour[0], colour[0] + N, o.colour[0]) && std::equal(colour[1], colour[1] + N, o.colour[1]) &&
++               std::equal(depth, depth + N, o.depth) && std::equal(stencil, stencil + N, o.stencil);
++    }
++};
++// GRAS_LRZ_CNTL in force at a draw.
++struct TableBits {
++    bool enable = false, write = false, greater = false;
++};
++// Runs the draws on one block that every draw covers. `bin` / `tile`: the table bits per draw, or null for no table.
++Block run_block(const std::vector<TableDraw> &draws, const std::vector<TableBits> *bin, const std::vector<TableBits> *tile) {
++    float table = 1.0f;   // the clear depth; for LESS the farthest depth a pixel of the block can have
++    std::vector<bool> hidden(draws.size(), false);
++    auto rejects = [&](const TableBits &t, float z) { return t.enable && (t.greater ? z < table : z > table); };
++    if (bin) {
++        for (size_t i = 0; i < draws.size(); ++i) {
++            const TableBits &t = (*bin)[i];
++            if (rejects(t, draws[i].z)) hidden[i] = true;
++            else if (t.enable && t.write) table = t.greater ? std::max(table, draws[i].z) : std::min(table, draws[i].z);
++        }
++    }
++    Block b{};
++    // The stencil starts out different from pixel to pixel, as a mask an earlier pass left does.
++    for (int p = 0; p < Block::N; ++p) b.depth[p] = 1.0f, b.colour[0][p] = b.colour[1][p] = 1u, b.stencil[p] = static_cast<uint32_t>(p % 3);
++    for (size_t i = 0; i < draws.size(); ++i) {
++        const TableDraw &d = draws[i];
++        if (hidden[i] || (tile && rejects((*tile)[i], d.z))) continue;
++        for (int p = 0; p < Block::N; ++p) {
++            if (d.pipe == TableDraw::Discard && ((p * 7 + static_cast<int>(i) * 5) & 4)) continue;
++            auto op = [&](uint32_t o) {
++                if (o == 1u) b.stencil[p] = 0u;
++                else if (o == 2u) b.stencil[p] = d.sref;
++                else if (o == 3u) b.stencil[p] = std::min(b.stencil[p] + 1u, 255u);
++            };
++            if (d.sten && !cmp_ok(d.sfunc, static_cast<float>(d.sref), static_cast<float>(b.stencil[p]))) {
++                op(d.sfail);
++                continue;
++            }
++            if (!cmp_ok(d.cmp, d.z, b.depth[p])) {
++                if (d.sten) op(d.zfail);
++                continue;
++            }
++            if (d.sten) op(d.zpass);
++            if (d.zwrite) b.depth[p] = d.z;
++            const uint64_t id = (i + 2u) * 0x9E3779B97F4A7C15ull;
++            for (int a = 0; a < 2; ++a) {
++                uint64_t &c = b.colour[a][p];
++                if (d.pipe == TableDraw::NoColour || (d.pipe == TableDraw::OneOfTwo && a == 1)) continue;
++                if (d.pipe == TableDraw::Solid || d.pipe == TableDraw::Discard || d.pipe == TableDraw::OneOfTwo) c = id;
++                else c = (c ^ id) * 0x100000001B3ull + (c >> 9);   // what was there still shows
++            }
++        }
++    }
++    return b;
++}
++
++void test_gmem_lrz_picture() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    struct Emitted {
++        bool ok = false, tiles = false, table = false;
++        std::vector<TableBits> bin, tile;
++    };
++    auto emit_draws = [&](const std::vector<TableDraw> &draws) {
++        Emitted e;
++        const std::vector<uint8_t> batch = make_table_batch(draws);
++        LrzScratch lrz(4u << 20);
++        NmPm4EmitConfig cfg = live_cfg(kA840);
++        cfg.vsc_bo_va = 0x0000000126000000ULL;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        cfg.lrz_scratch_va = kLrzVa;
++        cfg.lrz_scratch_bytes = lrz.bytes;
++        cfg.lrz_tracker = &lrz.tracker;
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        e.tiles = ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u;
++        std::vector<TableBits> seen;   // one entry per draw packet: the tile IB2's draws first, then the binning IB2's
++        TableBits cur;
++        for (uint32_t i = 0; st == NM_EMIT_OK && r.ib2_words && i < r.ib2_word_count;) {
++            const uint32_t w = r.ib2_words[i];
++            if ((w >> 28) == 4u) {
++                const uint32_t n = w & 0x7Fu, reg = (w >> 8) & 0x3FFFFu;
++                for (uint32_t j = 0; j < n; ++j) {
++                    if (reg + j != kRegLrzCntl) continue;
++                    const uint32_t v = r.ib2_words[i + 1u + j];
++                    cur.enable = (v & A8XX_GRAS_LRZ_CNTL_ENABLE) != 0u;
++                    cur.write = (v & A8XX_GRAS_LRZ_CNTL_LRZ_WRITE) != 0u;
++                    cur.greater = (v & A8XX_GRAS_LRZ_CNTL_GREATER) != 0u;
++                }
++                i += 1u + n;
++            } else if ((w >> 28) == 7u) {
++                if (((w >> 16) & 0x7Fu) == CP_DRAW_INDX_OFFSET) seen.push_back(cur);
++                i += 1u + (w & 0x3FFFu);
++            } else {
++                ++i;   // padding between the two blocks
++            }
++        }
++        e.table = LrzStream(std::vector<uint32_t>(r.words, r.words + r.word_count)).wrote(kRegLrzBase, static_cast<uint32_t>(kLrzVa));
++        nm_pm4_a8xx_result_free(&r);
++        const size_t n = std::max<size_t>(draws.size(), 20u);
++        e.ok = st == NM_EMIT_OK && seen.size() == 2u * n;
++        if (e.ok) {
++            e.tile.assign(seen.begin(), seen.begin() + static_cast<long>(draws.size()));
++            e.bin.assign(seen.begin() + static_cast<long>(n), seen.begin() + static_cast<long>(n + draws.size()));
++        }
++        return e;
++    };
++    auto same = [](const std::vector<TableDraw> &draws, const Emitted &e) {
++        return run_block(draws, &e.bin, &e.tile) == run_block(draws, nullptr, nullptr);
++    };
++
++    TableDraw far, mid, near;   // 0.9, 0.5 and 0.7, in this order
++    far.z = 0.9f;
++    mid.z = 0.5f;
++    near.z = 0.7f;
++    TableDraw blend = mid, part = mid, solid = mid, sten = mid, stenOnly = mid, noColour = mid, reads = mid, kill = mid, one = mid;
++    blend.pipe = TableDraw::Blend;
++    part.pipe = TableDraw::PartMask;
++    noColour.pipe = TableDraw::NoColour;
++    reads.pipe = TableDraw::ReadsPicture;
++    kill.pipe = TableDraw::Discard;
++    one.pipe = TableDraw::OneOfTwo;
++    sten.sten = true;
++    sten.sfunc = NM_COMPARE_EQUAL;
++    stenOnly = sten;
++    stenOnly.zwrite = false;
++    TableDraw blendNoWrite = blend;
++    blendNoWrite.zwrite = false;
++    const struct {
++        const char *name;
++        TableDraw second;
++        bool thirdWrites;   // may the third draw write the table?
++        bool table;         // the pass uses the table at all
++    } fixed[] = {
++        {"all solid", solid, true, true},
++        {"see-through, writes depth", blend, false, true},
++        {"see-through, no depth write", blendNoWrite, true, true},
++        {"writes three of four channels", part, false, true},
++        {"leaves one of two attachments alone", one, false, true},
++        {"depth only, after colour", noColour, false, true},
++        {"stencil may reject, writes depth", sten, false, true},
++        {"stencil may reject, no depth write", stenOnly, false, true},
++        {"discards", kill, true, true},
++        {"reads the picture", reads, false, false},   // such a pass gets no table in the tile path at all
++    };
++    for (const auto &k : fixed) {
++        const std::vector<TableDraw> draws = {far, k.second, near};
++        const Emitted e = emit_draws(draws);
++        CHECK(e.table == k.table, "table case '%s': the pass %s the table", k.name, e.table ? "uses" : "does not use");
++        if (!k.table) {
++            std::printf("%-36s the pass has no table: %d\n", k.name, e.table ? 0 : 1);
++            continue;
++        }
++        CHECK(e.ok, "table case '%s': not emitted as expected", k.name);
++        if (!e.ok) continue;
++        CHECK(e.tiles && e.bin[0].enable && e.bin[0].write, "table case '%s': the first draw writes the table", k.name);
++        CHECK(nm_pm4_a8xx_get_a840_gmem_lrz_passes() == 1u && nm_pm4_a8xx_get_a840_gmem_lrz_stopped() == (k.thirdWrites ? 0u : 1u),
++              "table case '%s': counters lrz=%llu lrz_stop=%llu", k.name,
++              static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_gmem_lrz_passes()),
++              static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_gmem_lrz_stopped()));
++        const bool third = e.bin[2].enable && e.bin[2].write;
++        CHECK(third == k.thirdWrites, "table case '%s': third draw %s the table, want %s", k.name, third ? "writes" : "does not write",
++              k.thirdWrites ? "it to" : "it not to");
++        CHECK(same(draws, e), "table case '%s': the picture differs from the one without the table (a hole)", k.name);
++        std::printf("%-36s third draw writes the table: %d, picture as without it: %d\n", k.name, third ? 1 : 0, same(draws, e) ? 1 : 0);
++    }
++
++    uint64_t rng = 0x2545F4914F6CDD1Dull;
++    auto rnd = [&](uint32_t n) {
++        rng ^= rng << 13;
++        rng ^= rng >> 7;
++        rng ^= rng << 17;
++        return static_cast<uint32_t>((rng >> 20) % n);
++    };
++    unsigned passes = 0, holes = 0, tiled = 0, writes = 0;
++    for (; passes < 20000u; ++passes) {
++        std::vector<TableDraw> draws(3u + rnd(7u));
++        const bool greater = rnd(8u) == 0u;
++        for (auto &d : draws) {
++            d.z = static_cast<float>(1u + rnd(9u)) / 10.0f;
++            const uint32_t c = rnd(20u);
++            d.cmp = c < 12u ? (greater ? NM_COMPARE_GREATER : NM_COMPARE_LESS)
++                  : c < 16u ? (greater ? NM_COMPARE_GREATER_EQUAL : NM_COMPARE_LESS_EQUAL) : c - 16u == 0u ? NM_COMPARE_EQUAL
++                  : c - 16u == 1u ? NM_COMPARE_ALWAYS : c - 16u == 2u ? NM_COMPARE_GREATER : NM_COMPARE_NOT_EQUAL;
++            d.zwrite = rnd(4u) != 0u;
++            const uint32_t q = rnd(13u);
++            d.pipe = q < 6u ? TableDraw::Solid : q < 8u ? TableDraw::Blend : q == 8u ? TableDraw::PartMask
++                   : q == 9u ? TableDraw::NoColour : q == 10u ? TableDraw::OneOfTwo : TableDraw::Discard;
++            d.sten = rnd(4u) == 0u;
++            if (d.sten) {
++                const uint32_t f = rnd(4u);
++                d.sfunc = f < 2u ? NM_COMPARE_ALWAYS : f == 2u ? NM_COMPARE_EQUAL : NM_COMPARE_NOT_EQUAL;
++                d.sref = rnd(3u);
++                d.sfail = rnd(3u) ? 0u : 1u + rnd(3u);
++                d.zfail = rnd(3u) ? 0u : 1u + rnd(3u);
++                d.zpass = rnd(2u) ? 0u : 1u + rnd(3u);
++            }
++        }
++        const Emitted e = emit_draws(draws);
++        CHECK(e.ok, "random pass %u: not emitted as expected", passes);
++        if (!e.ok) break;
++        for (const auto &t : e.bin) writes += t.enable && t.write;
++        const Block with = run_block(draws, &e.bin, &e.tile), without = run_block(draws, nullptr, nullptr);
++        if (!(with == without) && holes++ < 3u) {
++            std::fprintf(stderr, "random pass %u differs with the table:\n", passes);
++            for (size_t i = 0; i < draws.size(); ++i) {
++                const TableDraw &d = draws[i];
++                std::fprintf(stderr, "  %zu z=%.1f cmp=%u zwrite=%d pipe=%d sten=%d func=%u ref=%u ops=%u/%u/%u  bin enable=%d write=%d tile enable=%d\n",
++                             i, static_cast<double>(d.z), d.cmp, d.zwrite, static_cast<int>(d.pipe), d.sten, d.sfunc, d.sref, d.sfail, d.zfail,
++                             d.zpass, e.bin[i].enable, e.bin[i].write, e.tile[i].enable);
++            }
++        }
++        tiled += e.tiles;
++    }
++    CHECK(holes == 0u, "%u of %u random passes show another picture with the table", holes, passes);
++    CHECK(tiled == passes && writes > passes / 4u, "the random passes use the tile path (%u of %u) and the table (%u writes)", tiled,
++          passes, writes);
++    std::printf("random passes: %u, table writes in binning: %u, other picture with the table: %u\n", passes, writes, holes);
++}
++
+ // NM_A840_DSRESOLVE (iceland NM-B7, row 14; default ON gen8, =0 rejects): a sysmem MSAA
+ // Depth32Float pass with a depth resolve target ends with an A2D scale blit whose SRC info
+ // carries samples=4x and samples_average=0 (sample 0, Mesa tu_clear_blit.cc:6041) and whose
+@@ -4476,6 +4872,7 @@ int main(int argc, char **argv) {
+     const bool gmemlrz_off = std::strcmp(argv[1], "gmemlrz-off") == 0;
+     if (gmemlrz_on || gmemlrz_off) {
+         test_gmem_lrz(gmemlrz_on, argc == 3 ? argv[2] : nullptr);
++        if (gmemlrz_on) test_gmem_lrz_picture();
+         if (g_fail) {
+             std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+             return 1;
+@@ -4483,7 +4880,8 @@ int main(int argc, char **argv) {
+         std::printf("PASS: GMEM+VSC LRZ %s: %s\n", argv[1],
+                     gmemlrz_on ? "A840 multi-tile GMEM depth passes populate LRZ in binning (flush before "
+                                  "VSC_BINNING_END), tiles read it, LOAD reuses the kept slot; 1-tile/STENCIL8/"
+-                                 "fb-fetch/MSAA/LOAD-miss and A740 keep the no-tracker stream"
++                                 "fb-fetch/MSAA/LOAD-miss and A740 keep the no-tracker stream; the table never changes "
++                                 "a picture (ten fixed passes, 20000 random ones)"
+                                : "NM_A840_GMEM_LRZ=0: every case keeps the no-tracker stream byte-identically");
+         return 0;
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b23e2e6..5526177 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8902,20 +8902,23 @@ nmv2_ios_root_unlocked:
+             // FPSPROG-2: appended learn=<cost-model demote takes> learn_on=<NM_A840_AUTOTUNE_LEARN=1 in
+             // this process> compvsc_on=<compositor VSC exception enabled (default on; off with
+             // NM_A840_COMPOSITOR_VSC=0 / nm-compositor-vsc=0)>. Appended fields keep the f22 rules'
+-            // prefix regexes matching.
++            // prefix regexes matching. lrz=<binned passes that filled the early depth table> lrz_stop=<of these, passes
++            // with a draw after which it is not written any more>.
+             if (statsGen8) {
+                 const char *fdEnv = getenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE");
+                 const char *lnEnv = getenv("NM_A840_AUTOTUNE_LEARN");
+                 const char *cvEnv = getenv("NM_A840_COMPOSITOR_VSC");
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u",
++                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u lrz=%llu lrz_stop=%llu",
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_passes(),
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem(),
+                        (unsigned long long)nm_pm4_a8xx_get_a840_fewdraw_sysmem(),
+                        (fdEnv && fdEnv[0] == '1') ? 0u : 1u,
+                        (unsigned long long)nm_pm4_a8xx_get_a840_autotune_learn_sysmem(),
+                        (lnEnv && lnEnv[0] == '1' && lnEnv[1] == '\0') ? 1u : 0u,
+-                       (cvEnv && cvEnv[0] == '0') ? 0u : 1u);
++                       (cvEnv && cvEnv[0] == '0') ? 0u : 1u,
++                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_passes(),
++                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_stopped());
+             }
+             // S16 K9 NMG-02 census (log only, no demotion), same cadence and the same pass window as the lines above:
+             //   nmv2-zd clear_gmem=<0-draw passes that only clear, emitted GMEM> clear_sys=<same, SYSMEM>
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 6e96bcb..1beb534 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -30,6 +30,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
++| `depthholes` | no | 3072×2048, two BGRA8 attachments and Depth32Float, one pass per case: a solid surface at depth 0.9, a second at 0.5 that writes depth and lets the first show (fixed-function blending; write mask red+green; the second attachment not written; a solid one as control), a solid third at 0.7 drawn last and hidden, then 20 draws without effect so that the pass counts as a 3D pass. It fails when the early depth table of the tile path lets the hidden surface drop the first one | every pixel of both attachments against the CPU value, tolerance 2; pixels that show the clear colour in place of the first surface are counted as holes. With NativeMetal the verdict says how many passes ran in tile memory and used the table (`depth table 4/4`; `NM_A840_GMEM_LRZ=0` is the run without it) |
+ | `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC provisional worth=yes|no|not measured` with both desktop ratios (see below; only `--scanout-compare` prints the final `SCANOUT-UBWC worth=`). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 50ee246..01fc726 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1601,6 +1601,195 @@ struct PassProbe {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------
++// J. depthholes
++// ----------------------------------------------------------------------------
++
++// A solid surface at depth 0.9, a second one at 0.5 that writes depth but lets the first stay visible, and a third at
++// 0.7, drawn last and hidden by the second: the first must still be seen. In tile memory the early depth table is filled
++// by a run through all draws before any tile is drawn, so a driver that lets the third draw write the table drops the
++// first one (a hole that shows the clear colour). Three ways to stay visible (blending; a colour write mask; one of two
++// attachments not written) and a solid second surface as control, one pass each: two BGRA8 attachments and Depth32Float
++// at 3072x2048 (several tiles), all cleared, the three draws, then 20 draws without any effect, so that the pass counts
++// as a 3D pass. Every pixel of both attachments is compared with the CPU value. With NativeMetal the verdict also says
++// how many of the passes ran in tile memory and used the table; NM_A840_GMEM_LRZ=0 is the run without it.
++const char *kHoleSource = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++struct HoleV { float4 pos [[position]]; };
++vertex HoleV holes_vs(uint vid [[vertex_id]], constant float &z [[buffer(0)]]) {
++    float2 uv = float2(float((vid << 1) & 2u), float(vid & 2u));
++    HoleV o;
++    o.pos = float4(uv * 2.0 - 1.0, z, 1.0);
++    return o;
++}
++struct HoleOut { float4 a [[color(0)]]; float4 b [[color(1)]]; };
++fragment HoleOut holes_fs(constant float4 &c [[buffer(0)]]) {
++    HoleOut o;
++    o.a = c;
++    o.b = c;
++    return o;
++}
++)MSL";
++
++struct DepthHoles : Scenario {
++    static constexpr int W = 3072, H = 2048;
++    enum Kind { Solid, Blend, Mask, OneOfTwo, Nothing, KINDS };
++    static constexpr int CASES = 4;   // Nothing is only the filler
++    id<MTLTexture> color[2], depth;
++    id<MTLBuffer> back[2];
++    id<MTLRenderPipelineState> pso[KINDS];
++    id<MTLDepthStencilState> dsLess, dsNone;
++    const RGBA clear{mid8(12), mid8(12), mid8(12), 1.f}, first{mid8(200), mid8(40), mid8(90), 1.f},
++        second{mid8(60), mid8(180), mid8(30), 0.5f}, hidden{mid8(250), mid8(240), mid8(230), 1.f};
++
++    static const char *kindName(int k) {
++        const char *n[KINDS] = {"solid", "blending", "write mask", "one of two attachments", "filler"};
++        return n[k];
++    }
++    const char *name() const override { return "depthholes"; }
++    const char *desc() const override {
++        return "3072x2048, two BGRA8 attachments + Depth32Float: a surface at 0.9, one at 0.5 that writes depth and lets it "
++               "show (blending, write mask, one of two attachments), one at 0.7 drawn last and hidden: the first must stay "
++               "visible (the early depth table of the tile path)";
++    }
++    void setup(Ctx &c) override {
++        NSError *err = nil;
++        MTLCompileOptions *opt = [MTLCompileOptions new];
++        opt.mathMode = MTLMathModeSafe;
++        id<MTLLibrary> lib = [c.dev newLibraryWithSource:@(kHoleSource) options:opt error:&err];
++        if (!lib) fail("depthholes shader compile", err);
++        for (int k = 0; k < KINDS; ++k) {
++            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++            d.label = @(kindName(k));
++            d.vertexFunction = [lib newFunctionWithName:@"holes_vs"];
++            d.fragmentFunction = [lib newFunctionWithName:@"holes_fs"];
++            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
++            for (int a = 0; a < 2; ++a) {
++                MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[a];
++                ca.pixelFormat = MTLPixelFormatBGRA8Unorm;
++                if (k == Blend) {
++                    ca.blendingEnabled = YES;
++                    ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
++                    ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++                    ca.sourceAlphaBlendFactor = MTLBlendFactorZero;   // keep destination alpha
++                    ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
++                }
++                if (k == Mask) ca.writeMask = MTLColorWriteMaskRed | MTLColorWriteMaskGreen;
++                if (k == Nothing || (k == OneOfTwo && a == 1)) ca.writeMask = MTLColorWriteMaskNone;
++            }
++            pso[k] = [c.dev newRenderPipelineStateWithDescriptor:d error:&err];
++            if (!pso[k]) fail(std::string("depthholes pipeline ") + kindName(k), err);
++        }
++        MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
++        dd.depthCompareFunction = MTLCompareFunctionLess;
++        dd.depthWriteEnabled = YES;
++        dsLess = [c.dev newDepthStencilStateWithDescriptor:dd];
++        dd.depthWriteEnabled = NO;
++        dsNone = [c.dev newDepthStencilStateWithDescriptor:dd];
++        if (!dsLess || !dsNone) fail("depthholes depth state");
++        for (int a = 0; a < 2; ++a) {
++            color[a] = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
++            back[a] = makeBuffer(c, (size_t)W * H * 4);
++        }
++        depth = makeTexture(c, MTLPixelFormatDepth32Float, W, H, MTLTextureUsageRenderTarget);
++    }
++    // The value one attachment must hold: the first surface is there (or, for `hole`, missing) under the second.
++    void expected(int kind, int attachment, bool hole, int out[4]) const {
++        int under[4], over[4];
++        clearToBytes(hole ? clear : first, under);
++        clearToBytes(second, over);
++        for (int ch = 0; ch < 4; ++ch) out[ch] = over[ch];
++        if (kind == Blend) {
++            const double s[3] = {second.r, second.g, second.b};
++            for (int ch = 0; ch < 3; ++ch) out[ch] = blendHalf(under[ch], s[ch]);
++            out[3] = under[3];
++        } else if (kind == Mask) {
++            out[2] = under[2];
++            out[3] = under[3];
++        } else if (kind == OneOfTwo && attachment == 1) {
++            for (int ch = 0; ch < 4; ++ch) out[ch] = under[ch];
++        }
++    }
++    void run(Ctx &c, const Config &, Result &r) override {
++        auto getPass = (void (*)(NmPassEmitStats *))PassProbe::find("nm_pm4_a8xx_get_pass_emit_stats");
++        auto getTable = (uint64_t(*)(void))PassProbe::find("nm_pm4_a8xx_get_a840_gmem_lrz_passes");
++        long long wrongAll = 0, tilePasses = 0, tablePasses = 0;
++        std::string line;
++        JV cases = JV::array();
++        for (int k = 0; k < CASES; ++k) {
++            NmPassEmitStats before{}, after{};
++            if (getPass) getPass(&before);
++            const uint64_t table0 = getTable ? getTable() : 0;
++            id<MTLCommandBuffer> cb = [c.q commandBuffer];
++            MTLRenderPassDescriptor *rp = colorPass(color[0], MTLLoadActionClear, MTLStoreActionStore, clear);
++            rp.colorAttachments[1].texture = color[1];
++            rp.colorAttachments[1].loadAction = MTLLoadActionClear;
++            rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++            rp.colorAttachments[1].clearColor = rp.colorAttachments[0].clearColor;
++            rp.depthAttachment.texture = depth;
++            rp.depthAttachment.loadAction = MTLLoadActionClear;
++            rp.depthAttachment.storeAction = MTLStoreActionDontCare;
++            rp.depthAttachment.clearDepth = 1.0;
++            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++            auto draw = [&](id<MTLRenderPipelineState> p, id<MTLDepthStencilState> ds, float z, const RGBA &col) {
++                [e setRenderPipelineState:p];
++                [e setDepthStencilState:ds];
++                [e setVertexBytes:&z length:sizeof z atIndex:0];
++                [e setFragmentBytes:&col length:sizeof col atIndex:0];
++                drawFullScreen(e);
++            };
++            draw(pso[Solid], dsLess, 0.9f, first);
++            draw(pso[k], dsLess, 0.5f, second);
++            draw(pso[Solid], dsLess, 0.7f, hidden);
++            for (int i = 0; i < 20; ++i) draw(pso[Nothing], dsNone, 0.4f, hidden);
++            [e endEncoding];
++            submitWait(cb, kindName(k));
++            const uint64_t table1 = getTable ? getTable() : 0;
++            if (getPass) getPass(&after);
++            tilePasses += getPass && after.gmem_emitted == before.gmem_emitted + 1 && after.sysmem_emitted == before.sysmem_emitted;
++            tablePasses += (long long)(table1 - table0);
++            id<MTLCommandBuffer> rd = [c.q commandBuffer];
++            for (int a = 0; a < 2; ++a)
++                blitTextureToBuffer(rd, color[a], MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), back[a], 0, (size_t)W * 4);
++            submitWait(rd, "depthholes readback");
++            long long wrong = 0, holes = 0;
++            for (int a = 0; a < 2; ++a) {
++                int want[4], hole[4];
++                expected(k, a, false, want);
++                expected(k, a, true, hole);
++                const uint8_t *p = (const uint8_t *)back[a].contents;
++                for (long long i = 0; i < (long long)W * H; ++i) {
++                    int got[4];
++                    loadBGRA(p + i * 4, got);
++                    int offWant = 0, offHole = 0;
++                    for (int ch = 0; ch < 4; ++ch) {
++                        offWant = std::max(offWant, std::abs(got[ch] - want[ch]));
++                        offHole = std::max(offHole, std::abs(got[ch] - hole[ch]));
++                    }
++                    wrong += offWant > 2;
++                    holes += offWant > 2 && offHole <= 2;
++                }
++            }
++            wrongAll += wrong;
++            fprintf(stderr, "  depthholes %-24s wrong %lld of %lld pixels, %lld of them holes\n", kindName(k), wrong,
++                    2LL * W * H, holes);
++            line += std::string(k ? ", " : "") + kindName(k) + " " + std::to_string(wrong);
++            cases.push(JV::object().set("second_surface", JV::str(kindName(k))).set("wrong_pixels", JV::integer(wrong))
++                           .set("holes", JV::integer(holes)));
++        }
++        r.pass = wrongAll == 0;
++        r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("cases", cases)
++            .set("wrong_pixels", JV::integer(wrongAll)).set("tolerance", JV::integer(2))
++            .set("tile_memory_passes", getPass ? JV::integer(tilePasses) : JV::null())
++            .set("depth_table_passes", getTable ? JV::integer(tablePasses) : JV::null());
++        r.verdict = "wrong pixels: " + line + "; tile memory " +
++                    (getPass ? std::to_string(tilePasses) + "/" + std::to_string(CASES) : std::string("unknown")) +
++                    ", depth table " + (getTable ? std::to_string(tablePasses) + "/" + std::to_string(CASES) : std::string("unknown"));
++    }
++};
++
+ struct ScanoutUbwc : Scenario {
+     static constexpr int W = 3392, H = 2400, LAYERS = 4, NT = 3, NC = 3, NB = 2;
+     static constexpr uint32_t kBGRA = 0x42475241u;  // 'BGRA'
+@@ -2143,7 +2332,7 @@ void usage(FILE *f) {
+             "  --scanout-compare PLAIN.json NOUBWC.json  scanoutubwc verdict from two runs, the second with\n"
+             "               NATIVE_METAL_DISABLE_UBWC=1, both with NATIVE_METAL_FORCE_SYSMEM=1 (no Metal device needed)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+-            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
++            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck depthholes\n"
+             "           scanoutubwc (only when --only names it)\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+@@ -2199,6 +2388,7 @@ int main(int argc, char **argv) {
+         all.emplace_back(new OptcSentinel(true));
+         all.emplace_back(new FetchBlendOrder);
+         all.emplace_back(new MipCheck);
++        all.emplace_back(new DepthHoles);
+         all.emplace_back(new ScanoutUbwc);
+         for (const std::string &n : cfg.only) {
+             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });

@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:52:31 +0200
+Subject: [PATCH 209/211] nm-gpubench: a scene that asks for many new programs
+ at the same moment (parcompile)
+
+24 new compute programs, each asked for by three asynchronous requests, all 72
+at once. Every completion handler must come with a pipeline, and every pipeline
+must compute what the CPU computes. The programs come from the clock, so that
+no shader store has them.
+
+It is the fixed proof for nm-par: whether an app or the window system asks from
+several threads at all is not known, this scene does. With
+NATIVE_METAL_PAR_COMPILE=1 its nmv2-air-par line must say most=2 or more, and
+the same scene with NATIVE_METAL_PAR_COMPILE=0 gives the time to compare with.
+
+It runs only when --only names it, because each run leaves 24 entries in the
+shader store.
+
+Checked on a PC: no message from the compiler's front end for arm64 and
+arm64e (iOS 16.5 SDK), 48 of 48 planted errors reported, and the kernel gives
+the numbers of its CPU reference for 20,000 constants.
+---
+ tools/nm-gpubench/README.md      |   1 +
+ tools/nm-gpubench/nm_gpubench.mm | 109 +++++++++++++++++++++++++++++++
+ 2 files changed, 110 insertions(+)
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 66a4f15..2f34247 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -32,6 +32,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+ | `depthholes` | no | 3072×2048, two BGRA8 attachments and Depth32Float, one pass per case: a solid surface at depth 0.9, a second at 0.5 that writes depth and lets the first show (fixed-function blending; write mask red+green; the second attachment not written; a solid one as control), a solid third at 0.7 drawn last and hidden, then 20 draws without effect so that the pass counts as a 3D pass. It fails when the early depth table of the tile path lets the hidden surface drop the first one | every pixel of both attachments against the CPU value, tolerance 2; pixels that show the clear colour in place of the first surface are counted as holes. With NativeMetal the verdict says how many passes ran in tile memory and used the table (`depth table 4/4`; `NM_A840_GMEM_LRZ=0` is the run without it) |
+ | `bccopy` | no | Private BC7 2D arrays with 2 slices; the destination has 4 levels. Every level of every slice of both textures is filled with its own blocks by blits from a buffer, then one level is copied from slice 0 of the source to slice 1 of the destination. Seven cases: level 0 of the textures, of views that start at level 1 (two levels) and at level 2 (one level), at 10×10 and 256×256, and at 10×10 from a source with one level | every block of both textures after the uploads and again after the copy: only the copied level of slice 1 may change, and it must hold the source's blocks. `7 of 7 cases right` |
++| `parcompile` | no (only with `--only parcompile`) | 24 new compute programs (one kernel, a function constant from the clock), each asked for by three asynchronous requests with function objects of their own, all 72 at once. Each run leaves 24 entries in the driver's shader store. The driver of this repository says in its log how many it compiled at the same time (`nmv2-air-par`, with `NATIVE_METAL_PAR_COMPILE=1`) | every completion handler is called with a pipeline, every pipeline computes what the CPU computes (64 words each); reports the time from the first request to the last answer |
+ | `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC provisional worth=yes|no|not measured` with both desktop ratios (see below; only `--scanout-compare` prints the final `SCANOUT-UBWC worth=`). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 589890c..07f8c23 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1938,6 +1938,113 @@ struct BcCopy : Scenario {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------
++// L. parcompile
++// ----------------------------------------------------------------------------
++
++// Many new programs at the same moment, as an app asks for them while it starts. 24 programs (one kernel, another constant
++// each) are asked for by three asynchronous requests each, all 72 at once and each with a function object of its own. Every
++// completion handler must come with a pipeline, and every pipeline must compute what the CPU computes. The constants come
++// from the clock, so no shader store has the programs. Whether a driver compiled several at the same time and joined the
++// equal requests shows in the time, and in its own log. Each run leaves 24 new entries in the driver's shader store, so the
++// scenario runs only when it is named.
++const char *kParCompileSource = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++constant uint kSeed [[function_constant(0)]];
++kernel void parcompile_cs(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
++    uint x = i + kSeed;
++    for (uint n = 0; n < 48; ++n) x = (x ^ (x >> 13)) * (kSeed + 2 * n) + n;
++    out[i] = x;
++}
++)MSL";
++
++struct ParCompile : Scenario {
++    static constexpr int PROGRAMS = 24, COPIES = 3, REQUESTS = PROGRAMS * COPIES, WORDS = 64, PATIENCE_S = 120;
++    struct Answers {
++        id<MTLComputePipelineState> pso[REQUESTS];
++        std::string error[REQUESTS];
++    };
++    id<MTLLibrary> lib;
++    id<MTLBuffer> out;
++
++    const char *name() const override { return "parcompile"; }
++    bool onlyWhenNamed() const override { return true; }
++    const char *desc() const override {
++        return "24 new compute programs, each asked for by three asynchronous requests, all 72 at once: every completion "
++               "handler comes with a pipeline, and every pipeline computes what the CPU computes";
++    }
++    static uint32_t expected(uint32_t seed, uint32_t i) {
++        uint32_t x = i + seed;
++        for (uint32_t n = 0; n < 48; ++n) x = (x ^ (x >> 13)) * (seed + 2 * n) + n;
++        return x;
++    }
++    void setup(Ctx &c) override {
++        NSError *err = nil;
++        lib = [c.dev newLibraryWithSource:@(kParCompileSource) options:[MTLCompileOptions new] error:&err];
++        if (!lib) fail("parcompile shader compile", err);
++        out = makeBuffer(c, (size_t)REQUESTS * WORDS * sizeof(uint32_t));
++    }
++    void run(Ctx &c, const Config &, Result &r) override {
++        uint32_t seed[PROGRAMS];
++        for (uint32_t &s : seed) s = hash32((uint32_t)mach_absolute_time() + (uint32_t)(&s - seed)) | 1u;
++        id<MTLFunction> fn[REQUESTS];
++        for (int i = 0; i < REQUESTS; ++i) {
++            MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
++            [v setConstantValue:&seed[i / COPIES] type:MTLDataTypeUInt atIndex:0];
++            NSError *err = nil;
++            fn[i] = [lib newFunctionWithName:@"parcompile_cs" constantValues:v error:&err];
++            if (!fn[i]) fail("parcompile_cs with a constant", err);
++        }
++        Answers *answers = new Answers;   // stays when a handler does not come in time: it may still come
++        dispatch_group_t group = dispatch_group_create();
++        const uint64_t t0 = mach_absolute_time();
++        for (int i = 0; i < REQUESTS; ++i) {
++            dispatch_group_enter(group);
++            [c.dev newComputePipelineStateWithFunction:fn[i]
++                                     completionHandler:^(id<MTLComputePipelineState> p, NSError *e) {
++                                         answers->pso[i] = p;
++                                         if (!p) answers->error[i] = nsstr(e.localizedDescription);
++                                         dispatch_group_leave(group);
++                                     }];
++        }
++        if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, (int64_t)PATIENCE_S * (int64_t)NSEC_PER_SEC)) != 0)
++            fail("not every completion handler was called within " + std::to_string(PATIENCE_S) + " s");
++        const double ms = (double)(mach_absolute_time() - t0) * g_tick_ms;
++        const std::unique_ptr<Answers> a(answers);
++
++        memset(out.contents, 0, out.length);
++        id<MTLCommandBuffer> cb = [c.q commandBuffer];
++        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++        int without = 0, wrong = 0;
++        std::string firstError;
++        for (int i = 0; i < REQUESTS; ++i) {
++            if (!a->pso[i]) {
++                if (without++ == 0) firstError = a->error[i];
++                continue;
++            }
++            [ce setComputePipelineState:a->pso[i]];
++            [ce setBuffer:out offset:(NSUInteger)i * WORDS * sizeof(uint32_t) atIndex:0];
++            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(WORDS, 1, 1)];
++        }
++        [ce endEncoding];
++        submitWait(cb, "parcompile");
++        const uint32_t *got = (const uint32_t *)out.contents;
++        for (int i = 0; i < REQUESTS; ++i) {
++            bool same = true;
++            for (uint32_t w = 0; w < WORDS; ++w) same = same && got[(uint32_t)i * WORDS + w] == expected(seed[i / COPIES], w);
++            if (a->pso[i] && !same) ++wrong;
++        }
++        r.pass = without == 0 && wrong == 0;
++        r.correctness.set("programs", JV::integer(PROGRAMS)).set("requests", JV::integer(REQUESTS))
++            .set("without_pipeline", JV::integer(without)).set("wrong", JV::integer(wrong)).set("compile_ms", JV::num(ms))
++            .set("first_error", firstError.empty() ? JV::null() : JV::str(firstError));
++        r.verdict = fmtCount(without, REQUESTS) + " requests without a pipeline, " + fmtCount(wrong, REQUESTS) +
++                    " pipelines compute something else; " + std::to_string((long)(ms + 0.5)) +
++                    " ms from the first request to the last answer" + (firstError.empty() ? "" : "; " + firstError);
++    }
++};
++
+ struct ScanoutUbwc : Scenario {
+     static constexpr int W = 3392, H = 2400, LAYERS = 4, NT = 3, NC = 3, NB = 2;
+     static constexpr uint32_t kBGRA = 0x42475241u;  // 'BGRA'
+@@ -2482,6 +2589,7 @@ void usage(FILE *f) {
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck depthholes\n"
+             "           bccopy\n"
++            "           parcompile (only when --only names it)\n"
+             "           scanoutubwc (only when --only names it)\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+@@ -2539,6 +2647,7 @@ int main(int argc, char **argv) {
+         all.emplace_back(new MipCheck);
+         all.emplace_back(new DepthHoles);
+         all.emplace_back(new BcCopy);
++        all.emplace_back(new ParCompile);
+         all.emplace_back(new ScanoutUbwc);
+         for (const std::string &n : cfg.only) {
+             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:10:37 +0200
+Subject: [PATCH 201/211] P123-122: the note beside the level copy names what
+ else takes that way
+
+It said that depth-stencil textures have one level. With mip levels for
+depth-stencil textures (another change to this driver) that is no longer
+true. The code was and is right: two depth-stencil textures leave
+copyFromTexture: before this place, the copy asks for equal formats, and so
+only compressed and multisampled textures reach it.
+
+A comment only; the code does not change.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index eb28ec6..ec2d0b2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -28201,7 +28201,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         const uint64_t dOff = (uint64_t)destinationSlice * dSliceBytes;
+         // A slice's stride covers its whole mip chain. Taken as the size of a level-0 copy of compressed textures it also
+         // overwrote the smaller levels of the destination, so a compressed level (linear here) is counted by its own
+-        // block rows. MSAA and depth-stencil textures have one level: there the stride is the size.
++        // block rows. Everything else that comes here is multisampled (two depth-stencil textures went another way above)
++        // and has one level: there the stride is the size.
+         const uint64_t bh = nm_v2_block_height(sFmtFast);
+         const uint64_t copyBytes = isBcCopy
+             ? (((uint64_t)sourceSize.height + bh - 1ULL) / bh) * (uint64_t)s->_bytesPerRow

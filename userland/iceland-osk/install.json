@@ -1,0 +1,10 @@
+{
+  "component": "iceland-osk",
+  "products": [
+    {
+      "path": "baldur-osk",
+      "identifier": "org.baldur.osk",
+      "install": "bin/baldur-osk"
+    }
+  ]
+}

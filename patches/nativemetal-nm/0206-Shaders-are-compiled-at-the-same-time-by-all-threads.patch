@@ -1,0 +1,1528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:05:49 +0200
+Subject: [PATCH 206/211] Shaders are compiled at the same time by all threads
+ that ask (nm-par, default off)
+
+One lock was held for the whole compile of a shader, so every thread of a
+program waited for the compile before it, and asynchronous requests ran three
+at a time.
+
+With the word on:
+- The process has one compiler. It is only read once it is made, so a lock
+  is needed for making and dropping it and not for a compile. It is given
+  back after ten idle seconds, as before.
+- Requests for the same program at the same moment are joined: one thread
+  compiles, the others get copies. The entry is on the disk before the
+  request stops counting as running, so an equal request finds the program in
+  one of the two places at any moment.
+- At most two programs that need hundreds of megabytes run at once. Such a
+  program is known by its bitcode before it is read (600,000 bytes and more:
+  reading it takes 69 to 128 MB), or by its number of instructions. Small
+  ones are not limited.
+- Asynchronous requests are not limited to three. Three completion handlers
+  that each waited for another asynchronous request waited for ever.
+- What an asynchronous method is given (descriptor, options, constants, name)
+  is copied at the call. A program may change it directly afterwards.
+
+Proof line, with the first and every 32nd request and at the end of a burst:
+"nmv2-air-par programs=N most=N joined=N waited=N work_ms=N wall_ms=N". most
+of 2 or more says that compiles overlapped; work_ms is what they took one by
+one, wall_ms the time in which any of them ran. With the word off there is no
+such line, and the log and the way a shader is compiled are those of before.
+
+Checked on a PC with the shaders of macOS 27.3: 6,650 programs with 8 and
+with 4 threads, 1,878 with one, 452 with three equal requests at once while
+the compiler is thrown away all the time, 3,368 with the word off: machine
+code and reflection are those of the compiler before. The thread checker
+reports nothing over the real compiler, nor does the address checker with
+Mesa's own assertions. The 49 programs with the largest bitcode, 8 threads:
+at most 159 MB of heap, 365 to 441 without the place that is taken before
+reading, 127 one after the other. test_air_shared_compile (new, needs no
+Mesa) sees 13 of 13 planted faults. How much a login gains only the device can show:
+where a few very large programs take most of the time, not much.
+
+Method: UniXNU/NativeMetal pull request 96, a21c97df71 (BSD-2-Clause-Patent),
+written anew.
+
+On: boot word nm-par=1, or NATIVE_METAL_PAR_COMPILE=1 for one process.
+Off, as before: no word, or NATIVE_METAL_PAR_COMPILE=0.
+---
+ .../include/air_to_nir/air_cache_cabi.h       |  37 ++
+ .../include/air_to_nir/air_to_nir.hpp         |  11 +
+ .../include/air_to_nir/air_to_nir_cabi.h      |   5 +
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 136 ++++-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  22 +
+ cpp/air-to-nir/src/shared_compile.hpp         | 284 ++++++++++
+ .../tests/test_air_shared_compile.cpp         | 529 ++++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    |  84 ++-
+ .../tests/nmv2_objc_runtime_test.mm           |  57 ++
+ 9 files changed, 1161 insertions(+), 4 deletions(-)
+ create mode 100644 cpp/air-to-nir/src/shared_compile.hpp
+ create mode 100644 cpp/air-to-nir/tests/test_air_shared_compile.cpp
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index 5b739c8..bb545a4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -76,6 +76,43 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+                                   NmAirCompiledShader *out_shader,
+                                   int *out_cache_hit);
+ 
++/* nm_air_compile_shared(): how a result came about, as bits. */
++enum NmAirSharedHow {
++    NM_AIR_SHARED_JOINED       = 1u << 0, /* another thread was compiling the same request: this is a copy of its result */
++    NM_AIR_SHARED_STORED       = 1u << 1, /* kept in cache_dir */
++    NM_AIR_SHARED_STORE_FAILED = 1u << 2, /* could not be kept there */
++    NM_AIR_SHARED_ASK_TRIM     = 1u << 3, /* call nm_air_shared_compilers_trim() after the idle time; nobody else will */
++};
++
++/* Compile with the one compiler the process has for this chip; it is made on first use. Any number of threads may call this
++ * at the same time; no lock is held during a compile. `key` (nm_air_cache_compute_key) may be NULL; with it, a request that
++ * another thread is compiling at this moment is not compiled again, and with `cache_dir` (may be NULL) the result is stored
++ * there before it stops counting as running, so that an equal request finds it in one of the two places at any moment. At most
++ * two programs that need hundreds of megabytes are compiled at once, small ones are not limited. `out_how` (may be NULL):
++ * NmAirSharedHow. */
++NmAirStatus nm_air_compile_shared(uint32_t chip_id,
++                                  const NmAirCacheKey *key,
++                                  const NmAirCompileRequest *req,
++                                  const char *cache_dir,
++                                  NmAirCompiledShader *out_shader,
++                                  uint32_t *out_how);
++
++/* What nm_air_compile_shared() has done in this process so far. most >= 2 is the proof that compiles overlapped. work_ns -
++ * wall_ns is the time that saved, at most: beside others each compile is a little slower. */
++typedef struct NmAirSharedStats {
++    uint32_t programs; /* compiles that are over, refused programs too */
++    uint32_t most;     /* the largest number that ran at the same moment; a large one counts until it has to wait */
++    uint32_t joined;   /* requests that got a copy of another one's result */
++    uint32_t waited;   /* large programs that waited for one of the two places */
++    uint64_t work_ns;  /* the time of all compiles added up, without the waiting */
++    uint64_t wall_ns;  /* the time in which at least one ran */
++} NmAirSharedStats;
++void nm_air_shared_stats(NmAirSharedStats *out);
++
++/* Drop the process's compilers nobody has used for `idle_ns` nanoseconds. Returns after how many nanoseconds to call this
++ * again, 0 when none is left. */
++uint64_t nm_air_shared_compilers_trim(uint64_t idle_ns);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index ce9aa1c..ae093ca 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -61,6 +61,9 @@ struct LoweringOptions {
+     std::unordered_map<std::string, StitchGraphDef> stitched_functions;
+     std::string standalone_stitch_symbol;
+     uint32_t mtlb_function_count = 0; // Functions in the caller's MTLB (diagnostics only)
++    // Set when other threads compile too: a program that needs much memory takes a place here, or stops with
++    // LoweringResult::no_place when there is none. The caller then waits for one and starts it again without a gate.
++    class LargeCompileGate *large_gate = nullptr;
+ };
+ 
+ // Extracts the unmangled identifier from an Itanium C++ mangled symbol name:
+@@ -121,6 +124,7 @@ struct LoweredReflectionMeta {
+ 
+ struct LoweringResult {
+     NmAirStatus status = NM_AIR_OK;
++    bool no_place = false; // LoweringOptions::large_gate had no place: nothing was compiled and nothing is held
+     std::string error_detail;
+     std::string nir_text;
+     std::string disasm_text;
+@@ -187,6 +191,13 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
+     return num_defs > (limit / num_blocks);
+ }
+ 
++// When a program counts as large, that is, may need more than 100 MB (LargeCompileGate, shared_compile.hpp): from this many
++// bytes of bitcode on (reading it takes 69 MB and more; the 49 largest functions of the system's libraries, nothing else lies
++// near it), or from this many NIR instructions on, as the front end hands it over, or after optimization and loop unrolling.
++inline constexpr size_t kLargeBitcodeBytes = 600000u;
++inline constexpr uint64_t kLargeProgramInstrs = 60000u;
++inline constexpr uint64_t kLargeOptimizedInstrs = 16000u;
++
+ // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
+ // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.
+ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 3ee970b..6377ef4 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -615,10 +615,15 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
+                                                     NmAirInspectedArgBuf *out_argbuf);
+ void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+ 
++/* Any number of threads may call this at the same time with the same compiler: it is only read once it is made (as Turnip
++ * shares its ir3_compiler). The caller keeps it alive until every call has returned. */
+ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                            const NmAirCompileRequest *req,
+                            NmAirCompiledShader *out_shader);
+ 
++/* A copy of its own, freed with nm_air_shader_free(). */
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src, NmAirCompiledShader *dst);
++
+ void        nm_air_shader_free(NmAirCompiledShader *shader);
+ 
+ /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index b47e2a1..7ba42a2 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -7,6 +7,7 @@
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
+ #include "nm_words.hpp"
++#include "shared_compile.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -16,6 +17,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <type_traits>
+ #include <unistd.h>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -226,6 +228,19 @@ struct NmAirCompiler {
+ #endif
+ };
+ 
++namespace {
++// What nm_air_compile_shared() keeps for the process. Never destroyed: threads may still compile while the process ends.
++struct SharedCompile {
++    nm::air::SharedCompilers compilers;
++    nm::air::RunningCompiles running;
++    nm::air::LargeCompileGate gate;
++};
++SharedCompile &shared_compile() {
++    static auto *const s = new SharedCompile;
++    return *s;
++}
++} // namespace
++
+ extern "C" {
+ 
+ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
+@@ -1744,9 +1759,11 @@ void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
+     std::memset(argbuf, 0, sizeof(*argbuf));
+ }
+ 
+-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+-                           const NmAirCompileRequest *req,
+-                           NmAirCompiledShader *out_shader) {
++// `gate`: other threads compile too, a large program takes one of its places (nm_air_compile_shared); nullptr: no limit.
++static NmAirStatus compile_request(NmAirCompiler *compiler,
++                                   const NmAirCompileRequest *req,
++                                   NmAirCompiledShader *out_shader,
++                                   nm::air::LargeCompileGate *gate) {
+     if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+     std::memset(out_shader, 0, sizeof(*out_shader));
+ 
+@@ -2173,6 +2190,13 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+         return NM_AIR_ERR_INVALID_ARGUMENT;
+     }
+ 
++    // A program whose bitcode alone is that large takes its place before it is read, and keeps it to the end.
++    nm::air::LargeCompilePlace place(gate);
++    if (bc_size >= nm::air::kLargeBitcodeBytes) {
++        place.take();
++        gate = nullptr;
++    }
++
+     if (!entry) {
+         if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
+             out_shader->error_detail_utf8 = dup_string(err);
+@@ -2356,8 +2380,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     void *ir3_handle = nullptr;
+     void *ir3_safe_handle = nullptr;
+ #endif
++    lopts.large_gate = gate;
+     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
++    if (res.no_place) {
++        // While it waits it holds only the parsed module: 3 MB for Core Animation's largest shader, less than 39 MB for any.
++        place.take();
++        lopts.large_gate = nullptr;
++        res = nm::air::compile_air_entry_to_ir3(ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
++    }
+ 
+     if (res.status != NM_AIR_OK) {
+         out_shader->error_detail_utf8 = dup_string(res.error_detail);
+@@ -2394,6 +2425,105 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     return NM_AIR_OK;
+ }
+ 
++NmAirStatus nm_air_compile(NmAirCompiler *compiler,
++                           const NmAirCompileRequest *req,
++                           NmAirCompiledShader *out_shader) {
++    return compile_request(compiler, req, out_shader, nullptr);
++}
++
++NmAirStatus nm_air_shader_clone(const NmAirCompiledShader *src, NmAirCompiledShader *dst) {
++    if (!src || !dst || src == dst) return NM_AIR_ERR_INVALID_ARGUMENT;
++    bool oom = false;
++    auto copy = [&oom](const auto *from, size_t count) {
++        using T = std::remove_const_t<std::remove_pointer_t<decltype(from)>>;
++        if (!from || count == 0u) return static_cast<T *>(nullptr);
++        T *to = static_cast<T *>(std::malloc(count * sizeof(T)));
++        if (to) std::memcpy(to, from, count * sizeof(T));
++        else oom = true;
++        return to;
++    };
++    auto text = [&copy](const char *s) { return copy(s, s ? std::strlen(s) + 1u : 0u); };
++    *dst = *src;   // the sizes and every plain value; each pointer is replaced below
++    dst->ir3_bytes = copy(src->ir3_bytes, src->ir3_byte_count);
++    dst->disasm_utf8 = text(src->disasm_utf8);
++    dst->nir_utf8 = text(src->nir_utf8);
++    dst->error_detail_utf8 = text(src->error_detail_utf8);
++    NmAirReflection &to = dst->reflection;
++    const NmAirReflection &from = src->reflection;
++    to.bindings = copy(from.bindings, from.binding_count);
++    to.inputs = copy(from.inputs, from.input_count);
++    to.outputs = copy(from.outputs, from.output_count);
++    to.func_constants = copy(from.func_constants, from.func_constant_count);
++    to.ubo_ranges = copy(from.ubo_ranges, from.ubo_range_count);
++    to.inline_samplers = copy(from.inline_samplers, from.inline_sampler_count);
++    to.imm_words = copy(from.imm_words, from.imm_word_count);
++    if (oom) {
++        nm_air_shader_free(dst);
++        return NM_AIR_ERR_OUT_OF_MEMORY;
++    }
++    return NM_AIR_OK;
++}
++
++NmAirStatus nm_air_compile_shared(uint32_t chip_id,
++                                  const NmAirCacheKey *key,
++                                  const NmAirCompileRequest *req,
++                                  const char *cache_dir,
++                                  NmAirCompiledShader *out_shader,
++                                  uint32_t *out_how) {
++    if (out_how) *out_how = 0u;
++    if (!req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
++    std::memset(out_shader, 0, sizeof(*out_shader));
++    SharedCompile &s = shared_compile();
++
++    // The key says nothing about functions that are missing and texts that are asked for: such a request stays alone.
++    if (req->missing_linked_function_count != 0u ||
++        (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u) {
++        key = nullptr;
++    }
++    nm::air::RunningCompiles::Key id{};
++    std::shared_ptr<nm::air::RunningCompiles::Compile> compile;
++    if (key) {
++        std::memcpy(id.data(), key->bytes, id.size());
++        bool mine = false;
++        compile = s.running.join(id, mine);
++        if (!mine) {
++            if (out_how) *out_how = NM_AIR_SHARED_JOINED;
++            return nm::air::RunningCompiles::wait(*compile, *out_shader);
++        }
++    }
++
++    NmAirStatus st = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++    uint32_t how = 0u;
++    if (NmAirCompiler *compiler = s.compilers.acquire(chip_id)) {
++        s.gate.meter.begin();
++        st = compile_request(compiler, req, out_shader, &s.gate);
++        s.gate.meter.end();
++        if (s.compilers.release(chip_id)) how |= NM_AIR_SHARED_ASK_TRIM;
++    }
++    if (compile) {
++        nm::air::RunningCompiles::publish(*compile, st, *out_shader);   // threads that wait do not wait for the disk
++        if (st == NM_AIR_OK && cache_dir && cache_dir[0]) {
++            const NmAirCacheStatus kept = nm_air_cache_store(cache_dir, key, out_shader);
++            how |= (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT) ? NM_AIR_SHARED_STORED : NM_AIR_SHARED_STORE_FAILED;
++        }
++        s.running.leave(id);
++    }
++    if (out_how) *out_how = how;
++    return st;
++}
++
++void nm_air_shared_stats(NmAirSharedStats *out) {
++    if (!out) return;
++    SharedCompile &s = shared_compile();
++    s.gate.meter.read(*out);
++    out->joined = s.running.joined();
++    out->waited = s.gate.waited();
++}
++
++uint64_t nm_air_shared_compilers_trim(uint64_t idle_ns) {
++    return shared_compile().compilers.trim(idle_ns);
++}
++
+ void nm_air_shader_free(NmAirCompiledShader *shader) {
+     if (!shader) return;
+     std::free(shader->ir3_bytes);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 9142e0f..c38423c 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -2,6 +2,7 @@
+ #include "air_to_nir_internal.hpp"
+ #include "air_to_nir/bindless_safe.h"
+ #include "air_to_nir/mtlb_parser.hpp"
++#include "shared_compile.hpp"
+ 
+ #include <atomic>
+ #include <cstdio>
+@@ -308,6 +309,14 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
+     return false;
+ }
+ 
++uint64_t count_instrs(const nir_shader *nir) {
++    uint64_t n = 0u;
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) n += exec_list_length(&block->instr_list);
++    }
++    return n;
++}
++
+ // Greatest-fixed-point pass that collapses closed SSA cycles of `phi`, `csel`, `mov`, `vec`,
+ // and `pack`/`unpack` instructions whose only external inputs are `nir_undef`.
+ // Mesa's `nir_opt_remove_phis` only inspects one phi at a time and `nir_opt_undef` refuses to
+@@ -966,6 +975,18 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     nir_shader *nir = built.nir;
+     res.meta = std::move(built.meta);
+ 
++    // A program that will need much memory takes a place now, when it holds a fifth of that and has done a hundredth of
++    // the work (kLargeProgramInstrs). Loop unrolling can make a small one large, so it is asked again after it.
++    LargeCompilePlace place(opts.large_gate);
++    auto needs_place = [&](uint64_t limit) -> bool {
++        if (!opts.large_gate || count_instrs(nir) < limit || place.try_take()) return false;
++        ralloc_free(nir);
++        res = LoweringResult{};
++        res.no_place = true;
++        return true;
++    };
++    if (needs_place(kLargeProgramInstrs)) return res;
++
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
+@@ -976,6 +997,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         res.error_detail = std::move(budget_err);
+         return res;
+     }
++    if (needs_place(kLargeOptimizedInstrs)) return res;
+     lower_ssbo_sub16_and_unaligned(nir);
+     mark_nonuniform_bindless_accesses(nir);
+ #ifndef NDEBUG
+diff --git a/cpp/air-to-nir/src/shared_compile.hpp b/cpp/air-to-nir/src/shared_compile.hpp
+new file mode 100644
+index 0000000..73a2383
+--- /dev/null
++++ b/cpp/air-to-nir/src/shared_compile.hpp
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: MIT
++// What lets the threads of a process compile at the same time with one compiler (nm_air_compile_shared,
++// air_to_nir_cabi.cpp). Method: UniXNU/NativeMetal pull request 96, a21c97df71 (BSD-2-Clause-Patent): a compiler is only
++// read once it is made, as Turnip shares its ir3_compiler, so a lock is needed for making and dropping it and not for a
++// compile; equal requests that run at the same moment are joined. Written anew for this tree. The two places for large
++// programs and the count of what runs at once are its own.
++#pragma once
++
++#include "air_to_nir/air_cache_cabi.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++#if defined(__APPLE__)
++#include <os/lock.h>
++#endif
++
++namespace nm::air {
++
++// A lock that knows its owner: on macOS a thread that waits for it lends the owner its priority. A condition variable or a
++// semaphore cannot do that, and the window system would wait for a compile that a background thread is not given time for.
++// The thread that locks must be the one that unlocks.
++class OwnedLock {
++  public:
++#if defined(__APPLE__)
++    void lock() { os_unfair_lock_lock(&lock_); }
++    bool try_lock() { return os_unfair_lock_trylock(&lock_); }
++    void unlock() { os_unfair_lock_unlock(&lock_); }
++
++  private:
++    os_unfair_lock lock_ = OS_UNFAIR_LOCK_INIT;
++#else
++    void lock() { lock_.lock(); }
++    bool try_lock() { return lock_.try_lock(); }
++    void unlock() { lock_.unlock(); }
++
++  private:
++    std::mutex lock_;
++#endif
++};
++
++// How many compiles run at the same moment, and for how long: a log line made from it tells whether they really overlapped
++// and how much time that saved.
++class CompileMeter {
++  public:
++    void begin() { change(1, 0u); }     // a compile starts, or goes on after it waited for a place
++    void pause() { change(-1, 0u); }    // it waits for one
++    void end() { change(-1, 1u); }      // it is over
++
++    void read(NmAirSharedStats &out) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        add_time();
++        out.programs = programs_;
++        out.most = static_cast<uint32_t>(most_);
++        out.work_ns = work_ns_;
++        out.wall_ns = wall_ns_;
++    }
++
++  private:
++    using Clock = std::chrono::steady_clock;
++    void change(int by, uint32_t over) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        add_time();
++        running_ += by;
++        most_ = std::max(most_, running_);
++        programs_ += over;
++    }
++    void add_time() {
++        const Clock::time_point now = Clock::now();
++        const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - since_).count());
++        if (running_ > 0) {
++            wall_ns_ += ns;
++            work_ns_ += ns * static_cast<uint64_t>(running_);
++        }
++        since_ = now;
++    }
++    OwnedLock lock_;
++    Clock::time_point since_ = Clock::now();
++    int running_ = 0, most_ = 0;
++    uint32_t programs_ = 0u;
++    uint64_t work_ns_ = 0u, wall_ns_ = 0u;
++};
++
++// Two places for programs that take hundreds of megabytes while they are compiled (Core Animation's shader for every case
++// at once: 200 MB). Small ones do not ask. A thread keeps its place only while it compiles, and a compile waits for
++// nothing else, so the places are always given back.
++class LargeCompileGate {
++  public:
++    static constexpr int kPlaces = 2;
++
++    // A place, or -1 when both are taken.
++    int try_enter() {
++        for (int i = 0; i < kPlaces; ++i) {
++            if (places_[i].try_lock()) return i;
++        }
++        return -1;
++    }
++    // Waits for a place. It waits for one of the two, not for whichever is free first, because only then its owner gets the
++    // priority of the waiting thread.
++    int enter() {
++        waited_.fetch_add(1u, std::memory_order_relaxed);
++        const int i = static_cast<int>(turn_.fetch_add(1u, std::memory_order_relaxed) % static_cast<unsigned>(kPlaces));
++        meter.pause();
++        places_[i].lock();
++        meter.begin();
++        return i;
++    }
++    void leave(int place) { places_[place].unlock(); }
++
++    uint32_t waited() const { return waited_.load(std::memory_order_relaxed); }
++
++    CompileMeter meter;   // of the compiles that use this gate: one that waits here does not run
++
++  private:
++    OwnedLock places_[kPlaces];
++    std::atomic<unsigned> turn_{0};
++    std::atomic<uint32_t> waited_{0};
++};
++
++// The place one compile holds, given back when it goes out of scope. Without a gate there is no limit.
++class LargeCompilePlace {
++  public:
++    explicit LargeCompilePlace(LargeCompileGate *gate) : gate_(gate) {}
++    ~LargeCompilePlace() {
++        if (place_ >= 0) gate_->leave(place_);
++    }
++    LargeCompilePlace(const LargeCompilePlace &) = delete;
++    LargeCompilePlace &operator=(const LargeCompilePlace &) = delete;
++
++    // False: both places are taken.
++    bool try_take() {
++        if (gate_ && place_ < 0) place_ = gate_->try_enter();
++        return !gate_ || place_ >= 0;
++    }
++    void take() {
++        if (!try_take()) place_ = gate_->enter();
++    }
++
++  private:
++    LargeCompileGate *gate_;
++    int place_ = -1;
++};
++
++// The compiles that run at this moment, by cache key.
++class RunningCompiles {
++  public:
++    using Key = std::array<uint8_t, NM_AIR_CACHE_KEY_BYTES>;
++
++    struct Compile {
++        OwnedLock busy;   // held by the compiling thread until the result is there
++        NmAirStatus status = NM_AIR_ERR_OUT_OF_MEMORY;
++        NmAirCompiledShader result{};
++        ~Compile() { nm_air_shader_free(&result); }
++    };
++
++    // The running compile of this key. `mine`: there was none, the caller compiles, then calls publish() and leave();
++    // otherwise it calls wait().
++    std::shared_ptr<Compile> join(const Key &key, bool &mine) {
++        auto fresh = std::make_shared<Compile>();
++        fresh->busy.lock();   // before anybody can see it
++        std::shared_ptr<Compile> running;
++        {
++            std::lock_guard<OwnedLock> guard(lock_);
++            auto [it, inserted] = table_.try_emplace(key, fresh);
++            if (!inserted) running = it->second;
++        }
++        mine = !running;
++        if (mine) return fresh;
++        fresh->busy.unlock();
++        joined_.fetch_add(1u, std::memory_order_relaxed);
++        return running;
++    }
++
++    // The caller's compile is over: the threads that wait, and those that join until leave(), get copies of `shader`.
++    static void publish(Compile &c, NmAirStatus status, const NmAirCompiledShader &shader) {
++        const NmAirStatus copied = nm_air_shader_clone(&shader, &c.result);
++        c.status = (copied == NM_AIR_OK) ? status : copied;
++        c.busy.unlock();
++    }
++
++    // From now on a request with this key is compiled again.
++    void leave(const Key &key) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        table_.erase(key);
++    }
++
++    static NmAirStatus wait(Compile &c, NmAirCompiledShader &out) {
++        std::lock_guard<OwnedLock> guard(c.busy);
++        const NmAirStatus copied = nm_air_shader_clone(&c.result, &out);
++        return (copied == NM_AIR_OK) ? c.status : copied;
++    }
++
++    uint32_t joined() const { return joined_.load(std::memory_order_relaxed); }
++
++  private:
++    struct KeyHash {
++        size_t operator()(const Key &k) const noexcept {   // the key is a SHA-256: any part of it is a hash
++            size_t h = 0;
++            std::memcpy(&h, k.data(), sizeof(h));
++            return h;
++        }
++    };
++    OwnedLock lock_;
++    std::unordered_map<Key, std::shared_ptr<Compile>, KeyHash> table_;
++    std::atomic<uint32_t> joined_{0};
++};
++
++// The compilers of the process: one per chip, made when the first program needs it and dropped after a while without use.
++class SharedCompilers {
++  public:
++    // nullptr when it cannot be made. Every acquire() that gave one needs a release().
++    NmAirCompiler *acquire(uint32_t chip_id) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        for (Entry &e : entries_) {
++            if (e.chip_id != chip_id) continue;
++            ++e.users;
++            return e.compiler;
++        }
++        NmAirCompiler *made = nullptr;
++        if (nm_air_compiler_create(chip_id, &made) != NM_AIR_OK || !made) return nullptr;
++        entries_.push_back(Entry{chip_id, made, 1u, {}});
++        return made;
++    }
++
++    // True: the caller has to call trim() after the idle time; nobody else is going to.
++    bool release(uint32_t chip_id) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        for (Entry &e : entries_) {
++            if (e.chip_id != chip_id) continue;
++            --e.users;
++            e.last_use = Clock::now();
++        }
++        const bool ask = !trim_asked_;
++        trim_asked_ = true;
++        return ask;
++    }
++
++    // Drops every compiler that has not been used for `idle_ns`. Returns after how many nanoseconds to call it again; 0: none
++    // is left, the next release() asks for the next call.
++    uint64_t trim(uint64_t idle_ns) {
++        std::lock_guard<OwnedLock> guard(lock_);
++        uint64_t again = 0u;
++        const Clock::time_point now = Clock::now();
++        for (size_t i = 0; i < entries_.size();) {
++            Entry &e = entries_[i];
++            uint64_t left = idle_ns ? idle_ns : 1u;
++            if (e.users == 0u) {
++                const auto idle = std::chrono::duration_cast<std::chrono::nanoseconds>(now - e.last_use).count();
++                left = (idle >= 0 && static_cast<uint64_t>(idle) < idle_ns) ? idle_ns - static_cast<uint64_t>(idle) : 0u;
++            }
++            if (left == 0u) {
++                nm_air_compiler_destroy(e.compiler);
++                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
++                continue;
++            }
++            if (again == 0u || left < again) again = left;
++            ++i;
++        }
++        if (entries_.empty()) trim_asked_ = false;
++        return again;
++    }
++
++  private:
++    using Clock = std::chrono::steady_clock;
++    struct Entry {
++        uint32_t chip_id;
++        NmAirCompiler *compiler;
++        uint32_t users;
++        Clock::time_point last_use;
++    };
++    OwnedLock lock_;
++    std::vector<Entry> entries_;
++    bool trim_asked_ = false;
++};
++
++} // namespace nm::air
+diff --git a/cpp/air-to-nir/tests/test_air_shared_compile.cpp b/cpp/air-to-nir/tests/test_air_shared_compile.cpp
+new file mode 100644
+index 0000000..6ca7ab8
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_shared_compile.cpp
+@@ -0,0 +1,529 @@
++// SPDX-License-Identifier: MIT
++// nm_air_compile_shared() (nm-par): the threads of a process compile at the same time with one compiler.
++//
++// Built without Mesa, the reader and the back end of the compiler are stand-ins (below). What is tested is everything between
++// the key and the stored entry, on any machine and under the thread and the address checker:
++//   test_air_shared_compile <empty folder>
++// Each case runs in a process of its own: the compiler, the running requests and the counters belong to the process.
++//
++// Built with Mesa (-DNM_AIR_HAS_MESA=1), every function of the given metallibs, compiled by 1, 4 and 8 threads and by three
++// threads that ask for the same function at the same moment, must be what nm_air_compile() makes of it alone:
++//   test_air_shared_compile <metallib>...
++#if defined(NM_AIR_HAS_MESA)
++#include "air_to_nir/air_cache_cabi.h"
++#else
++#define parse_air_bitcode standin_parse_air_bitcode
++#define parse_air_metadata standin_parse_air_metadata
++#define compile_air_entry_to_ir3 standin_compile
++#define nm_air_cache_store standin_cache_store
++#include "../src/air_to_nir_cabi.cpp"
++#undef nm_air_cache_store
++extern "C" NmAirCacheStatus nm_air_cache_store(const char *, const NmAirCacheKey *, const NmAirCompiledShader *);
++#endif
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <random>
++#include <string>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <thread>
++#include <unistd.h>
++#include <vector>
++
++#define CHECK(x)                                                                  \
++    do {                                                                          \
++        if (!(x)) {                                                               \
++            std::fprintf(stderr, "FAIL: %s, line %d: %s\n", __func__, __LINE__, #x); \
++            std::exit(1);                                                         \
++        }                                                                         \
++    } while (0)
++
++namespace {
++
++NmAirSharedStats stats() {
++    NmAirSharedStats s{};
++    nm_air_shared_stats(&s);
++    return s;
++}
++
++void in_threads(unsigned n, const std::function<void(unsigned)> &work) {
++    std::vector<std::thread> threads;
++    for (unsigned i = 0; i < n; ++i) threads.emplace_back(work, i);
++    for (auto &t : threads) t.join();
++}
++
++#if !defined(NM_AIR_HAS_MESA)
++
++// --- the stand-ins ---------------------------------------------------------------------------------------------------------
++// A program is its number, repeated to the wanted size: small ones, large ones (they ask for a place in the back end, as
++// ir3_pipeline.cpp does), ones with large bitcode, and ones the compiler refuses.
++enum : uint32_t { kSmall = 0u, kLarge = 1000u, kLargeBitcode = 2000u, kRefused = 3000u, kPrograms = 4000u };
++uint32_t kind_of(uint32_t id) { return id - id % 1000u; }
++
++std::atomic<uint32_t> gStarted[kPrograms];      // how often the back end was called for a program
++std::atomic<int> gLargeNow{0}, gLargeMost{0};   // large programs that are read or compiled at this moment
++std::function<void(uint32_t)> gWhileCompiling;  // what a case does inside a compile
++std::function<void()> gBeforeStore;             // and before an entry is written
++
++void large_begins() {
++    const int now = gLargeNow.fetch_add(1) + 1;
++    int most = gLargeMost.load();
++    while (now > most && !gLargeMost.compare_exchange_weak(most, now)) {}
++}
++
++// Waits until `there` is true; false after ten seconds, which only a fault can take.
++bool wait_for(const std::function<bool()> &there) {
++    for (int i = 0; i < 20000; ++i) {
++        if (there()) return true;
++        std::this_thread::sleep_for(std::chrono::microseconds(500));
++    }
++    return false;
++}
++
++std::vector<uint8_t> machine_code(uint32_t id) {
++    std::vector<uint8_t> v(64u + id % 192u);
++    for (size_t i = 0; i < v.size(); ++i) v[i] = static_cast<uint8_t>(id * 31u + i * 7u);
++    return v;
++}
++
++} // namespace
++
++namespace nm::air {
++bool standin_parse_air_bitcode(const uint8_t *data, size_t size, AirModule &mod, std::string &) {
++    uint32_t id = 0;
++    std::memcpy(&id, data, sizeof(id));
++    if (size >= kLargeBitcodeBytes) large_begins();   // until the back end has done with it
++    AirEntryPointMeta entry;
++    entry.stage = AirStage::Fragment;
++    entry.func_name = "f" + std::to_string(id);
++    entry.func_val_id = id;
++    mod.entries.push_back(entry);
++    return true;
++}
++bool standin_parse_air_metadata(AirModule &, std::string &) { return true; }
++
++LoweringResult standin_compile(void *, uint32_t chip_id, const AirModule &, const AirEntryPointMeta &entry,
++                               const LoweringOptions &opts, void *) {
++    const uint32_t id = entry.func_val_id;
++    LoweringResult res;
++    gStarted[id].fetch_add(1u);
++    LargeCompilePlace place(opts.large_gate);
++    if (kind_of(id) == kLarge) {
++        if (!place.try_take()) {
++            res.no_place = true;
++            return res;
++        }
++        large_begins();
++    }
++    if (kind_of(id) == kLargeBitcode) CHECK(opts.large_gate == nullptr);   // it has its place and must not ask for another
++    if (gWhileCompiling) gWhileCompiling(id);
++    if (kind_of(id) == kLarge || kind_of(id) == kLargeBitcode) gLargeNow.fetch_sub(1);
++    if (kind_of(id) == kRefused) {
++        res.status = NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
++        res.error_detail = "refused " + std::to_string(id);
++        return res;
++    }
++    res.ir3_bytes = machine_code(id);
++    res.reflection.chip_id = chip_id;
++    res.reflection.binary_bytes = static_cast<uint32_t>(res.ir3_bytes.size());
++    res.reflection.constlen_vec4s = id;
++    NmAirBinding b{};
++    b.metal_index = id;
++    std::snprintf(b.name, sizeof(b.name), "b%u", id);
++    res.meta.bindings.assign(1u + id % 3u, b);
++    res.imm_words.assign(id % 5u, id);
++    return res;
++}
++} // namespace nm::air
++
++extern "C" NmAirCacheStatus standin_cache_store(const char *dir, const NmAirCacheKey *key, const NmAirCompiledShader *shader) {
++    if (gBeforeStore) gBeforeStore();
++    return nm_air_cache_store(dir, key, shader);
++}
++
++namespace {
++constexpr uint32_t kChip = NM_AIR_CHIP_ADRENO_840;
++
++struct Answer {
++    NmAirStatus status = NM_AIR_OK;
++    uint32_t how = 0u;
++    NmAirCompiledShader shader{};
++    ~Answer() { nm_air_shader_free(&shader); }
++};
++
++struct Request {
++    std::vector<uint32_t> words;
++    std::string name;
++    NmAirCompileRequest req{};
++    NmAirCacheKey key{};
++    explicit Request(uint32_t id, uint32_t flags = 0u)
++        : words(kind_of(id) == kLargeBitcode ? nm::air::kLargeBitcodeBytes / 4u : 8u, id), name("f" + std::to_string(id)) {
++        req.bitcode_bytes = reinterpret_cast<const uint8_t *>(words.data());
++        req.bitcode_size = words.size() * 4u;
++        req.function_name = name.c_str();
++        req.flags = flags;
++        CHECK(nm_air_cache_compute_key(kChip, &req, &key) == NM_AIR_OK);
++    }
++    Request(const Request &) = delete;   // req points into words and name
++    Request &operator=(const Request &) = delete;
++    void ask(Answer &a, const char *dir = nullptr) const {
++        a.status = nm_air_compile_shared(kChip, &key, &req, dir, &a.shader, &a.how);
++    }
++};
++
++void check_right(const Answer &a, uint32_t id) {
++    if (kind_of(id) == kRefused) {
++        CHECK(a.status == NM_AIR_ERR_UNSUPPORTED_INTRINSIC && a.shader.ir3_bytes == nullptr);
++        CHECK(a.shader.error_detail_utf8 && a.shader.error_detail_utf8 == "refused " + std::to_string(id));
++        return;
++    }
++    const std::vector<uint8_t> code = machine_code(id);
++    const NmAirReflection &r = a.shader.reflection;
++    CHECK(a.status == NM_AIR_OK && a.shader.ir3_byte_count == code.size());
++    CHECK(std::memcmp(a.shader.ir3_bytes, code.data(), code.size()) == 0);
++    CHECK(r.constlen_vec4s == id && r.binding_count == 1u + id % 3u && r.imm_word_count == id % 5u);
++    for (uint32_t i = 0; i < r.binding_count; ++i) CHECK(r.bindings[i].name == "b" + std::to_string(id));
++    for (uint32_t i = 0; i < r.imm_word_count; ++i) CHECK(r.imm_words[i] == id);
++}
++
++// --- the cases -------------------------------------------------------------------------------------------------------------
++std::string gDir;
++
++// Eight threads want the same program: one compiles it, each gets a result of its own.
++void equal_requests() {
++    gWhileCompiling = [](uint32_t) { CHECK(wait_for([] { return stats().joined == 7u; })); };
++    const Request r(kSmall + 9u);
++    Answer a[8];
++    in_threads(8, [&](unsigned i) { r.ask(a[i]); });
++    unsigned joined = 0;
++    for (const Answer &x : a) {
++        check_right(x, kSmall + 9u);
++        if (x.how & NM_AIR_SHARED_JOINED) ++joined;
++    }
++    CHECK(joined == 7u && gStarted[kSmall + 9u] == 1u);
++    CHECK(stats().programs == 1u && stats().most == 1u);
++    for (int i = 0; i < 8; ++i) {   // no two share memory: change one, the others stay
++        std::memset(a[i].shader.ir3_bytes, 0xee, a[i].shader.ir3_byte_count);
++        a[i].shader.reflection.bindings[0].name[0] = '?';
++        for (int k = i + 1; k < 8; ++k) check_right(a[k], kSmall + 9u);
++    }
++}
++
++// No thread waits for the compile of another program, and the counters say that they overlapped.
++void different_programs() {
++    std::atomic<int> inside{0};
++    gWhileCompiling = [&](uint32_t) {
++        inside.fetch_add(1);
++        CHECK(wait_for([&] { return inside == 4; }));
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    };
++    in_threads(4, [&](unsigned i) {
++        Answer a;
++        Request(kSmall + i).ask(a);
++        check_right(a, kSmall + i);
++    });
++    const NmAirSharedStats s = stats();
++    CHECK(s.programs == 4u && s.most == 4u && s.joined == 0u && s.waited == 0u);
++    CHECK(s.wall_ns >= 20000000u && s.work_ns > s.wall_ns && s.work_ns <= 4u * s.wall_ns);
++}
++
++// Six large programs at once: two are compiled, four wait, and what waits does not count as work.
++void large_programs(uint32_t kind) {
++    std::atomic<int> first{0};
++    gWhileCompiling = [&](uint32_t) {
++        if (first.fetch_add(1) >= 2) return;
++        CHECK(wait_for([] { return stats().waited == 4u; }));
++        std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    };
++    in_threads(6, [&](unsigned i) {
++        Answer a;
++        Request(kind + i).ask(a);
++        check_right(a, kind + i);
++    });
++    const NmAirSharedStats s = stats();
++    CHECK(gLargeMost == 2 && gLargeNow == 0);
++    CHECK(s.programs == 6u && s.waited == 4u && s.most >= 2u && s.most <= 6u);
++    CHECK(s.wall_ns >= 200000000u && s.work_ns < 4u * s.wall_ns);
++}
++void large_in_the_back_end() { large_programs(kLarge); }
++void large_bitcode() { large_programs(kLargeBitcode); }
++
++// An equal request finds the program among the running ones or on the disk, at any moment, also while the entry is written.
++void stored_before_it_leaves() {
++    const std::string dir = gDir + "/store";
++    const Request r(kSmall + 7u);
++    int inside = 0;
++    gBeforeStore = [&] {
++        ++inside;
++        std::thread([&] {
++            Answer late;
++            r.ask(late, dir.c_str());
++            check_right(late, kSmall + 7u);
++            CHECK(late.how == NM_AIR_SHARED_JOINED);
++        }).join();
++    };
++    Answer a;
++    r.ask(a, dir.c_str());
++    check_right(a, kSmall + 7u);
++    CHECK((a.how & NM_AIR_SHARED_STORED) && !(a.how & NM_AIR_SHARED_STORE_FAILED));
++    CHECK(inside == 1 && gStarted[kSmall + 7u] == 1u);
++    Answer kept;
++    CHECK(nm_air_cache_load(dir.c_str(), kChip, &r.key, &kept.shader) == NM_AIR_CACHE_HIT);
++    check_right(kept, kSmall + 7u);
++
++    gBeforeStore = nullptr;   // a folder that cannot be made: the program is there all the same
++    const Request r2(kSmall + 8u);
++    Answer b;
++    r2.ask(b, "/dev/null/store");
++    check_right(b, kSmall + 8u);
++    CHECK((b.how & NM_AIR_SHARED_STORE_FAILED) && !(b.how & NM_AIR_SHARED_STORED));
++}
++
++// What is refused is refused for the threads that joined too, with its text, and is not stored.
++void refused_programs() {
++    const std::string dir = gDir + "/refused";
++    gWhileCompiling = [](uint32_t) { CHECK(wait_for([] { return stats().joined == 3u; })); };
++    const Request r(kRefused + 1u);
++    in_threads(4, [&](unsigned) {
++        Answer a;
++        r.ask(a, dir.c_str());
++        check_right(a, kRefused + 1u);
++        CHECK((a.how & (NM_AIR_SHARED_STORED | NM_AIR_SHARED_STORE_FAILED)) == 0u);
++    });
++    CHECK(gStarted[kRefused + 1u] == 1u);
++    NmAirCompiledShader none{};
++    CHECK(nm_air_cache_load(dir.c_str(), kChip, &r.key, &none) == NM_AIR_CACHE_MISS);
++}
++
++// The key says nothing about a text that is asked for: such requests are not joined and not stored.
++void requests_that_stay_alone() {
++    const std::string dir = gDir + "/alone";
++    std::atomic<int> inside{0};
++    gWhileCompiling = [&](uint32_t) {
++        inside.fetch_add(1);
++        CHECK(wait_for([&] { return inside == 2; }));
++    };
++    const Request r(kSmall + 5u, NM_AIR_FLAG_CAPTURE_NIR);
++    in_threads(2, [&](unsigned) {
++        Answer a;
++        r.ask(a, dir.c_str());
++        check_right(a, kSmall + 5u);
++        CHECK((a.how & ~static_cast<uint32_t>(NM_AIR_SHARED_ASK_TRIM)) == 0u);
++    });
++    CHECK(gStarted[kSmall + 5u] == 2u);
++}
++
++// The compiler goes when nobody has used it for a while, never under a compile, and one caller is asked to see to it.
++void compiler_is_given_back() {
++    uint64_t during = 0;
++    gWhileCompiling = [&](uint32_t) { during = nm_air_shared_compilers_trim(0u); };
++    Answer a[3];
++    Request(kLarge + 1u).ask(a[0]);
++    CHECK(during != 0u && (a[0].how & NM_AIR_SHARED_ASK_TRIM));
++    gWhileCompiling = nullptr;
++    Request(kSmall + 2u).ask(a[1]);
++    CHECK(!(a[1].how & NM_AIR_SHARED_ASK_TRIM));
++    const uint64_t hour = 3600ull * 1000000000ull, left = nm_air_shared_compilers_trim(hour);
++    CHECK(left != 0u && left <= hour);
++    CHECK(nm_air_shared_compilers_trim(0u) == 0u);
++    Request(kSmall + 3u).ask(a[2]);
++    CHECK(a[2].how & NM_AIR_SHARED_ASK_TRIM);
++    check_right(a[0], kLarge + 1u);
++    check_right(a[1], kSmall + 2u);
++    check_right(a[2], kSmall + 3u);
++}
++
++// All of it at once.
++void many_threads() {
++    const std::string dir = gDir + "/many";
++    std::deque<Request> programs;
++    std::vector<uint32_t> ids;
++    for (uint32_t kind : {kSmall, kLarge, kLargeBitcode, kRefused}) {
++        for (uint32_t i = 0; i < (kind == kSmall ? 24u : 6u); ++i) ids.push_back(kind + i);
++    }
++    for (uint32_t id : ids) programs.emplace_back(id);
++    gWhileCompiling = [](uint32_t id) { std::this_thread::sleep_for(std::chrono::microseconds(id % 7u * 100u)); };
++    std::atomic<bool> stop{false};
++    std::thread trimmer([&] {
++        while (!stop) {
++            (void)nm_air_shared_compilers_trim(0u);
++            std::this_thread::yield();
++        }
++    });
++    constexpr unsigned kThreads = 12u, kEach = 150u;
++    in_threads(kThreads, [&](unsigned t) {
++        std::mt19937 random(t);
++        for (unsigned i = 0; i < kEach; ++i) {
++            const size_t n = random() % ids.size();
++            Answer a;
++            programs[n].ask(a, (i % 2u) ? dir.c_str() : nullptr);
++            check_right(a, ids[n]);
++        }
++    });
++    stop = true;
++    trimmer.join();
++    const NmAirSharedStats s = stats();
++    CHECK(gLargeMost <= 2 && gLargeNow == 0);
++    CHECK(s.programs + s.joined == kThreads * kEach && s.most >= 1u && s.most <= kThreads);
++}
++
++bool run(const char *name, void (*test)()) {
++    std::fflush(nullptr);
++    const pid_t child = fork();
++    if (child == 0) {
++        alarm(120);   // a lock-up ends here
++        test();
++        std::exit(0);
++    }
++    int status = 0;
++    (void)waitpid(child, &status, 0);
++    const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
++    if (ok) std::printf("PASS: shared compile, %s\n", name);
++    else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) std::printf("FAIL: shared compile, %s: locked up\n", name);
++    else std::printf("FAIL: shared compile, %s\n", name);
++    return ok;
++}
++#endif
++
++} // namespace
++
++#if !defined(NM_AIR_HAS_MESA)
++int main(int argc, char **argv) {
++    if (argc != 2) {
++        std::fprintf(stderr, "usage: %s <empty folder>\n", argv[0]);
++        return 2;
++    }
++    gDir = argv[1];
++    bool ok = run("equal requests are compiled once", equal_requests);
++    ok = run("different programs overlap", different_programs) && ok;
++    ok = run("two large programs at a time", large_in_the_back_end) && ok;
++    ok = run("large bitcode is not read without a place", large_bitcode) && ok;
++    ok = run("an entry is stored before the request leaves", stored_before_it_leaves) && ok;
++    ok = run("refused programs", refused_programs) && ok;
++    ok = run("requests that stay alone", requests_that_stay_alone) && ok;
++    ok = run("the compiler is given back", compiler_is_given_back) && ok;
++    ok = run("many threads", many_threads) && ok;
++    return ok ? 0 : 1;
++}
++#else
++
++namespace {
++struct Job {
++    const std::vector<uint8_t> *library;
++    std::string name;
++    uint32_t stage;
++    NmAirStatus status = NM_AIR_OK;
++    std::vector<uint8_t> result;
++};
++
++void add(std::vector<uint8_t> &to, const void *p, size_t n) {
++    const auto *b = static_cast<const uint8_t *>(p);
++    if (n != 0u) to.insert(to.end(), b, b + n);
++}
++
++// Machine code, reflection and all its tables, or the reason why there are none.
++std::vector<uint8_t> all_of(const NmAirCompiledShader &s) {
++    std::vector<uint8_t> v;
++    add(v, s.ir3_bytes, s.ir3_byte_count);
++    NmAirReflection r = s.reflection;
++    add(v, r.bindings, r.binding_count * sizeof(*r.bindings));
++    add(v, r.inputs, r.input_count * sizeof(*r.inputs));
++    add(v, r.outputs, r.output_count * sizeof(*r.outputs));
++    add(v, r.func_constants, r.func_constant_count * sizeof(*r.func_constants));
++    add(v, r.ubo_ranges, r.ubo_range_count * sizeof(*r.ubo_ranges));
++    add(v, r.inline_samplers, r.inline_sampler_count * sizeof(*r.inline_samplers));
++    add(v, r.imm_words, r.imm_word_count * sizeof(*r.imm_words));
++    r.bindings = nullptr;
++    r.inputs = r.outputs = nullptr;
++    r.func_constants = nullptr;
++    r.ubo_ranges = nullptr;
++    r.inline_samplers = nullptr;
++    r.imm_words = nullptr;
++    add(v, &r, sizeof(r));
++    if (s.error_detail_utf8) add(v, s.error_detail_utf8, std::strlen(s.error_detail_utf8));
++    return v;
++}
++
++NmAirCompileRequest request(const Job &j) {
++    NmAirCompileRequest r{};
++    r.metallib_bytes = j.library->data();
++    r.metallib_size = j.library->size();
++    r.function_name = j.name.c_str();
++    r.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_SINGLE_SAMPLE;
++    if (j.stage == NM_AIR_STAGE_FRAGMENT) r.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
++    return r;
++}
++
++void check_same(const Job &j, NmAirStatus status, NmAirCompiledShader &s) {
++    const bool same = status == j.status && all_of(s) == j.result;
++    nm_air_shader_free(&s);
++    if (same) return;
++    std::fprintf(stderr, "FAIL: %s is not what one thread makes of it\n", j.name.c_str());
++    std::exit(1);
++}
++
++void ask(const Job &j) {
++    const NmAirCompileRequest r = request(j);
++    NmAirCacheKey key{};
++    CHECK(nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_840, &r, &key) == NM_AIR_OK);
++    NmAirCompiledShader s{};
++    const NmAirStatus status = nm_air_compile_shared(NM_AIR_CHIP_ADRENO_840, &key, &r, nullptr, &s, nullptr);
++    check_same(j, status, s);
++}
++} // namespace
++
++int main(int argc, char **argv) {
++    std::vector<std::vector<uint8_t>> libraries;
++    for (int i = 1; i < argc; ++i) {
++        std::ifstream f(argv[i], std::ios::binary);
++        libraries.emplace_back(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++    }
++    NmAirCompiler *compiler = nullptr;
++    CHECK(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_840, &compiler) == NM_AIR_OK);
++    std::vector<Job> jobs;
++    for (const auto &library : libraries) {
++        NmAirFunctionDesc *functions = nullptr;
++        uint32_t count = 0;
++        CHECK(nm_air_metallib_list_functions(library.data(), library.size(), 0, &functions, &count) == NM_AIR_OK);
++        for (uint32_t i = 0; i < count; ++i) {
++            const uint32_t stage = functions[i].stage;
++            if (functions[i].bitcode_size == 0u ||
++                (stage != NM_AIR_STAGE_VERTEX && stage != NM_AIR_STAGE_FRAGMENT && stage != NM_AIR_STAGE_COMPUTE)) continue;
++            Job j{&library, functions[i].name, stage, NM_AIR_OK, {}};
++            const NmAirCompileRequest r = request(j);
++            NmAirCompiledShader s{};
++            j.status = nm_air_compile(compiler, &r, &s);
++            j.result = all_of(s);
++            nm_air_shader_free(&s);
++            jobs.push_back(std::move(j));
++        }
++        nm_air_metallib_free_functions(functions);
++    }
++    nm_air_compiler_destroy(compiler);
++    CHECK(!jobs.empty());
++    for (unsigned threads : {1u, 4u, 8u}) {
++        std::shuffle(jobs.begin(), jobs.end(), std::mt19937(threads));
++        std::atomic<size_t> next{0};
++        in_threads(threads, [&](unsigned) {
++            for (size_t i; (i = next.fetch_add(1)) < jobs.size();) ask(jobs[i]);
++        });
++        std::printf("PASS: %zu functions, %u threads\n", jobs.size(), threads);
++    }
++    in_threads(3, [&](unsigned) {
++        for (const Job &j : jobs) ask(j);
++    });
++    const NmAirSharedStats s = stats();
++    std::printf("PASS: %zu functions, three equal requests at once; compiled %u, joined %u, at most %u at the same moment\n",
++                jobs.size(), s.programs, s.joined, s.most);
++    return 0;
++}
++#endif
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 96acd78..49cadde 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4100,6 +4100,19 @@ static uint32_t nm_v2_commit_offload_ops(void) {
+     }();
+     return ops;
+ }
++// Shaders are compiled at the same time by all threads that ask, with one compiler for the process (nm_air_compile_shared):
++// no thread waits for another one's compile, equal requests are joined, and at most two programs that need hundreds of
++// megabytes run at once. Off, every compile of a device waits for the one before it, and three asynchronous requests run at
++// a time. Default off until the tablet passes: on with the boot word nm-par=1, or NATIVE_METAL_PAR_COMPILE=1 for one
++// process (=0 wins over the word). Method: UniXNU/NativeMetal pull request 96 (BSD-2-Clause-Patent).
++static bool nm_v2_par_compile_on(void) {
++    static const bool on = []() -> bool {
++        const char *e = getenv("NATIVE_METAL_PAR_COMPILE");
++        if (e && e[0] != '\0') return e[0] == '1';
++        return nm_v2_boot_word_present("nm-par=1");
++    }();
++    return on;
++}
+ __attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
+     if (!nm_v2_nmx_switch_on("NM_A840_COMPOSITOR_VSC", "nm-compositor-vsc=0"))
+         setenv("NM_A840_COMPOSITOR_VSC", "0", 0);
+@@ -7042,6 +7055,34 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+     return 10000ULL * 1000ULL * 1000ULL;
+ }
+ 
++#if NM_V2_HAS_AIR_CACHE
++// nm-par=1, the run's proof (every process that compiles, with the first and every 32nd request and at the end of a burst):
++// most >= 2 says that compiles overlapped; work_ms is what they took one by one, wall_ms the time in which any of them ran.
++static void nm_v2_log_par_compile(void) {
++    NmAirSharedStats c{};
++    nm_air_shared_stats(&c);
++    os_log(nm_v2_os_log(), "nmv2-air-par programs=%u most=%u joined=%u waited=%u work_ms=%llu wall_ms=%llu", c.programs, c.most,
++           c.joined, c.waited, (unsigned long long)(c.work_ns / 1000000ULL), (unsigned long long)(c.wall_ns / 1000000ULL));
++}
++
++// nm-par=1: gives the process's compilers back once they have been idle that long; asks again as long as one is left.
++static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        const uint64_t again = nm_air_shared_compilers_trim(nm_v2_air_compiler_idle_teardown_ns());
++        if (again != 0ULL) {
++            nm_v2_trim_shared_compilers_after(again);
++            return;
++        }
++        malloc_zone_pressure_relief(nullptr, 0);
++        // After the first burst, later only when more ran at once than ever before.
++        static std::atomic<uint32_t> sMostSeen{0};
++        NmAirSharedStats c{};
++        nm_air_shared_stats(&c);
++        if (c.most > sMostSeen.exchange(c.most, std::memory_order_relaxed)) nm_v2_log_par_compile();
++    });
++}
++#endif
++
+ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+     __weak NMV2DeviceState *weakSelf = self;
+@@ -10747,8 +10788,15 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
+ // NS-inspired (ios-on-switch-lmao 32d576be) bounded async shader/PSO compile dispatcher at caller QoS
+ // (capped at USER_INITIATED): caps concurrent background compilations to 3 so cold-start / streaming
+ // compile storms never starve foreground render/dispatch threads or NativeAdrenoMetalV2.submit.
++// With nm-par=1 there is no such cap: the queue runs as many as there are processors at the caller's priority. `block` calls
++// the program's completion handler, and three handlers that each wait for another asynchronous request would hold all three
++// places for ever.
+ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     if (!block) return;
++    if (nm_v2_par_compile_on()) {
++        dispatch_async(nm_v2_async_compile_queue(), block);
++        return;
++    }
+     static dispatch_semaphore_t sCompileSem = nil;
+     static dispatch_once_t sOnce;
+     dispatch_once(&sOnce, ^{
+@@ -10762,6 +10810,14 @@ static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
+     });
+ }
+ 
++// What an asynchronous creation method was given (a descriptor, options, constant values, a name), as it is at the call: Metal
++// lets the program change or reuse the object as soon as the call returns, and the compile comes later. With nm-par=1 only;
++// without it the object itself is read when the compile starts, as before.
++static id nm_v2_async_argument(id argument) {
++    if (!nm_v2_par_compile_on() || ![argument conformsToProtocol:@protocol(NSCopying)]) return argument;
++    return [argument copy];
++}
++
+ static inline uint64_t nm_v2_next_trace_id(void) {
+     static std::atomic<uint64_t> sNextId{1};
+     return sNextId.fetch_add(1, std::memory_order_relaxed);
+@@ -19296,7 +19352,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         bool haveKey = false;
+         bool cacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
++        const bool parCompile = nm_v2_par_compile_on();
++        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || parCompile)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+@@ -19356,6 +19413,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 os_log(nm_v2_os_log(), "nmv2-imm-preamble on=%d (A840; off: nm-imm-preamble=0)",
+                        nm_air_a840_imm_preamble_enabled());
+             }
++            if (parCompile && (q == 1u || (q & 31u) == 0u)) nm_v2_log_par_compile();
+             if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
+                 // iceland NOCACHE: the boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
+                 os_log(nm_v2_os_log(),
+@@ -19384,6 +19442,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 nm_v2_oslog_err("nmv2-air-cache-only MISS fn=%s (refusing cold compile)",
+                                 req.function_name ? req.function_name : "?");
+                 ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
++            } else if (parCompile) {
++                uint32_t how = 0u;
++                ast = nm_air_compile_shared(cacheChipId, haveKey ? &cacheKey : nullptr, &req, cacheDir, &compiled, &how);
++                if (how & NM_AIR_SHARED_STORED) sAirCacheStored.fetch_add(1u, std::memory_order_relaxed);
++                if (how & NM_AIR_SHARED_STORE_FAILED) sAirCacheStoreFailed.fetch_add(1u, std::memory_order_relaxed);
++                if (ast == NM_AIR_OK) {
++                    [st _scheduleDebouncedMallocRelief];
++                }
++                if (how & NM_AIR_SHARED_ASK_TRIM) {
++                    nm_v2_trim_shared_compilers_after(nm_v2_air_compiler_idle_teardown_ns());
++                }
+             } else {
+                 BOOL needArmTeardown = NO;
+                 NMV2_AIR_COMPILER_LOCK(st) {
+@@ -21275,6 +21344,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+ - (void)newFunctionWithName:(NSString *)name
+              constantValues:(MTLFunctionConstantValues *)constantValues
+           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    name = nm_v2_async_argument(name);
++    constantValues = nm_v2_async_argument(constantValues);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = constantValues
+@@ -21308,6 +21379,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+              constantValues:(MTLFunctionConstantValues *)constantValues
+             pipelineLibrary:(id)pipelineLibrary
+           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    name = nm_v2_async_argument(name);
++    constantValues = nm_v2_async_argument(constantValues);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = [self newFunctionWithName:name
+@@ -21357,6 +21430,7 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+ }
+ - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
+                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
+@@ -39159,6 +39233,8 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+ - (void)newLibraryWithSource:(NSString *)source
+                      options:(MTLCompileOptions *)options
+            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
++    options = nm_v2_async_argument(options);
++    source = nm_v2_async_argument(source);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+@@ -39636,6 +39712,7 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
+ 
+ - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+@@ -39904,6 +39981,7 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
+ 
+ - (void)newLibraryWithDescriptor:(id)descriptor
+                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
+@@ -40378,6 +40456,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ 
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
+@@ -40388,6 +40467,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                                       options:(MTLPipelineOption)options
+                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLComputePipelineReflection *refl = nil;
+@@ -41532,6 +41612,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ 
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+@@ -41542,6 +41623,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                      options:(MTLPipelineOption)options
+                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
++    descriptor = nm_v2_async_argument(descriptor);
+     nm_v2_dispatch_async_compile(^{
+         NSError *err = nil;
+         MTLRenderPipelineReflection *refl = nil;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index e504695..869bf31 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -44,6 +44,7 @@
+ #include <ctime>
+ #include <algorithm>
+ #include <atomic>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -2011,6 +2012,61 @@ static void test_async_compile_runs_at_caller_qos(id<MTLDevice> dev) {
+     printf("PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED\n");
+ }
+ 
++// The asynchronous creation methods with nm-par on (here NATIVE_METAL_PAR_COMPILE=1 for the process). What they were given is
++// read at the call, so the program may change it at once. And a completion handler may wait for another asynchronous request,
++// also when more handlers do so than the three that run at a time without the word: they would wait for each other for ever.
++static void test_async_compile_in_parallel(id<MTLDevice> dev) {
++    const char *par = getenv("NATIVE_METAL_PAR_COMPILE");
++    if (!par || par[0] != '1') {
++        printf("PASS: asynchronous creation with nm-par (off here: as before, nothing checked)\n");
++        return;
++    }
++    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"first"], 6);
++    MTLFunctionConstantValues *noValues = nil;
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    const auto inTime = [](dispatch_semaphore_t s) {
++        return dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20ULL * NSEC_PER_SEC))) == 0;
++    };
++    for (int i = 0; i < 200; ++i) {
++        __block id<MTLFunction> byDescriptor = nil, byName = nil;
++        MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
++        d.name = @"first";
++        [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction> f, NSError *) {
++            byDescriptor = f;
++            dispatch_semaphore_signal(done);
++        }];
++        d.name = @"second";   // there is no such function
++        assert(inTime(done));
++        NSMutableString *name = [NSMutableString stringWithString:@"first"];
++        [lib newFunctionWithName:name constantValues:noValues completionHandler:^(id<MTLFunction> f, NSError *) {
++            byName = f;
++            dispatch_semaphore_signal(done);
++        }];
++        [name setString:@"second"];
++        assert(inTime(done));
++        assert(byDescriptor != nil && byName != nil);
++    }
++    constexpr int kHandlers = 4;
++    auto inside = std::make_shared<std::atomic<int>>(0);
++    auto answered = std::make_shared<std::atomic<int>>(0);
++    MTLFunctionDescriptor *d = [MTLFunctionDescriptor functionDescriptor];
++    d.name = @"first";
++    for (int i = 0; i < kHandlers; ++i) {
++        [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction>, NSError *) {
++            inside->fetch_add(1);
++            for (int k = 0; k < 2000 && inside->load() < kHandlers; ++k) usleep(5000);   // until all are in their handlers
++            dispatch_semaphore_t inner = dispatch_semaphore_create(0);
++            [lib newFunctionWithDescriptor:d completionHandler:^(id<MTLFunction>, NSError *) { dispatch_semaphore_signal(inner); }];
++            if (inTime(inner)) answered->fetch_add(1);
++            dispatch_semaphore_signal(done);
++        }];
++    }
++    for (int i = 0; i < kHandlers; ++i) assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60ULL * NSEC_PER_SEC))) == 0);
++    assert(inside->load() == kHandlers && answered->load() == kHandlers);
++    printf("PASS: asynchronous creation with nm-par: arguments are read at the call, %d handlers wait for requests of their own\n",
++           kHandlers);
++}
++
+ 
+ // A device whose submit, completion and handler work runs on real-time executor threads, as in WindowServer.
+ static id<MTLDevice> realtime_executor_device(void) {
+@@ -6086,6 +6142,7 @@ int main() {
+         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
+         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
+         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
++        NMV2_RUN_TEST(test_async_compile_in_parallel, dev);
+         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
+         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
+         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);

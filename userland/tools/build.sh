@@ -33,6 +33,10 @@ tool iceland-audio-probe "CoreAudio CoreFoundation" "-std=c11 -O2" "$here/icelan
 # bundle on the project machine lists the CDHash, as for every tool here.
 tool iceland-audio-rec "AudioToolbox CoreAudio CoreFoundation" "-std=c11 -O2 -sectcreate __TEXT __info_plist $here/iceland-audio-rec-Info.plist" "$here/iceland-audio-rec.c"
 
-# Ours (MESAGPUINT tpack1): cold vkCreateDevice timer for the Turnip builtin-pack A/B; dlopens the ICD
-# named on its command line (packed vs JIT-control dylib) and prints TU-TIME create_ms. Public SDK only.
-tool tu-create-timing "" "-std=c11 -O2" "$here/tu-create-timing.c"
+# Ours: asks the kernel for placements (mach_vm_allocate / map / remap, mmap, MAP_JIT, dlopen) and checks that each is on
+# 16 KiB, and prints the executable's and dyld's slides (kernel branch m16-1, word icevm16; runs/m16/REPORT.txt). Its
+# entitlement (com.apple.security.cs.allow-jit) is for the MAP_JIT class alone.
+tool iceland-vm16 "" "-std=c11 -O2" "$here/iceland-vm16.c"
+
+# Track B5: live AGXAccelerator OpenGL window-surface + broker verification probe.
+tool iceland-agx-gl-probe "IOKit CoreFoundation" "-std=c11 -O2 -Wextra" "$here/iceland-agx-gl-probe.c"

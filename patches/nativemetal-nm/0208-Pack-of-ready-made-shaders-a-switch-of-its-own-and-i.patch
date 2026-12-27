@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:52:31 +0200
+Subject: [PATCH 208/211] Pack of ready-made shaders: a switch of its own, and
+ it is asked first (nm-pack, default off)
+
+The driver could read a pack of store entries in its bundle
+(Contents/Resources/air-cache.nmpack), but nm-disk-cache=0 switched it off
+together with the writable store, no line said whether one was found, and it
+was asked only after the store.
+
+With the word on the pack is used by every process, with nm-disk-cache=0 too
+and in sandboxes that may keep nothing. Order: pack, own store, the window
+system's store, seed folder, compile. A look into the pack is a search in its
+index in memory, and what it has needs no file in the store.
+
+A pack of another driver version or for another chip is never used: the key of
+a program contains both, and every entry is checked by itself for version,
+chip, key and checksum, as before.
+
+Proof line, once in every process that compiles: "nmv2-seed-pack fits
+programs=N bytes=N rev=<build tag>"; or "is for another driver version or
+chip", "is not there", "cannot be read". How many shaders came from it is
+pack= in nmv2-air-cache.
+
+Checked on a PC with the two functions taken out of the source and real packs:
+11 cases of word, environment, store switch and pack. The pack itself:
+tests/test_air_pack.py (next commit).
+
+On: boot word nm-pack=1, or NATIVE_METAL_SEED_PACK=1 for one process. Off:
+no word, or NATIVE_METAL_SEED_PACK=0; then a pack in the bundle is not opened
+and no line is written. A file named by NATIVE_METAL_SEED_CACHE_PACK for one
+process works as before.
+---
+ .../NativeAdrenoMetalV2.mm                    | 71 ++++++++++++-------
+ 1 file changed, 44 insertions(+), 27 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 770ad22..959d8fc 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4100,6 +4100,19 @@ static uint32_t nm_v2_commit_offload_ops(void) {
+     }();
+     return ops;
+ }
++// The read-only pack of ready-made shaders in the bundle (Contents/Resources/air-cache.nmpack, made with
++// cpp/air-to-nir/tools/pack_air_cache.py). It has a switch of its own: it works with nm-disk-cache=0 too, and in the sandboxes
++// that may keep nothing. Each program in it is checked against the driver version, the chip and its checksum before it is
++// used. Default off until the tablet passes: on with the boot word nm-pack=1, or NATIVE_METAL_SEED_PACK=1 for one process
++// (=0 wins over the word).
++static bool nm_v2_seed_pack_on(void) {
++    static const bool on = []() -> bool {
++        const char *e = getenv("NATIVE_METAL_SEED_PACK");
++        if (e && e[0] != '\0') return e[0] == '1';
++        return nm_v2_boot_word_present("nm-pack=1");
++    }();
++    return on;
++}
+ // Shaders are compiled at the same time by all threads that ask, with one compiler for the process (nm_air_compile_shared):
+ // no thread waits for another one's compile, equal requests are joined, and at most two programs that need hundreds of
+ // megabytes run at once. Off, every compile of a device waits for the one before it, and three asynchronous requests run at
+@@ -18918,21 +18931,19 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+ 
+ // Single-file read-only NMAIRPK1 seed pack shipped in NMAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack
+ // (or optional NATIVE_METAL_SEED_CACHE_PACK override). Shared read-only mmap across all sandboxed processes.
+-static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
++static const char *nm_v2_bundle_air_seed_pack_path(uint32_t chipId, BOOL *outAllowMmap) {
+     static char sPackPath[1024] = {0};
+     static BOOL sPackEnabled = NO;
+     static BOOL sPackAllowMmap = NO;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        if (nm_v2_disk_cache_disabled()) {
+-            return;
+-        }
+         NSString *path = nil;
+         BOOL isBundlePack = NO;
+         const char *packEnv = getenv("NATIVE_METAL_SEED_CACHE_PACK");
+         if (packEnv && packEnv[0] != '\0') {
+-            path = [NSString stringWithUTF8String:packEnv];
+-        } else {
++            // A file named for one process goes with the disk caches, as before.
++            if (nm_v2_seed_pack_on() || !nm_v2_disk_cache_disabled()) path = [NSString stringWithUTF8String:packEnv];
++        } else if (nm_v2_seed_pack_on()) {
+             NSBundle *bundle = [NSBundle bundleForClass:[NMV2Function class]];
+             NSString *resPath = bundle ? bundle.resourcePath : nil;
+             if (resPath && resPath.length > 0) {
+@@ -18940,19 +18951,24 @@ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
+                 isBundlePack = YES;
+             }
+         }
+-        if (!path || path.length == 0) return;
+-        const char *utf8 = path.fileSystemRepresentation;
+-        if (!utf8 || utf8[0] == '\0') return;
+-        const size_t len = strlen(utf8);
+-        if (len >= sizeof(sPackPath)) return;
+-        BOOL isDir = NO;
+-        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+-            return;
++        const char *utf8 = path.length > 0 ? path.fileSystemRepresentation : nullptr;
++        const size_t len = utf8 ? strlen(utf8) : 0u;
++        NmAirPackInfo info{};
++        NmAirCacheStatus st = NM_AIR_CACHE_MISS;
++        if (len > 0u && len < sizeof(sPackPath)) st = nm_air_cache_pack_info(utf8, chipId, isBundlePack ? 1 : 0, &info);
++        // One for another version is asked too: its keys are others, so nothing in it is ever found.
++        if (st == NM_AIR_CACHE_HIT || st == NM_AIR_CACHE_ERR_MISMATCH) {
++            memcpy(sPackPath, utf8, len + 1u);
++            sPackAllowMmap = isBundlePack;
++            sPackEnabled = YES;
++        }
++        if (nm_v2_seed_pack_on()) {   // the run's proof, once in every process that compiles
++            const char *tag = strstr(info.revision, "+iceland-");
++            os_log(nm_v2_os_log(), "nmv2-seed-pack %{public}s programs=%u bytes=%llu rev=%{public}s",
++                   st == NM_AIR_CACHE_HIT ? "fits" : st == NM_AIR_CACHE_ERR_MISMATCH ? "is for another driver version or chip"
++                                                   : st == NM_AIR_CACHE_MISS ? "is not there" : "cannot be read",
++                   info.programs, (unsigned long long)info.bytes, tag ? tag + 9 : "none");
+         }
+-        if (access(utf8, R_OK) != 0) return;
+-        memcpy(sPackPath, utf8, len + 1u);
+-        sPackAllowMmap = isBundlePack;
+-        sPackEnabled = YES;
+     });
+     if (outAllowMmap) *outAllowMmap = sPackAllowMmap;
+     return sPackEnabled ? sPackPath : nullptr;
+@@ -19337,7 +19353,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         const char *cacheDir = nm_v2_air_cache_dir();
+         const char *sysCacheDir = nm_v2_system_air_cache_dir();
+         BOOL seedPackAllowMmap = NO;
+-        const char *seedPack = nm_v2_bundle_air_seed_pack_path(&seedPackAllowMmap);
++        const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
++        const char *seedPack = nm_v2_bundle_air_seed_pack_path(cacheChipId, &seedPackAllowMmap);
+         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
+         const bool captureDebug =
+             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
+@@ -19351,26 +19368,26 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         NmAirCacheKey cacheKey{};
+         bool haveKey = false;
+         bool cacheHit = false;
+-        const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+         const bool parCompile = nm_v2_par_compile_on();
+         if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || parCompile)) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+         }
+-        if (haveKey && cacheDir) {
+-            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
++        // The pack first: a look into its index in memory, and what it has needs no entry of its own in the store.
++        if (haveKey && seedPack) {
++            if (nm_air_cache_load_pack_ex(seedPack, cacheChipId, &cacheKey,
++                                          seedPackAllowMmap ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+-                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++                sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
+             }
+         }
+-        if (!cacheHit && haveKey && seedPack) {
+-            if (nm_air_cache_load_pack_ex(seedPack, cacheChipId, &cacheKey,
+-                                          seedPackAllowMmap ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
++        if (!cacheHit && haveKey && cacheDir) {
++            if (nm_air_cache_load(cacheDir, cacheChipId, &cacheKey, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+                 cacheHit = true;
+-                sAirCachePackHits.fetch_add(1u, std::memory_order_relaxed);
++                sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
+             }
+         }
+         if (!cacheHit && haveKey && sysCacheDir && (!cacheDir || strcmp(sysCacheDir, cacheDir) != 0)) {

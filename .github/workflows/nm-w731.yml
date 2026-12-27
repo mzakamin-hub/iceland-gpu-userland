@@ -1,0 +1,141 @@
+name: NativeMetal Wave 7.31 A840 (opd2515, RT + SIMD8x8 + BinaryArchive + OpenCL/GL)
+
+# Wave 7.31 Group 4 prep: builds and tests GuangYiDing/NativeMetal opd2515 (5b5e2af214cdce7d382ed4331344dbbbca9658a6)
+# for OnePlus Pad 4 (Adreno 840 / a8xx_gen2, macOS 27.0, arm64e, 4 KiB ad-hoc signature).
+# Includes: Adreno 840 profile + a8xx_gen2 emitter, simdgroup_matrix_8x8 + virtual SIMD32 compute,
+# Metal Ray Tracing (NATIVE_METAL_RAYTRACING=1), MTLBinaryArchive, MTLIOCommandQueue, 2-plane YCbCr CSC,
+# OpenGL/OpenCL fixes, and all 14 Mesa ir3 patches (0003..0016) on pinned Mesa 1b7dfc3d.
+
+on:
+  push:
+    branches:
+      - 'prep/wave731-*'
+    paths:
+      - '.github/workflows/nm-w731.yml'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nm-w731-${{ github.ref_name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NM_REPO: https://github.com/GuangYiDing/NativeMetal.git
+  NM_COMMIT: 5b5e2af214cdce7d382ed4331344dbbbca9658a6
+  TARGET: arm64e-apple-macos27.0
+
+jobs:
+  build:
+    name: NativeMetal Wave 7.31 (A840 bundle + host/ObjC/RT tests)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Fetch pinned GuangYiDing/NativeMetal (opd2515 @ 5b5e2af2)
+        run: |
+          set -euo pipefail
+          git init -q nm
+          git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT"
+          git -C nm checkout -q FETCH_HEAD
+          [ "$(git -C nm rev-parse HEAD)" = "$NM_COMMIT" ]
+          # macos-26 runner ships Xcode 26.6 / MacOSX26.5.sdk which supports -target arm64e-apple-macos27.0 + IOGPU.tbd
+          sed -i '' 's/\[ "${v%%.\*}" -ge 27 \]/[ "${v%%.*}" -ge 26 ]/' nm/tools/build-bundle
+          python3 nm/tools/verify_mesa_pin.py
+          git -C nm log --oneline -5
+
+      - name: Cache build-bundle downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nm-downloads
+          key: nm-w731-dl-v1
+
+      - name: Build NMAdrenoMetal.bundle (arm64e, macOS 27.0, 4 KiB ad-hoc signed)
+        env:
+          NM_ALLOW_DIRTY: '1'
+          NM_DOWNLOADS: ${{ runner.temp }}/nm-downloads
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          bash nm/tools/build-bundle "$OUT"
+          echo "=== build.txt ==="
+          cat "$OUT/build.txt"
+          ls -lh "$OUT/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
+
+      - name: Package NMAdrenoMetal.bundle + nm-glcheck + signature record
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w731"
+          mkdir -p "$ART/tools"
+
+          if xcrun --sdk macosx clang -target "$TARGET" -isysroot "$SDK_PATH" -O2 -Wall -Wextra \
+               -framework OpenGL -framework OpenCL -framework AppKit -framework CoreVideo -framework IOSurface -framework QuartzCore -framework Foundation \
+               nm/tools/nm-glcheck/glcheck_main.c nm/tools/nm-glcheck/glcheck_gl.c \
+               nm/tools/nm-glcheck/glcheck_cl.c nm/tools/nm-glcheck/glcheck_window.m \
+               -o "$ART/tools/nm-glcheck" 2>"$ART/nm-glcheck-build.log"; then
+            codesign --force --sign - --pagesize 4096 --identifier org.iceland.nm-glcheck "$ART/tools/nm-glcheck"
+            echo "nm-glcheck built and signed (4 KiB)"
+          else
+            echo "::warning::nm-glcheck did not compile (see nm-glcheck-build.log)"
+            tail -n 20 "$ART/nm-glcheck-build.log" || true
+          fi
+
+          tar -czf "$ART/NMAdrenoMetal.bundle.tar.gz" -C "$OUT" NMAdrenoMetal.bundle
+          cp "$OUT/build.txt" "$OUT/build-tag.txt" "$OUT/link.map" "$ART/"
+          cp "$OUT/logs/pac.log" "$OUT/logs/libraries.txt" "$OUT/logs/version.txt" "$ART/"
+          bash scripts/capture-signature.sh "$OUT/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal" "$ART"
+          shasum -a 256 "$ART/NMAdrenoMetal.bundle.tar.gz" > "$ART/NMAdrenoMetal.bundle.tar.gz.sha256"
+          cat "$ART/build.txt"
+
+      - name: Run Rust workspace + Schema + ObjC A740/A840 runtime & AIR tests
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w731"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+
+          echo "=== 1. verify_schemas.py (C++ + Rust) ==="
+          CXX="clang++" python3 nm/tools/verify_schemas.py | tee "$ART/test-schemas.txt"
+
+          echo "=== 2. Rust native-metal-v2-ffi A840 host-mock tests ==="
+          NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840 | tee "$ART/test-rust-a840.txt"
+
+          echo "=== 3. ObjC runtime tests (with AIR compiler, mock a740 + a840) ==="
+          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build" | tee "$ART/test-objc-a840.txt"
+
+          echo "=== 4. A8XX emitter ASan/UBSan tests (with -ffp-contract=off) ==="
+          printf '#!/bin/bash\nexec clang++ -ffp-contract=off "$@"\n' > "$RUNNER_TEMP/cxx-nofma"
+          chmod +x "$RUNNER_TEMP/cxx-nofma"
+          CXX="$RUNNER_TEMP/cxx-nofma" python3 nm/tools/run_a8xx_tests.py | tee "$ART/test-a8xx-asan.txt"
+
+      - name: Upload Wave 7.31 NativeMetal A840 artifact
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nm-w731-a840-bundle
+          path: artifacts/nm-w731
+          retention-days: 14
+          if-no-files-found: warn

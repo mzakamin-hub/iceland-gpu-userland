@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:12:44 +0200
+Subject: [PATCH 202/211] P123-28: the line about a long function name comes
+ when the function is compiled
+
+nmv2-longname was written when a library with such a name was read. That is
+before the program asks for the function and before the compiler has seen
+it, so the line was there also when the compiler then refused the function
+and the picture was not drawn. As the proof of a test it said too little.
+
+It is written after a successful compile now (from the disk cache too): the
+library was read, the function was found by its whole name and compiled.
+Still once in a process, for the first name over 255 bytes:
+"nmv2-longname a function with a name of N bytes is compiled: ...". A
+refused function still gives "AIR compile failed fn=...".
+
+Checked on a PC with the three places cut out of the source: a refused
+function gave the line before and gives none now; a compiled one gives it
+once. The ObjC runtime test, with the AIR compiler linked, asks for a
+pipeline from a 287-byte function that cannot be compiled and expects no
+such line.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm          | 9 +++++----
+ objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm | 3 +++
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ec2d0b2..9484c29 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1958,14 +1958,15 @@ static void nm_v2_note_missing_function(NSString *name, NSUInteger functionsInLi
+            (unsigned long)name.length, (unsigned long)functionsInLibrary, shown);
+ }
+ 
+-// Once a process: a library holds a function whose name is longer than the 255 bytes the table kept before.
++// Once a process: a function whose name is longer than the 255 bytes the table kept before was found by that name and is
++// compiled. Not said when its library is read: the line would then be there although the compiler refused the function.
+ [[maybe_unused]] static void nm_v2_note_long_function_name(const char *name) {
+     static std::atomic<bool> sNoted{false};
+-    const size_t bytes = strlen(name);
++    const size_t bytes = name ? strlen(name) : 0u;
+     if (bytes <= 255u || sNoted.exchange(true, std::memory_order_relaxed)) return;
+     char shown[96];
+     snprintf(shown, sizeof(shown), "%s", name);
+-    os_log(nm_v2_os_log(), "nmv2-longname a function name of %zu bytes is kept whole: %{public}s", bytes, shown);
++    os_log(nm_v2_os_log(), "nmv2-longname a function with a name of %zu bytes is compiled: %{public}s", bytes, shown);
+ }
+ 
+ // Marks a Metal entry point the driver does not implement or only partly honours: the first call per
+@@ -19478,6 +19479,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, detail);
+             return NO;
+         }
++        nm_v2_note_long_function_name(fn->_name.UTF8String);
+ 
+         if (fn->_hasAirCompiled) {
+             if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
+@@ -37964,7 +37966,6 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+     for (uint32_t i = 0; i < count; ++i) {
+         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+         if (!fnName || fnName.length == 0) continue;
+-        nm_v2_note_long_function_name(funcs[i].name);
+         NMV2Function *fn = [[NMV2Function alloc] init];
+         fn->_device = (id<MTLDevice>)self;
+         fn->_name = fnName;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 7522a7d..e504695 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -1287,6 +1287,9 @@ static void test_unknown_and_long_function_names(id<MTLDevice> dev) {
+     assert([ciLib.functionNames isEqualToArray:@[fused]]);
+     id<MTLFunction> fn = [ciLib newFunctionWithName:fused];
+     assert(fn != nil && [fn.name isEqualToString:fused] && fn.functionType == MTLFunctionTypeKernel);
++    // The compiler refuses this bitcode. The line about a long name tells of a compiled function, so it stays away.
++    assert([dev newComputePipelineStateWithFunction:fn error:&err] == nil && err != nil);
++    if (canReadLog) assert(nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-longname") == 0u);
+ #endif
+     printf("PASS: an unknown function name is nil and named once in the log%s\n",
+            canReadLog ? "" : " (log not readable here)");

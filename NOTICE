@@ -1,0 +1,525 @@
+NOTICE for the NativeMetal-derived material in this repository
+
+Scope: the patch series under patches/nativemetal-nm/ and patches/mesa-iceland-nm/, and the files the `nm` job of
+.github/workflows/nm.yml builds from them (NMAdrenoMetal.bundle and its link record). The rest of this
+repository is not covered by this notice. The basis for each licence statement below is recorded in
+LICENSE-BASIS.md.
+
+1. UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal), commit
+   e6fc48081f8ccf01c17d11fe4aabb98128549158 (since 8 Dec 2026; before, f884d7ea60213e366d6b3da4d3427ac151b41ad2),
+   fetched by the job at build time and changed by the
+   patch series patches/nativemetal-nm/.
+   Copyright (c) UniXNU/NativeMetal contributors. MIT licence (text below).
+
+2. UniXNU-Elden (https://github.com/Thxsry/unixnu-elden), commit
+   f1609a8417ad34aabbedb9244040832be232663d: the Adreno 830 (gen8) delta of
+   gpu-metal/native-metal-a830/ (patch 0001: a8xx register headers, Mesa patches 0003-0004,
+   air-to-nir A830 support, pm4-a830 descriptors / emitter / tests, chip profile) and Adreno 830
+   facts cited from drivers/adreno830/ (MIT files only).
+   Copyright (c) UniXNU-Elden contributors (LICENSES/MIT.txt there: "NativeAdreno contributors").
+   MIT licence (text below).
+
+3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), branch main at commit
+   becd7d175819317c499b75eaa742529b4fb7a092 (27.0-devel, 9 Dec 2026; patch 0059), fetched by the job at build
+   time. Since patch 0059 the `nm` job applies no patches/mesa-iceland-nm series: that series (103 patches on
+   staging/26.3 64d51cb791a6, result tree e4b224fa378a7fa103e9e35308462ae13344e999, formerly named
+   "mesa-iceland-nm 8f28923772f1" in NativeMetal's revision strings) is retained in this repository unapplied
+   by this job; the gen8/ir3 fixes it carried are merged upstream in the new base (!46598, !47203, !47044,
+   !46978 merged; !47215 open at pin time and not included). The job then applies NativeMetal's own Mesa
+   patches (its patches/0003-0005, refreshed for this base in 0059). The series' credits below describe the
+   retained series:
+   - 100 patches are changes from Mesa's own main branch and merge requests (freedreno, ir3, Turnip, NIR,
+     the Vulkan runtime), each carried under its Mesa author's own name, address and date (the patch's
+     From: and Date: lines, as in the source commit) with its source in the patch message; ten of them
+     differ from their source (backports) and say so in the message.
+     Copyright (c) their respective authors, the Mesa contributors.
+   - 2 patches (0076, 0077: freedreno A8XX, wait for the ZPASS_DONE sample count writes; an RB_DONE_TS
+     event after each draw) come from the Armada distribution
+     (https://github.com/armada-os/armada, pull request 894, packages/mesa/patches/0016 and 0017).
+     Copyright the Armada contributors. Armada's LICENSE.md licenses its modifications to bundled
+     software under the terms of the software modified; these modify Mesa's freedreno driver (MIT).
+     They are carried under Armada's own author line.
+   - 1 patch (0103) adds SERIES.md, this project's list of the series and of every source.
+   Patch 0014 of patches/nativemetal-nm/ carries register headers generated from that tree's freedreno
+   register database, and four files of the database itself. Patches 0015-0019 there follow what Mesa's
+   ir3 compiler and its Turnip driver do on gen8 (the occlusion query barrier and RB_DONE wait, the
+   cache clean before a CP read, the const-file trim, the branch-stack limit); they name the Mesa
+   function or file in comments and copy no Mesa text.
+   Mesa's freedreno code and register database are MIT-licensed by their respective copyright
+   holders (text below; Mesa's form of the notice adds "(including the next paragraph)" to the
+   condition and is carried unchanged in the Mesa files themselves).
+
+4. ios-on-switch-lmao (https://github.com/brunostjohn/ios-on-switch-lmao), commit 2f29f78ff:
+   drivers/TegraGM20BMetal/word_wait.h, which NativeMetal's ChangeWord (RealtimeExecutor wait, in
+   objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm of item 1) is adapted from. That file carries
+   "SPDX-License-Identifier: MIT"; it is used here under the MIT licence (text below).
+   Copyright (C) 2026 Bruno St John.
+
+5. breezeczz/NativeMetal (https://github.com/breezeczz/NativeMetal), main at f0899a2: the
+   air.sincos / sinpi / cospi / tanpi / modf lowering in cpp/air-to-nir/src/air_to_nir.cpp
+   (patch 0013 until 7 Dec 2026, unchanged, under its author's own From: and Date: lines; since 8 Dec 2026
+   the same lowering is in item 1's base, upstream bd92010, and the series no longer carries 0013). The file carries
+   "SPDX-License-Identifier: MIT".
+   Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+
+6. UniXNU/NativeMetal pull request 69 (https://github.com/UniXNU/NativeMetal/pull/69, merged as 47bc915 and
+   part of item 1's base since 8 Dec 2026), branch
+   pr/a750-opts-and-fixes at commit bd92010, by breezecz: the "FastSync" barrier of
+   cpp/pm4-a740/src/ib_writer.cpp and include/pm4_a740/ib_writer.hpp (per-domain dirty tracking, cleans
+   and invalidates behind one wait), written there for the Adreno 750. Patch 0025 ports it to the
+   Adreno 840; it is this project's port, not that commit, and names its origin in its message and in
+   the code. Both files carry "SPDX-License-Identifier: MIT". Patch 0046 makes the port the A840
+   default, as upstream runs pull request 69 since its merge (47bc915, 7 Dec 2026); it adds no text of it.
+   Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+   Patches 0024 and 0025 also follow Mesa's Turnip driver (item 3; tu_autotune.cc, Mesa merge requests
+   12128 by Danylo Piliaiev and 37802 by Dhruv Mark Collins: a render pass with fewer than 5 draws stays
+   on sysmem; tu_cmd_buffer.cc tu6_emit_flushes: the order of the cache events); they name the Mesa
+   file in comments and copy no Mesa text.
+
+7. Patches 0026 and 0027 (UBWC colour render targets on the Adreno 840; UBWC colour passes in sysmem)
+   carry no third-party text. Their sources, each named in the patch message and in the code:
+   - Mesa (item 3): src/freedreno/fdl/fd6_layout.c (one UBWC layout for a6xx..a8xx) and fd6_view.cc
+     (fdl6_view_init, the A8XX texture descriptor's flag-buffer fields). MIT.
+   - NativeMetal itself (item 1): the UBWC route of its A7XX chips, and its Adreno 750 pass rule
+     (commit 795f122 by huanmeng, merged with pull request 64), which patch 0027 follows for the
+     Adreno 840. MIT.
+   - UniXNU-caihong (https://github.com/breezeczz/UniXNU-caihong, BSD-2-Clause-Patent;
+     drivers/PadNativeMetal carries NativeMetal's SPDX MIT lines) was read as a second example of the
+     same two choices on an Adreno 750. Nothing of it is carried.
+   - The Adreno 840's UBWC mode (UBWC 6.0, highest bank bit 16, for the SM8850) is a fact read from the
+     Linux kernel (drivers/soc/qcom/ubwc_config.c, drivers/gpu/drm/msm/adreno/a8xx_gpu.c). No kernel
+     code is carried, and the patches send none of these values: the GPU's mode registers are the
+     kernel's.
+
+8. Patch 0028 (hardware LRZ in sysmem depth passes on the Adreno 840) carries no third-party text. Its
+   sources, each named in the patch message and in the code:
+   - NativeMetal itself (item 1): its "Sysmem Hardware LRZ" route for the A7XX chips (commit c2df896 by
+     breezecz), which the patch opens for the Adreno 840 unchanged. MIT.
+   - Mesa (item 3): src/freedreno/fdl/freedreno_lrz_layout.h (fdl6_lrz_layout_init and
+     fdl6_lrz_get_fc_size for A8XX; merge request 45918, commits bd817119b8a3 and 6837664cd9ad),
+     src/freedreno/common/freedreno_lrz.h (the size of fd_lrzfc_layout for A8XX),
+     src/freedreno/common/freedreno_devices.py (three slices on the Adreno 840) and
+     src/freedreno/vulkan/tu_lrz.cc (GRAS_LRZ_BUFFER_SLICE_PITCH; merge request 46456, commit
+     3093e6d9f9ff). The patch computes the same values and names the files in comments. MIT.
+   - UniXNU-caihong (item 7) was read as a second example of LRZ on this route, on an Adreno 750.
+     Nothing of it is carried.
+
+9. Patch 0029 (the idle BO pools given back on memory pressure are counted and can be switched off)
+   carries no third-party text. NativeMetal (item 1) already empties its pools on libdispatch's
+   memory-pressure source; the patch adds a counter and an off switch around that handler. The same
+   method in Mesa's Turnip driver for Darwin is UniXNU/UniXNU (https://github.com/UniXNU/UniXNU,
+   BSD-2-Clause-Patent) commits caffd5d and b624df5 by bluseliu50, in
+   patches/mesa/turnip-darwin-kmd.patch (the file src/freedreno/vulkan/tu_knl_darwin.cc, which carries
+   "SPDX-License-Identifier: MIT"): they were read as the reference for the behaviour and are named in
+   the patch message and in the code. Nothing of them is carried.
+
+10. Patch 0030 (sysmem clears cover the render area on the Adreno 840) carries no third-party text.
+    It follows Mesa's Turnip driver (item 3): src/freedreno/vulkan/tu_clear_blit.cc,
+    clear_sysmem_attachment, whose clear coordinates are the render area. MIT. NativeMetal itself
+    (item 1; cpp/pm4-a740/src/sysmem_3d.cpp) and UniXNU-caihong (item 7; drivers/PadNativeMetal) clear
+    the whole attachment and were read as the code being changed and a second example. Nothing of
+    them is carried beyond the NativeMetal lines the patch changes.
+
+11. Patch 0031 (the boot word nm-disk-cache=0 turns the disk shader caches off in every process)
+    carries no third-party text. It reads the boot line as patch 0029 does and switches NativeMetal's
+    own disk-cache off path (item 1) for every process.
+
+12. Patch 0032 (the build tag ends the AIR compiler revision) and scripts/nm-build-tag.py carry no
+    third-party text. They extend NativeMetal's own revision string (item 1).
+
+13. Patches 0033 (the A840 sysmem rules leave scissored passes in GMEM), 0034
+    (NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP) and 0035 (FastSync off by default) carry no third-party
+    text. 0033 applies NativeMetal's own condition (item 1); 0034 cites Mesa's freedreno_dev_info.py and
+    fd6_layout.c (item 3) as facts; 0035 changes the default of the port of item 6.
+
+14. Allenwdk/NativeMetal (https://github.com/Allenwdk/NativeMetal), branch feat/a735-bringup at commit
+    7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9, by allenwdk: its Rust part (nm_v2_batch_has_write_to in
+    rust/native-metal-v2-ffi/src/lib.rs with its test, ResourceRegistry::get_any_by_id in
+    rust/metal-plan/src/resource.rs) is patch 0036, unchanged, under its author's own From: and Date:
+    lines. Patch 0040 adapts the commit's Objective-C++ part (objc/NativeAdrenoMetalV2/
+    NativeAdrenoMetalV2.mm: GPU buffer writes sealed before a later render pass, the wait before
+    submit-time UBO copies, residency-set leases applied at commit) to this project's tree; it names
+    the commit in its message and in the code and credits allenwdk with a Co-Authored-By: line; the
+    commit's Apple3 / XR10 answers and its air-to-nir change are not used. A fork of item 1 under its
+    MIT licence.
+    Copyright (c) its author (allenwdk) and the NativeMetal contributors. MIT licence (text below).
+
+15. zus12873/NativeMetal (https://github.com/zus12873/NativeMetal), branch
+    fix/a740-reinit-recycled-owned-textures at commit ddfac717081bb8f235d9b088409571996f509102, by
+    huanmeng ("re-initialize recycled owned-pool textures like fresh BOs"): patch 0037 ports its method to
+    the Objective-C++ front end of item 1 (recycled TILE6_3 and linear pool textures zeroed like fresh
+    BOs, render targets included, the re-initialised range cleaned from the CPU's caches); the commit's
+    Rust half (the UBWC pixel area zeroed with the flag plane) is already in item 1. The patch is this
+    project's, names the commit in its message and in the code, and carries no text of it beyond the
+    memset lines item 1 already has. A fork of item 1 under its MIT licence
+    (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT"; Cargo.toml
+    license = "MIT").
+    Copyright (c) its author (huanmeng) and the NativeMetal contributors. MIT licence (text below).
+
+16. lenzhang/UniXNU-xiaomipad8pro (https://github.com/lenzhang/UniXNU-xiaomipad8pro), main at
+    f51637c958803f52154330481d36028d84bba618, file
+    tooling/metal/turnip-a830/mesa/0007-turnip-darwin-sysmem-feedback-flush.patch (added in ed90a049 by
+    Leo Zhang, "a sysmem draw that reads its own attachments waits for the earlier writes"): patch 0038
+    ports its method to the A8XX PM4 emitter of item 1 (in a sysmem pass, before a draw that reads the
+    attachments it renders to: CCU clean colour and depth, UCHE invalidate, blit cache clean, waits for
+    the memory writes, for idle and for the ME; its fbflushall mode as NATIVE_METAL_FB_FETCH_DRAIN=2).
+    The Turnip patch states "MIT, as the files" (Mesa's Turnip sources, item 3); the repository as a
+    whole is GPL-2.0-or-later and nothing else of it is used. The patch is this project's, names the
+    file and commit in its message and in the code, and carries no text of it.
+    Copyright (c) its author (Leo Zhang) and the Mesa contributors. MIT licence (text below).
+
+17. lenzhang/UniXNU-xiaomipad8pro (https://github.com/lenzhang/UniXNU-xiaomipad8pro), main at
+    f51637c958803f52154330481d36028d84bba618, file
+    tooling/metal/turnip-a830/frontend/0002-frontend-render-barrier-policy.patch (added in ed90a049 by
+    Leo Zhang, "frontend 0002: the barrier switch"): patch 0039 ports its method, the policy that keeps
+    every render-pass memory barrier in panel-sized IOSurface passes, to the Objective-C++ front end of
+    item 1 (on the Adreno 840 every render-encoder barrier is a full drain). The frontend directory's
+    LICENSE is MIT ("Copyright (c) 2026 NativeMetal contributors") and the patch states "MIT, as the
+    file"; the repository as a whole is GPL-2.0-or-later and nothing else of it is used. The patch is
+    this project's, names the file and commit in its message and in the code, and carries no text of it.
+    Copyright (c) its author (Leo Zhang) and the NativeMetal contributors. MIT licence (text below).
+
+18. Patches 0041 (the Adreno 840 sysmem-first rule) and 0042 (the commit CPU time) carry no third-party
+    text. 0041 follows Mesa's Turnip driver (item 3; tu_autotune.cc, merge requests 37802 and 15106) and
+    NativeMetal's Adreno 750 rule (item 1, upstream pull request 64), and keeps framebuffer-fetch passes in
+    GMEM as yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos) patch 0046
+    (MIT) does; they are named in comments, no text is copied.
+
+19. UniXNU/NativeMetal (item 1), branch pr/sheng-mc120-nmv2-coherent-perf (pull request 70) at commit
+    6a24ac4d5fdeee35d483a5000a4d733a01c6386f, by Jelly10086 ("fix(nmv2): route mid-CB async event signals
+    through _dispatchCompletion for FIFO ordering"): patch 0043 makes its one-line change to the
+    Objective-C++ front end (a split segment's event signals go through -_dispatchCompletion:) behind this
+    project's switch, counters and log line, and adapts the commit's FIFO test case to this project's runtime
+    test; it names the commit in its message and in the code and credits Jelly10086 with a Co-Authored-By:
+    line. MIT licence (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT").
+    Copyright (c) its author (Jelly10086) and the NativeMetal contributors. MIT licence (text below).
+    Since 8 Dec 2026 pull request 70 is merged (e6fc480, item 1's base) and 6a24ac4 is in the base; patch 0043
+    keeps only the switch, the counters, the log line and the test.
+
+20. Patch 0047 (the A830 / A840 keep the f884d7e command stream under upstream's A750 changes) carries no
+    third-party text; it holds code of item 1 (bd92010, pull request 69, breezecz) to the A7XX. Patch 0048
+    restores two FFI functions of item 1 as f884d7e had them (nm_v2_batch_write_timestamp, 8af4aeb, and
+    nm_v2_host_test_copy_last_frozen_batch, 11518e0, both by huanmeng; rust/native-metal-v2-ffi, crate licence
+    MIT), which bd92010 dropped while the header, the ObjC++ front end and the tests still use them, and
+    the host-mock last-batch capture the second one reads (11518e0).
+    Patch 0049 puts back the two "#if defined(__EXCEPTIONS) && __EXCEPTIONS" guards of item 1's b9dfece
+    (huanmeng, "allow building the emitter with -fno-exceptions"; cpp/pm4-a740/src/emitter.cpp, SPDX MIT)
+    around the emitter's try blocks, which bd92010 dropped. Patch 0050 puts back nine host-test hooks of
+    item 1 as f884d7e had them (nm_v2_host_test_set_registry_id and eight more, by huanmeng and Jelly10086;
+    objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm, SPDX MIT), which bd92010 dropped while upstream's
+    ObjC++ runtime test still calls them. Patch 0051 (gen8 keeps f884d7e's value for every device answer
+    bd92010 changed) patch 0052 (gen8 keeps f884d7e's built-in purge of Volatile / Empty backing, which
+    bd92010 made opt-in), patch 0059 (the Mesa pin moves to Mesa main becd7d175819, 27.0-devel; see item 3), patch 0058 (gen8 hardware VSC binning behind NM_A840_VSC; Turnip register values and the OQ-VSC method adapted from upstream PR #71, MIT), patch 0057 (scheduled present defaults on for single-ring chips behind NATIVE_METAL_SCHEDULED_PRESENT; adapted from upstream PR #71, MIT), patch 0056 (gen8 YUV answers behind NM_A840_YUV, the raised working set behind NM_A840_WORKINGSET and custom border colours behind NM_A840_BORDER, with the deferred encoder's LOD clamps routed through the sampler LOD helper; Turnip methods, MIT), patch 0055 (gen8 8x MSAA behind NM_A840_MSAA8; Turnip methods, MIT), patch 0054 (gen8 A840 features behind switches: D24S8, ASTC, ETC2, BGR10_XR, A2D buffer copies, UBWC depth and sampled textures; Turnip methods, MIT) and patch 0053 (gen8 keeps f884d7e's single-sample default; test fixes for bd92010's
+    slab textures) carry no third-party text.
+    Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
+
+21. Patch 0113 (boot word nm-seed-cache=0, the device spelling of NATIVE_METAL_DISABLE_SEED_CACHE) and the
+    embedded A840 seed shader cache (NMAdrenoMetal.bundle/Contents/Resources/air-cache, built from entries
+    our own binary compiled, keyed with the build tag of patch 0032) follow the shape of UniXNU-caihong
+    ff3f7ef "SeedCache telemetry & NATIVE_METAL_DISABLE_SEED_CACHE toggle for 273 embedded A750 system .nmir3
+    shaders" (https://github.com/breezeczz/UniXNU-caihong, by breezecz; NativeAdrenoMetalV2.mm, SPDX MIT;
+    the repository is BSD-2-Clause-Patent). The method is used; no shader blob of theirs is shipped (A750).
+    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+
+22. Patches 0114-0119 (SURV10G lane N3) take NativeMetal's own changes from the zus12873 / huanmeng
+    per-commit views of UniXNU/NativeMetal pull request 73 (squashed upstream in e82098e; huanmeng), all
+    taken from commits that predate 63cde7a and carry SPDX MIT: 2764e42 + c45661b (air.abs_diff and quadgroup
+    system values, 0114), 7fe4330 (empty inline asm, MTLB v2.2 without MDSZ, METADATA_OLD_NODE, 0115),
+    06331be (UseResource stage narrowing and compute texture barrier tagging, 0116; cache-clean-only
+    barriers, 0118), 8a563a8 (scoped MTLFence sync, 0117; submit-end trim, 0119). The A740 / A750 parts are
+    adapted to the Adreno 840 (events by name from Mesa Turnip's tables, MIT, in the pinned tree; the
+    gen8 dirty-domain model of patch 0107), each behind an off word (nm-scoped-fence=0, nm-cache-clean-only=0,
+    nm-fast-submit-end=0, nm-useresrc-sp=0, nm-cstex-membarrier=0); 0114 and 0115 are pure compiler fixes.
+    Copyright (c) its authors (huanmeng and the NativeMetal contributors). MIT licence (text below).
+
+24. Patch 0123 (S12-010, S12-025; lane G-HM) takes two methods. The sandbox-silent shader-cache guard follows
+    yzddmr6/onepluspad-2pro-macos 6979a232 (SharedShaderCache.h, "SPDX-License-Identifier: MIT": sandbox_check with
+    the path filter and NO_REPORT before a cache directory is created, MESA_SHADER_CACHE_DISABLE when none is
+    writable); our probe asks it only for the two creates it really does, and resolves sandbox_check with dlsym.
+    The read-only pruning of device buffer arguments that are never written and the branch-stack validation of cache
+    entries follow UniXNU/NativeMetal 34db8dfff8 (kaedehoshimi, A725 branch; the files carry
+    "SPDX-License-Identifier: BSD-2-Clause-Patent", so used under BSD-2-Clause-Patent, text below); the limit 64 and the
+    2-aligned field are this repository's own (kIr3MaxBranchstack, air_to_nir_cabi.h). Off words nm-shcache-guard=0
+    and nm-ro-prune=0 (NATIVE_METAL_DISABLE_SHCACHE_GUARD=1, NATIVE_METAL_DISABLE_RO_PRUNE=1); the off state of the
+    second has its own compiler revision (+noroprune). Not taken from the same A725 commits: the texture presence
+    mask (A725 descriptor slot), the A725 coherent-transition and limit changes, the GLES / IOSurface rework.
+    Copyright (c) its authors (yzddmr6, kaedehoshimi and the NativeMetal contributors).
+
+25. Patches 0129-0132 (S16 lane K9) take four ideas, no code copied. The compositor submit mark (0129, off word
+    nm-wsmark=0) follows yzddmr6/onepluspad-2pro-macos userland/turnip/patches/0013-turnip-darwin-deadline-queue.patch
+    (SPDX MIT; origin Droid-VM/UniXNU 527b8b7a): only the mark on the compositor's submissions, as bit 30 of our own
+    submit record's reserved word; the clock floor is not taken. The present on a successful command buffer only
+    (0130, off word nm-present-gate=0) follows NativeBridgeMetalFrontend.mm:5358-5359 of the same repository (SPDX
+    MIT), and the render server's end after a GPU context loss (0131, default off, word nm-ws-exit=1) follows
+    NativeBridgeMetalFrontend.mm:600-630 (endRenderServerAfterGpuLoss; the idea and the 500 ms). The zero-draw pass
+    census (0132, off word nm-zd-census=0) counts what UniXNU/NativeMetal pull request 73, squashed in e82098e
+    (files carry "SPDX-License-Identifier: BSD-2-Clause-Patent"), demotes on the A740; only the idea of counting
+    first is used, with this repository's own counters.
+    Copyright (c) their authors (yzddmr6, Droid-VM / HuJK and the NativeMetal contributors).
+
+26. Patches 0145-0152 (W12) take methods and small code from UniXNU/NativeMetal pull request 74 (commits ade6b0b,
+    cd6ba94c, f4e09e78) and the later upstream commits c546e5d6 and 3706d81e. All are past 63cde7a, and the files
+    carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so the material is used under BSD-2-Clause-Patent (text
+    below). These patches are: the GPU-written event word (0145, nm-event-fix=0); the binning-VS, UAV-write and FS-link
+    schema ABI (0146); the FS no-side-effects, FS-empty and CS 3D-image reflection bits (0147, with our own bit numbers
+    25-27); the back-to-back CP_WAIT_FOR_IDLE dedup (0148, nm-wfi-dedup=0); the fixed-priority app submit thread
+    (0149, nm-rt-submit=0); the reused per-draw reference lists, pass-access scratch and profiler buckets (0150,
+    nm-cb-scratch=0); the short present-only IB1 on the A840 (0151, nm-present-short=0); and the blit /
+    indirect-dispatch pass-profiler entries (0152, default off, nm-prof-ext=1). A740 / A750 values are not used for
+    the A840: chip-specific parts have their own gen8 branch, and the device facts come from Mesa Turnip's
+    freedreno_devices.py (MIT) at the pinned Mesa commit.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+27. Patches 0153-0156 (W3) take methods and small code from UniXNU/NativeMetal pull request 74 (commits ade6b0b5,
+    093bd685, f4e09e78), past 63cde7a, from files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so the
+    material is used under BSD-2-Clause-Patent (text below). These patches are: TILED_6_3 instead of UBWC for small
+    single-level heap render targets on the A840 (0153, nm-heap-small-tile=0); a per-command-buffer GPU staging BO
+    for coherent UBO uploads with per-pass dedup (0154, nm-ubo-stage=0) and its planner tests (0155); CCU clean
+    before every CCU invalidate on the A840 barrier path (0156, nm-ccu-guard=0). A740 / A750 values are not used for the A840: each item is a gen8 branch with values from
+    this hardware's own layout code or from Mesa (MIT, methods only).
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+28. Patches 0157-0160 (W4) take methods and small code from UniXNU/NativeMetal pull request 74 (commit cd6ba94c)
+    and pull request 75 (commit 3706d81e), from files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so
+    the material is used under BSD-2-Clause-Patent (text below). These patches are: AIR loop-invariant code motion
+    with a spill / wave fallback (0157, nm-air-licm=0); the W64 compute occupancy retry and the 1x1x1 compute
+    compiler (0158, nm-air-wave=0); Mesa's A7XX+ compute workgroup launch order, Z-first and tile height, for
+    fixed-size workgroups (0159, nm-cs-tpg=0); the WindowServer commit offload to the real-time submit executor
+    (0160, default off, nm-ws-offload=1). Thresholds come from Mesa's a8xx_gen2 properties for the A840 at the
+    pinned Mesa commit, not from A750 values; Mesa's nir_opt_licm and its ir3 launch-order rule (MIT) are used as
+    methods.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+29. Patch 0161 (W5) takes methods from UniXNU/NativeMetal pull request 74 (commits f4e09e78 and 76d563d0), from
+    files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent" (cpp/pm4-a740/src/sysmem_3d.cpp and
+    cpp/pm4-a740/src/ib_writer.cpp at those commits), so the material is used under BSD-2-Clause-Patent (text
+    below). The patch is the hardware generic clear of Adreno 840 sysmem passes with its compression-block
+    alignment fallback to the A2D clear (0161, default off, nm-generic-clear=1). Registers, events and the clear
+    sequence follow Mesa's turnip at the pinned Mesa commit (MIT, methods only); block sizes come from this
+    project's own UBWC layout code.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+30. Patches 0162-0163 (W6) take methods from UniXNU/NativeMetal pull request 74 (commit 093bd685), from files
+    that carry "SPDX-License-Identifier: BSD-2-Clause-Patent" (rust/metal-plan/src/resource.rs,
+    rust/metal-plan/src/batch_builder.rs and rust/native-metal-v2-ffi/src/lib.rs at that commit; the workspace
+    Cargo.toml there declares the same licence), so the material is used under BSD-2-Clause-Patent (text below).
+    The patches are the lock-free prepare_batch: a fused validate-and-pin of the batch's leases, a prepare
+    against a snapshot of the pinned registry entries without the device lock, and the pins bound to the submit
+    fence (0162-0163, default off, nm-lockfree-prep=1).
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+31. Patches 0164-0165 (W6) take methods from the same commit 093bd685 of UniXNU/NativeMetal pull request 74,
+    from rust/backend-xnu-adreno/src/lib.rs, rust/backend-xnu-adreno/src/transport.rs and
+    rust/native-metal-v2-ffi/src/lib.rs, each carrying "SPDX-License-Identifier: BSD-2-Clause-Patent" there, so
+    the material is used under BSD-2-Clause-Patent (text below). The patches are the unlocked kernel submit: the
+    submission split around its IOKit call, the raw tunnel call and a dedicated submit mutex (0164-0165, default
+    off, nm-unlocked-submit=1).
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
+32. Patches 0166-0168 (W7) take methods from UniXNU/NativeMetal pull request 73 (commits e82098e7 and
+    ff59e207, both before the licence change below; cpp/pm4-a740/src/emitter.cpp, sysmem_3d.cpp, gmem_a740.cpp
+    and objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm carry "SPDX-License-Identifier: MIT" there and the
+    workspace Cargo.toml declares license = "MIT", so that material is used under the MIT terms of item 1) and
+    from pull request 74 (commits cd6ba94c and 093bd685; the air-to-nir sources, NativeAdrenoMetalV2.mm and
+    rust/native-metal-v2-ffi/src/lib.rs carry "SPDX-License-Identifier: BSD-2-Clause-Patent" at the head of
+    that pull request, so that material is used under BSD-2-Clause-Patent, text below). The patches are the
+    binning-pass pipeline state of the Adreno 840, the AIR binning-pass vertex shader variant and the stripped
+    binning vertex shader in the binning pass (0166-0168, default off, nm-binvs-strip=1). Register sets follow
+    Mesa's turnip at the pinned Mesa commit (MIT, methods only).
+    Copyright (c) 2026, UniXNU contributors (huanmeng, breezecz, Jelly10086 and the NativeMetal contributors).
+
+33. Patch 0169 (WB U7) takes the methods of AdrenoMetal commits f3f63b6 (run the encoding thread at
+    CoreAnimation's render thread priority), 8f6a2eb (per-task priority forwarding) and b51b7f8 (track queue
+    priorities and release obsolete boosts), on branches of the AdrenoMetal fork family (NativeBridgeMetalFrontend.mm
+    and QueuePriority.h carry "SPDX-License-Identifier: MIT", so the methods are used under the MIT terms of item 1).
+    The code is written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: the submit executor of a render
+    server takes the POSIX scheduling policy and priority of the first thread that makes a command buffer, and the
+    device gets the most urgent request of every live queue (default off, nm-encode-sched=1). No text is copied.
+    Copyright (c) their authors (rponeawa and the AdrenoMetal contributors).
+
+34. Patch 0170 (WB U8) takes the methods of yzddmr6/onepluspad-2pro-macos commits a372044 (enable displayhold and
+    set scheduled-on-submit for presenting commits) and aa226c1 (per-command-buffer scheduled-on-submit option), and
+    of AdrenoMetal 6973c34 (schedule native display writes after the driver submission; its patch files and
+    NativeBridgeMetalFrontend.mm carry "SPDX-License-Identifier: MIT", so the methods are used under the MIT terms
+    of item 1). The code is written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm and the Rust back end:
+    a display-thread commit takes a hold ticket, returns before the kernel submission and ends the ticket after it,
+    through method 22 of this project's own kernel interface (not the references' open type and selector). Default
+    off (nm-displayhold=1, kernel word iceagx_dhold=1). No text is copied.
+    Copyright (c) their authors (yzddmr6, Jelly10086, allenwdk and the contributors of the sources).
+
+35. Patch 0171 (WE1 U2) takes the methods of AdrenoMetal commits ce5e19e, 4281728 and 3ef2bea (a render encoder
+    that cannot be built is returned as an encoder that is already ended, so clients that cache its method
+    implementations do not call a null pointer; the first problem of the process is logged; a draw before any
+    pipeline state is skipped; the AdrenoMetal sources carry "SPDX-License-Identifier: MIT", so the methods are
+    used under the MIT terms of item 1). The code is written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm.
+    Default off (nm-refuse-enc=1). No text is copied.
+    Copyright (c) their authors (the AdrenoMetal contributors).
+
+36. Patch 0172 (T1 R1) takes the method of UniXNU/NativeMetal pull request 92 (BSD-2-Clause-Patent, text below):
+    a pipeline colour output whose attachment the render pass leaves nil is emitted as "no format" (output masks
+    zero, inline state instead of the pre-baked draw-state group) so the fragment shader cannot write through
+    address 0. Written fresh for the A840 instance of the PM4 emitter (cpp/pm4-a740 shared source); default off
+    (nm-unbound-mrt=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
+37. Patch 0173 (T1 R3a) takes the methods of UniXNU/NativeMetal commits f00ab65 and 24d1597 and pull request 89
+    (BSD-2-Clause-Patent, text below): commit and commitAndWaitUntilSubmitted wait, for a bounded time, for
+    encoders another thread still has open, and the Rust FFI refuses to take a plan with a render pass open.
+    Written fresh (no Objective-C exception handling: the open count is released by a scope guard); default off
+    (nm-commit-wait=1); since patch 0188 built in for every program but WindowServer (off: nm-commit-wait=0). No
+    text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
+38. Patch 0174 (T1 R3b) takes the method of UniXNU/NativeMetal commit 2c77683 (BSD-2-Clause-Patent, text below):
+    a cached specialised compute pipeline is never replaced by a second compile of the same key while an encoder
+    may still use it. Written fresh for _specializedPipelineForThreadsPerThreadgroup:; default off
+    (nm-spec-keep=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
+39. Patch 0175 (T1 R2) takes the methods of UniXNU/NativeMetal commits dc1a084 and 6790a6d and pull request 83
+    (BSD-2-Clause-Patent, text below): a texture handle is its resource id, the Tier-2 descriptor heaps hold a legal
+    empty texture and the default sampler instead of zeros, a dynamic Tier-2 slot is clamped to the heap size in the
+    AIR compiler, the graphics bindless bases are written again after an IB1 split, and loads are not hoisted into
+    the shader preamble ahead of their guard. The descriptor words come from this project's pinned Mesa (MIT, the
+    A6XX and A8XX layouts). Written fresh; the LRZ part of pull request 83 is not taken; default off
+    (nm-bindless-safe=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
+40. Patch 0178 takes the method of UniXNU/NativeMetal pull request 95, commit f99ddcd97e (BSD-2-Clause-Patent, text
+    below), its first rule only: a WindowServer GPU write to a linear capture-shaped IOSurface that is recorded on
+    the main thread between -[CAWindowServerDisplay beginExternalUpdate:usingSoftwareRenderer:] and
+    -finishExternalUpdate:withFlags:debugInfo: of an update that began less than 150 ms ago is frame work, and its
+    command buffer does not wait for the GPU (it still waits for its submission); real captures keep the wait.
+    Written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm and nm_ws_capture_skip.h; the
+    IOSurfaceIsInUse rule is not taken; built in (off: nm-capskip=0). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
+41. Patches 0179, 0183 and 0185 take the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b,
+    metal-v2/stage4-tools/patch-surface-use-count.py (MIT, the terms of item 1), its per-command-buffer part only:
+    an IOSurface that a command buffer uses holds an IOSurface use count from commit until the buffer has finished.
+    Adapted to this driver: WindowServer only, reads only, collected by the access recorder, given back exactly once
+    on every way out (completion, failure, unretired fence, dealloc), and since patch 0183 after 40 ms at the
+    latest; since patch 0185 the surfaces of CAMetalLayer drawables are not held. Written fresh for
+    objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm and nm_surface_use_count.h; built in (off: nm-usecount=0).
+    No text is copied.
+    Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors.
+
+42. Patch 0180 takes the measurement method of mateusseiboth/darwin-lisa commit 067608d0 (MIT, the terms of item
+    1): the same blended full-screen draw timed into a compressed (UBWC) and into a plain render target. Written
+    fresh as the nm-gpubench scene scanoutubwc (tools/nm-gpubench/nm_gpubench.mm) at this tablet's panel size;
+    patches 0181-0182, 0184 and 0185 extend that scene. Measurement only. No text is copied.
+    Copyright (c) its author (mateusseiboth).
+
+43. Patches 0186 and 0189 come from FlintyLemming/snapdragon-hackintosh-x1 commit 888547a (MIT, text below).
+    0186 is adapted from tools/stage4-native-metal/patches/NativeMetal-x1-ds-mips.patch there: a depth/stencil
+    texture with mip levels keeps all depth levels first and all stencil levels behind them, with one view per
+    level; the names, the two words that carry the place of the stencil plane and parts of the tests are taken from
+    it. The offsets and pitches follow Mesa's freedreno/fdl/fd6_layout.c (item 3). Built in (off: nm-depth-mips=0).
+    0189 takes the method of tools/stage4-native-metal/photos (Packing.hpp): a program that asks for a wide-colour
+    (XR10) window gets a half-float one, and the scale and rounding between 10-bit codes and half-float. Written
+    fresh, no text is copied; built in (off: nm-xr10-apps=0). Patches 0191 and 0193 are this project's own
+    follow-ups to 0189.
+    Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors.
+
+44. Patch 0187 takes the methods of UniXNU/NativeMetal pull request 81, commits 89b22a0 and a6b8adf
+    (BSD-2-Clause-Patent, text below): the amplification id and count of a vertex or fragment function are the
+    constants 0 and 1, a null test of a storage buffer in a drawing stage asks its descriptor for the size, a
+    compare-and-exchange may give the expected value by address, and an argument encoder can be made from a buffer
+    binding. The few lines in cpp/air-to-nir that read the two inputs are the same as there; the rest is written
+    fresh, and the encoder is made another way; built in (off: nm-vfx=0).
+    Copyright (c) 2026, UniXNU contributors.
+
+Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
+except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
+ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
+under the same MIT terms.
+
+Licence change upstream, 11 Dec 2026: UniXNU/NativeMetal (item 1) moved from the MIT licence to
+BSD-2-Clause-Patent in commit e5173ec68f2c463487a3ce1cbcab948f3ac867e2 ("license: Adopt BSD-2-Clause-Patent
+matching UniXNU") and commit 63cde7a7124578abee2db6201884507ca174a262 ("license: Unify first-party SPDX headers
+to BSD-2-Clause-Patent"), both by Jelly10086. Material of item 1 and of its forks taken from a commit at or
+after 63cde7a, or from a file that carries "SPDX-License-Identifier: BSD-2-Clause-Patent", is used under that
+licence (text below), not under MIT:
+   Copyright (c) 2026, UniXNU contributors. All rights reserved.
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+Each patch that takes such material names its source commit and says "BSD-2-Clause-Patent" in its entry in
+LICENSE-BASIS.md. Material taken before 63cde7a, as listed in items 1-20 above, stays under MIT. Changes by
+the iceland project inside such BSD-2-Clause-Patent files are offered under the same BSD-2-Clause-Patent terms.
+
+--------------------------------------------------------------------------------------------------
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------------------------
+
+BSD-2-Clause-Patent (UniXNU/NativeMetal LICENSE since e5173ec, reproduced as published)
+
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.

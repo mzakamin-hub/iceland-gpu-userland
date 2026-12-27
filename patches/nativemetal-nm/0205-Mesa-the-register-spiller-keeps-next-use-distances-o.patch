@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:05:48 +0200
+Subject: [PATCH 205/211] Mesa: the register spiller keeps next-use distances
+ only for live values
+
+patches/0009. Needed before several threads compile at the same time (the
+next commit), because then their memory adds up.
+
+The spiller kept the distance to the next use of every value at both ends of
+every block: 8 bytes x blocks x values. It keeps them only for the values
+that are live there now; no other value has a next use. The largest program
+of the system's libraries in this respect, metalToolBox::warpRefMeta, takes
+68 MB instead of 206 while it is compiled.
+
+When there is no memory for these tables the program is refused with an
+error. Before, the spiller wrote to address 0 and the process ended.
+
+GCM, a developer's switch from the environment, is gone from ir3_nir.c. The
+first compile kept it in a static variable that several threads could write
+at once, and it changed the machine code without changing the key of the
+shader store. Nothing sets it.
+
+No machine code changes. Checked on a PC with 6,650 programs of macOS 27.3,
+1,404 of them chosen because they spill: machine code and reflection are
+those of the compiler before. With one of the new tables refused in turn, five
+programs, 80 places: an error, or the same program when the table belonged to
+an attempt that is dropped anyway; nothing is leaked and the next compile is
+as before. The old spiller ends the process at the first one.
+
+Sources, both MIT: distances for live values only, UniXNU/NativeMetal pull
+request 102 (8900afbab2); a failed allocation fails the compile,
+onepluspad-2pro-macos e83fd191b5.
+---
+ manifests/mesa_pin.json                       |   5 +
+ ...09-ir3-spill-next-use-of-live-values.patch | 338 ++++++++++++++++++
+ 2 files changed, 343 insertions(+)
+ create mode 100644 patches/0009-ir3-spill-next-use-of-live-values.patch
+
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 4fc43bc..005dfd0 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -229,6 +229,11 @@
+         "bc972a1f03c3f586a5c6edf813673223af6779d9",
+         "a5445d03047328b411e2d4405f518c4348463a18"
+       ]
++    },
++    {
++      "patch": "patches/0009-ir3-spill-next-use-of-live-values.patch",
++      "kind": "nm-native",
++      "merge_request": null
+     }
+   ]
+ }
+diff --git a/patches/0009-ir3-spill-next-use-of-live-values.patch b/patches/0009-ir3-spill-next-use-of-live-values.patch
+new file mode 100644
+index 0000000..90c48d7
+--- /dev/null
++++ b/patches/0009-ir3-spill-next-use-of-live-values.patch
+@@ -0,0 +1,338 @@
++From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
++Subject: [PATCH] ir3: next-use distances only for live values; no static written during a compile
++
++For several threads that compile at the same time with one ir3_compiler.
++No shader's machine code changes.
++
++ir3_spill.c, ir3_ra.c: the spiller kept the distance to the next use of
++every definition at both ends of every block, 8 bytes x blocks x
++definitions. It keeps them for the values that are live there now (live_in,
++live_out, in the order of their names); no other value has a next use. The
++algorithm is the same. When there is no memory for these tables, the shader
++fails to compile; before, the first of them was written to address 0.
++
++ir3_nir.c: GCM, a developer's switch read from the environment, is gone. The
++first compile kept it in a static variable, so several threads could write
++that at once, and it changed the machine code without changing the key of a
++shader cache. Without the variable in the environment nothing changes.
++
++Distances only for live values: snwct, UniXNU/NativeMetal pull request 102
++(8900afbab2, its Mesa patch is MIT). A failed allocation fails the compile:
++darbean, onepluspad-2pro-macos e83fd191b5 (its Mesa patch is MIT). Written
++for this pin from both.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
++index c60a917..f7fd5c1 100644
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -334,13 +334,6 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
++       progress |= OPT(s, nir_opt_shrink_stores, true);
++       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
++ 
++-      static int gcm = -1;
++-      if (gcm == -1)
++-         gcm = debug_get_num_option("GCM", 0);
++-      if (gcm == 1)
++-         progress |= OPT(s, nir_opt_gcm, true);
++-      else if (gcm == 2)
++-         progress |= OPT(s, nir_opt_gcm, false);
++       nir_opt_peephole_select_options peephole_select_options = {
++          .limit = 16,
++          .indirect_load_ok = true,
++diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
++index 463cd70..fbe9ab2 100644
++--- a/src/freedreno/ir3/ir3_ra.c
+++++ b/src/freedreno/ir3/ir3_ra.c
++@@ -2891,7 +2891,10 @@ ir3_ra(struct ir3_shader_variant *v)
++          goto fail;
++       }
++       d("max pressure exceeded, spilling!");
++-      IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure);
+++      if (!IR3_PASS(v->ir, ir3_spill, v, &live, &limit_pressure)) {
+++         mesa_loge("Shader (%s): no memory to spill registers.", v->name);
+++         goto fail;
+++      }
++       ir3_calc_pressure(v, live, &max_pressure);
++ 
++       d("max pressure after spilling:");
++diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
++index 503f49c..d119984 100644
++--- a/src/freedreno/ir3/ir3_spill.c
+++++ b/src/freedreno/ir3/ir3_spill.c
++@@ -66,9 +66,20 @@ struct ra_spill_interval {
++    bool can_rematerialize;
++ };
++ 
+++/* The next-use distances of the values that are live at one end of a block,
+++ * ordered by name. A value that is not live there has no next use, so it needs
+++ * no entry. An array over all definitions for each end of each block takes
+++ * gigabytes once a shader has thousands of blocks.
+++ */
+++struct ra_next_use_set {
+++   unsigned count;
+++   unsigned *names;
+++   unsigned *distances;
+++};
+++
++ struct ra_spill_block_state {
++-   unsigned *next_use_end;
++-   unsigned *next_use_start;
+++   struct ra_next_use_set next_use_end;
+++   struct ra_next_use_set next_use_start;
++ 
++    unsigned cycles;
++ 
++@@ -197,13 +208,77 @@ instr_cycles(struct ir3_instruction *instr)
++    return 1 + instr->repeat;
++ }
++ 
+++static bool
+++next_use_set_init(void *mem_ctx, struct ra_next_use_set *set,
+++                  const BITSET_WORD *live, unsigned definitions_count)
+++{
+++   unsigned name;
+++
+++   set->count = 0;
+++   BITSET_FOREACH_SET (name, live, definitions_count)
+++      set->count++;
+++
+++   if (set->count == 0)
+++      return true;
+++
+++   set->names = ralloc_array(mem_ctx, unsigned, 2 * set->count);
+++   if (!set->names)
+++      return false;
+++   set->distances = set->names + set->count;
+++
+++   unsigned i = 0;
+++   BITSET_FOREACH_SET (name, live, definitions_count) {
+++      set->names[i] = name;
+++      set->distances[i] = UINT_MAX;
+++      i++;
+++   }
+++
+++   return true;
+++}
+++
+++/* The place of the distance of "name", or NULL if it is not live there. */
+++static unsigned *
+++next_use_set_find(const struct ra_next_use_set *set, unsigned name)
+++{
+++   unsigned lo = 0, hi = set->count;
+++
+++   while (lo < hi) {
+++      unsigned mid = lo + (hi - lo) / 2;
+++      if (set->names[mid] < name)
+++         lo = mid + 1;
+++      else
+++         hi = mid;
+++   }
+++
+++   return lo < set->count && set->names[lo] == name ? &set->distances[lo] : NULL;
+++}
+++
+++/* A use that is "next_use" away from the start of a block, seen from the end of
+++ * a predecessor. Returns true if that is nearer than what was known.
+++ */
+++static bool
+++relax_next_use(unsigned *distance, unsigned next_use, unsigned block_distance)
+++{
+++   if (next_use == UINT_MAX || next_use + block_distance >= *distance)
+++      return false;
+++
+++   *distance = next_use + block_distance;
+++   return true;
+++}
+++
+++/* tmp_next_use has an entry for every definition. It is UINT_MAX everywhere
+++ * between two calls, so that a block touches only the values it knows.
+++ */
++ static bool
++ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
++                             unsigned *tmp_next_use)
++ {
++    struct ra_spill_block_state *state = &ctx->blocks[block->index];
++-   memcpy(tmp_next_use, state->next_use_end,
++-          ctx->live->definitions_count * sizeof(*tmp_next_use));
+++   const struct ra_next_use_set *start = &state->next_use_start;
+++   const struct ra_next_use_set *end = &state->next_use_end;
+++
+++   for (unsigned j = 0; j < end->count; j++)
+++      tmp_next_use[end->names[j]] = end->distances[j];
++ 
++    unsigned cycle = state->cycles;
++    foreach_instr_rev (instr, &block->instr_list) {
++@@ -238,8 +313,16 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
++       }
++    }
++ 
++-   memcpy(state->next_use_start, tmp_next_use,
++-          ctx->live->definitions_count * sizeof(*tmp_next_use));
+++   for (unsigned j = 0; j < start->count; j++)
+++      start->distances[j] = tmp_next_use[start->names[j]];
+++
+++   for (unsigned j = 0; j < end->count; j++)
+++      tmp_next_use[end->names[j]] = UINT_MAX;
+++   foreach_instr (instr, &block->instr_list) {
+++      ra_foreach_src (src, instr) {
+++         tmp_next_use[src->def->name] = UINT_MAX;
+++      }
+++   }
++ 
++    bool progress = false;
++    for (unsigned i = 0; i < block->predecessors_count; i++) {
++@@ -254,13 +337,20 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
++       bool loop_exit = pred->loop_depth < block->loop_depth;
++       unsigned block_distance = pred_state->cycles + (loop_exit ? 100000 : 0);
++ 
++-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
++-         if (state->next_use_start[j] < UINT_MAX &&
++-             state->next_use_start[j] + block_distance <
++-             pred_state->next_use_end[j]) {
++-            pred_state->next_use_end[j] = state->next_use_start[j] +
++-               block_distance;
++-            progress = true;
+++      /* What is live at the start of a block is live at the end of each of its
+++       * predecessors, and both sets have the same order.
+++       */
+++      const struct ra_next_use_set *pred_end = &pred_state->next_use_end;
+++      unsigned k = 0;
+++      for (unsigned j = 0; j < start->count; j++) {
+++         while (k < pred_end->count && pred_end->names[k] < start->names[j])
+++            k++;
+++         assert(k < pred_end->count && pred_end->names[k] == start->names[j]);
+++         if (k == pred_end->count)
+++            break;
+++         if (pred_end->names[k] == start->names[j]) {
+++            progress |= relax_next_use(&pred_end->distances[k],
+++                                       start->distances[j], block_distance);
++          }
++       }
++ 
++@@ -269,13 +359,12 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
++             break;
++          if (!phi->srcs[i]->def)
++             continue;
++-         unsigned src = phi->srcs[i]->def->name;
++-         if (phi->dsts[0]->next_use < UINT_MAX &&
++-             phi->dsts[0]->next_use + block_distance <
++-             pred_state->next_use_end[src]) {
++-            pred_state->next_use_end[src] = phi->dsts[0]->next_use +
++-               block_distance;
++-            progress = true;
+++         unsigned *distance =
+++            next_use_set_find(pred_end, phi->srcs[i]->def->name);
+++         assert(distance);
+++         if (distance) {
+++            progress |= relax_next_use(distance, phi->dsts[0]->next_use,
+++                                       block_distance);
++          }
++       }
++    }
++@@ -283,19 +372,18 @@ compute_block_next_distance(struct ra_spill_ctx *ctx, struct ir3_block *block,
++    return progress;
++ }
++ 
++-static void
+++/* Returns false when there is no memory for it. */
+++static bool
++ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
++ {
++    for (unsigned i = 0; i < ctx->live->block_count; i++) {
++-      ctx->blocks[i].next_use_start =
++-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++-      ctx->blocks[i].next_use_end =
++-         ralloc_array(ctx, unsigned, ctx->live->definitions_count);
++-
++-      for (unsigned j = 0; j < ctx->live->definitions_count; j++) {
++-         ctx->blocks[i].next_use_start[j] = UINT_MAX;
++-         ctx->blocks[i].next_use_end[j] = UINT_MAX;
++-      }
+++      if (!next_use_set_init(ctx, &ctx->blocks[i].next_use_start,
+++                             ctx->live->live_in[i],
+++                             ctx->live->definitions_count) ||
+++          !next_use_set_init(ctx, &ctx->blocks[i].next_use_end,
+++                             ctx->live->live_out[i],
+++                             ctx->live->definitions_count))
+++         return false;
++    }
++ 
++    foreach_block (block, &ir->block_list) {
++@@ -311,6 +399,10 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
++ 
++    unsigned *tmp_next_use =
++       ralloc_array(ctx, unsigned, ctx->live->definitions_count);
+++   if (!tmp_next_use)
+++      return false;
+++   for (unsigned j = 0; j < ctx->live->definitions_count; j++)
+++      tmp_next_use[j] = UINT_MAX;
++ 
++    bool progress = true;
++    while (progress) {
++@@ -319,6 +411,9 @@ compute_next_distance(struct ra_spill_ctx *ctx, struct ir3 *ir)
++          progress |= compute_block_next_distance(ctx, block, tmp_next_use);
++       }
++    }
+++
+++   ralloc_free(tmp_next_use);
+++   return true;
++ }
++ 
++ static bool
++@@ -1345,8 +1440,9 @@ handle_live_in(struct ra_spill_ctx *ctx, struct ir3_block *block,
++    struct ra_spill_interval *interval = ctx->intervals[def->name];
++    ra_spill_interval_init(interval, def);
++    if (ctx->spilling) {
++-      interval->next_use_distance =
++-         ctx->blocks[block->index].next_use_start[def->name];
+++      const unsigned *distance =
+++         next_use_set_find(&ctx->blocks[block->index].next_use_start, def->name);
+++      interval->next_use_distance = distance ? *distance : UINT_MAX;
++    }
++ 
++    ra_spill_ctx_insert(ctx, interval);
++@@ -2170,6 +2266,9 @@ ir3_calc_pressure(struct ir3_shader_variant *v, struct ir3_liveness *live,
++    ralloc_free(ctx);
++ }
++ 
+++/* Returns false only when there is no memory for it. The IR cannot be used any
+++ * more then.
+++ */
++ bool
++ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
++           struct ir3_liveness **live,
++@@ -2177,12 +2276,18 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
++ {
++    void *mem_ctx = ralloc_parent(*live);
++    struct ra_spill_ctx *ctx = rzalloc(mem_ctx, struct ra_spill_ctx);
+++   if (!ctx)
+++      return false;
++    spill_ctx_init(ctx, v, *live);
++ 
++    ctx->spilling = true;
++ 
++    ctx->blocks = rzalloc_array(ctx, struct ra_spill_block_state,
++                                ctx->live->block_count);
+++   if (!ctx->blocks) {
+++      ralloc_free(ctx);
+++      return false;
+++   }
++    rb_tree_init(&ctx->full_live_intervals);
++    rb_tree_init(&ctx->half_live_intervals);
++ 
++@@ -2190,7 +2295,10 @@ ir3_spill(struct ir3 *ir, struct ir3_shader_variant *v,
++    ctx->spill_slot = v->pvtmem_size;
++ 
++    add_base_reg(ctx, ir);
++-   compute_next_distance(ctx, ir);
+++   if (!compute_next_distance(ctx, ir)) {
+++      ralloc_free(ctx);
+++      return false;
+++   }
++ 
++    unmark_dead(ir);
++ 

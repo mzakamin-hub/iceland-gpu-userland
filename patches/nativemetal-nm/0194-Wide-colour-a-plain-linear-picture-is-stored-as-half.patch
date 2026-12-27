@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:59:51 +0200
+Subject: [PATCH 194/194] Wide colour: a plain linear picture is stored as
+ half-float too
+
+-newTextureWithDescriptor: chose half-float for a picture in BGR10_XR or
+BGRA10_XR and worked out its rows for that. A picture that is not compressed
+and has neither levels nor layers was then made by the linear method, which a
+program can call as well, and that one looked the format up again. So
+BGR10_XR was stored as 10-bit codes: read on the wrong scale, code / 1023, and
+drawn into by a pipeline made for half-float. BGRA10_XR has no format of the
+chip and came back as nil. These were the Managed pictures, the Shared ones
+that are neither a render target nor written by shaders, and in every storage
+mode narrow, 1D and 3D ones.
+
+The driver hands the format it has chosen to the linear method now. The method
+a program calls keeps the format the program names, and so does everything on
+a program's own memory (a buffer, bytes without a copy, a surface): its bytes
+are the picture.
+
+test_xr10_apps stopped at this. It now also compares pictures of both formats
+in every storage mode with the half-float picture of the same description.
+
+Test: nmv2_objc_runtime_test, test_xr10_apps.
+---
+ .../NativeAdrenoMetalV2.mm                    | 15 ++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 63 +++++++++++++++++++
+ 2 files changed, 76 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 78af307..0147e4e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36530,20 +36530,31 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+     const uint64_t rawSlice = (uint64_t)bpr * (uint64_t)alignedRows;
+     const uint64_t bpi = (layers > 1) ? ((rawSlice + 4095ULL) & ~4095ULL) : rawSlice;
+-    return [self newLinearTextureWithDescriptor:desc offset:0 bytesPerRow:bpr bytesPerImage:(NSUInteger)bpi];
++    return [self _newLinearTextureWithDescriptor:desc storedAs:fmt offset:0 bytesPerRow:bpr
++                                   bytesPerImage:(NSUInteger)bpi];
+ }
+ 
++// Asked for by a program, which gives the row length: the picture is stored in the format it names, wide colour as 10-bit codes.
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                           offset:(NSUInteger)offset
+                                      bytesPerRow:(NSUInteger)bytesPerRow
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
++    return [self _newLinearTextureWithDescriptor:desc storedAs:nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat)
++                                          offset:offset bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage];
++}
++
++// `fmt` is the format the picture is stored in; the row length has to be one of that format.
++- (id<MTLTexture>)_newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc
++                                         storedAs:(uint16_t)fmt
++                                           offset:(NSUInteger)offset
++                                      bytesPerRow:(NSUInteger)bytesPerRow
++                                    bytesPerImage:(NSUInteger)bytesPerImage {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+     // Phase 3 Layer 5: allow 1x/2x/4x MSAA (8x on gen8 per NM_A840_MSAA8); Contract 7 rejects
+     // unsupported sample counts (e.g. 3).
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
+         !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount) ||
+         (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index db4662d..af304c0 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4190,6 +4190,69 @@ static void test_xr10_apps(id<MTLDevice> dev) {
+         return;
+     }
+     id<MTLCommandQueue> q = [dev newCommandQueue];
++    // Whatever way the driver makes such a picture, it is stored as the half-float picture of the same description would be.
++    struct Shape { MTLTextureType type; NSUInteger w, h, d, layers, levels, samples; };
++    const Shape shapes[] = {
++        {MTLTextureType2D, 8, 4, 1, 1, 1, 1},        {MTLTextureType2D, 64, 32, 1, 1, 1, 1},
++        {MTLTextureType2D, 256, 256, 1, 1, 1, 1},    {MTLTextureType2D, 64, 32, 1, 1, 3, 1},
++        {MTLTextureType2DArray, 64, 32, 1, 3, 1, 1}, {MTLTextureTypeCube, 32, 32, 1, 1, 1, 1},
++        {MTLTextureType3D, 32, 16, 4, 1, 1, 1},      {MTLTextureType2DMultisample, 64, 32, 1, 1, 1, 4},
++    };
++    auto stored = [](id<MTLTexture> t) {
++        uint64_t v[6] = {};
++        auto get = [&](const char *name, uint64_t *out, size_t bytes) {
++            const Ivar iv = class_getInstanceVariable(object_getClass((id)t), name);
++            assert(iv != nullptr);
++            memcpy(out, (const uint8_t *)(__bridge const void *)t + ivar_getOffset(iv), bytes);
++        };
++        NmV2ResourceInfo res{};
++        memcpy(&res, (const uint8_t *)(__bridge const void *)t +
++                         ivar_getOffset(class_getInstanceVariable(object_getClass((id)t), "_res")), sizeof(res));
++        get("_nmPixelFormat", &v[0], 2);
++        get("_layout", &v[1], 2);
++        get("_bytesPerRow", &v[2], 8);
++        get("_layerSizeBytes", &v[3], 4);
++        v[4] = res.size_bytes;
++        v[5] = res.stride_bytes;
++        return std::vector<uint64_t>(v, v + 6);
++    };
++    for (const MTLPixelFormat f : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR})
++        for (const MTLStorageMode mode : {MTLStorageModeShared, MTLStorageModeManaged, MTLStorageModePrivate, MTLStorageModeMemoryless})
++            for (const Shape &s : shapes)
++                for (int way = 0; way < 4; ++way) {   // for shaders or as a target, from the device or from a heap
++                    MTLTextureDescriptor *a = [[MTLTextureDescriptor alloc] init];
++                    a.textureType = s.type;
++                    a.pixelFormat = f;
++                    a.width = s.w;
++                    a.height = s.h;
++                    a.depth = s.d;
++                    a.arrayLength = s.layers;
++                    a.mipmapLevelCount = s.levels;
++                    a.sampleCount = s.samples;
++                    a.storageMode = mode;
++                    a.usage = (way & 1) ? (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) : MTLTextureUsageShaderRead;
++                    MTLTextureDescriptor *b = [a copy];
++                    b.pixelFormat = MTLPixelFormatRGBA16Float;
++                    id<MTLTexture> x = nil, y = nil;
++                    if (way < 2) {
++                        x = [dev newTextureWithDescriptor:a];
++                        y = [dev newTextureWithDescriptor:b];
++                        assert(x != nil && y != nil);
++                    } else {
++                        if (mode != MTLStorageModeShared && mode != MTLStorageModePrivate) continue;   // no such heaps
++                        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:a];
++                        const MTLSizeAndAlign sb = [dev heapTextureSizeAndAlignWithDescriptor:b];
++                        assert(sa.size != 0 && sa.size == sb.size && sa.align == sb.align);
++                        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
++                        hd.storageMode = mode;
++                        hd.size = 2u * (sa.size + sa.align);
++                        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
++                        x = [heap newTextureWithDescriptor:a];
++                        y = [heap newTextureWithDescriptor:b];
++                        assert(x != nil && y != nil);
++                    }
++                    assert(x.pixelFormat == f && stored(x)[0] == NM_FMT_RGBA16_FLOAT && stored(x) == stored(y));
++                }
+     for (const MTLPixelFormat f : {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR}) {
+         const bool wide = f == MTLPixelFormatBGRA10_XR;
+         const NSUInteger n = wide ? 8u : 4u, w = 8u, h = 4u;
+-- 
+2.43.0
+

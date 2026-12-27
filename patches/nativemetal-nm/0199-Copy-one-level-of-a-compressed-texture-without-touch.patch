@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:11:43 +0200
+Subject: [PATCH 199/211] Copy one level of a compressed texture without
+ touching the smaller ones
+
+copyFromTexture:toTexture: of level 0 of a BC texture took the slice's
+stride for the size of the copy. For a texture with levels the stride covers
+the whole mip chain, so the copy also wrote the smaller levels of the
+destination slice: with the source's smaller levels, or with the padding
+behind a source that has one level. An app that loads the small levels first
+and the large one last then draws wrong surfaces at a distance. A source with
+one level and a plain destination with several did not match at all and
+failed the command buffer.
+
+A compressed level is now counted by its own block rows (rows x bytes per
+row; BC textures are always linear here). The same copy through views of a
+level, which went through the CPU before, now runs on the GPU too. A copy of
+level 0 that the GPU copy cannot take (BC7 to BC7 sRGB) goes on to the row
+copy, as the other levels do, and no longer fails. MSAA and depth-stencil
+textures have one level and are copied as before.
+
+No switch: a plain fix.
+
+Source: limingerf/UniXNU-tb710fu 048fc482d8, patch 0053 for NativeMetal
+(MIT); the bound and the idea of the test, written anew.
+
+Tests: a runtime test checks the range of the recorded copy. nm-gpubench gets
+a scene bccopy: seven cases with BC7 arrays (whole textures, views, a source
+with one level, 10x10 and 256x256), every block of both textures compared
+before and after the copy. On the PC the copy method was run on simulated
+memory: 4 of the 7 cases right before, 7 of 7 now, and 10000 random
+whole-level copies (all BC formats, sizes, slices, views) 2606 wrong before,
+none now.
+---
+ .../NativeAdrenoMetalV2.mm                    |  24 ++-
+ .../tests/nmv2_objc_runtime_test.mm           |  61 +++++++
+ tools/nm-gpubench/README.md                   |   1 +
+ tools/nm-gpubench/nm_gpubench.mm              | 150 ++++++++++++++++++
+ 4 files changed, 228 insertions(+), 8 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5526177..da9fb10 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -28127,10 +28127,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+     const NSUInteger dSamples = nm_v2_tex_hw_sample_count(d);
+     const uint16_t sFmtFast = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+     const uint16_t dFmtFast = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
++    const BOOL isBcCopy = nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u;
+     const BOOL isMsaaOrDsCopy =
+         (sSamples > 1u || dSamples > 1u ||
+-         sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+-         nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
++         sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || isBcCopy);
+ 
+     if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
+         sourceLevel == 0 && destinationLevel == 0 &&
+@@ -28145,9 +28145,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         const uint64_t dSliceBytes = d->_layerSizeBytes ? (uint64_t)d->_layerSizeBytes : d->_res.size_bytes;
+         const uint64_t sOff = (uint64_t)sourceSlice * sliceBytes;
+         const uint64_t dOff = (uint64_t)destinationSlice * dSliceBytes;
+-        if (sliceBytes == dSliceBytes && sliceBytes > 0 &&
+-            sOff <= s->_res.size_bytes && sliceBytes <= s->_res.size_bytes - sOff &&
+-            dOff <= d->_res.size_bytes && sliceBytes <= d->_res.size_bytes - dOff) {
++        // A slice's stride covers its whole mip chain. Taken as the size of a level-0 copy of compressed textures it also
++        // overwrote the smaller levels of the destination, so a compressed level (linear here) is counted by its own
++        // block rows. MSAA and depth-stencil textures have one level: there the stride is the size.
++        const uint64_t bh = nm_v2_block_height(sFmtFast);
++        const uint64_t copyBytes = isBcCopy
++            ? (((uint64_t)sourceSize.height + bh - 1ULL) / bh) * (uint64_t)s->_bytesPerRow
++            : sliceBytes;
++        if ((isBcCopy || sliceBytes == dSliceBytes) && copyBytes > 0 &&
++            sOff <= s->_res.size_bytes && copyBytes <= s->_res.size_bytes - sOff &&
++            dOff <= d->_res.size_bytes && copyBytes <= d->_res.size_bytes - dOff) {
+             std::vector<NMV2CmdPhysAccess> acc;
+             nm_v2_append_texture_accesses(acc, s, NO);
+             nm_v2_append_texture_accesses(acc, d, YES);
+@@ -28159,10 +28166,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+                 s->_res.token_kind, s->_res.token_flags, sOff,
+                 d->_res.token_id, d->_res.token_generation,
+                 d->_res.token_kind, d->_res.token_flags, dOff,
+-                sliceBytes);
++                copyBytes);
+             if (crc != NM_V2_OK) {
+                 NMV2_LOCK(_cmdBuf) {
+-                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS texture) failed");
++                    _cmdBuf->_error = nm_make_error(crc, @"nm_v2_batch_blit_copy_buffer (MSAA/DS/BC texture) failed");
+                 }
+                 return;
+             }
+@@ -28171,7 +28178,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         }
+     }
+ 
+-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture) {
++    // Compressed textures the copy above did not take go on to the row copy below, as their other levels do.
++    if (isFullLevel0Slice0 && !isBcCopy && !d->_gpuReadOnly && !s->_parentTexture && !d->_parentTexture) {
+         if (isMsaaOrDsCopy) {
+             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
+                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index cbc23f9..7522a7d 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5348,6 +5348,66 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
+ extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
+     NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+ 
++// A copy of level 0 of a compressed texture moves the block rows of that level and nothing behind them: the smaller
++// levels of the destination slice stay as they are. The mock runs no GPU commands, so the range of the recorded copy is
++// checked here; nm-gpubench --only bccopy compares the data on a GPU.
++static void test_bc_level0_copy_range(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    const struct { NSUInteger size, sourceLevels, slices; } cases[] = {{10, 4, 2}, {10, 1, 2}, {256, 4, 2}, {256, 1, 1}};
++    for (const auto &c : cases) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm
++                                                                                      width:c.size height:c.size mipmapped:YES];
++        if (c.slices > 1) {
++            td.textureType = MTLTextureType2DArray;
++            td.arrayLength = c.slices;
++        }
++        td.storageMode = MTLStorageModePrivate;
++        td.mipmapLevelCount = c.sourceLevels;
++        id<MTLTexture> src = [dev newTextureWithDescriptor:td];
++        td.mipmapLevelCount = 4;
++        id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
++        assert(src != nil && dst != nil);
++        const NSUInteger slice = c.slices - 1;
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        [bl copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++                 sourceSize:MTLSizeMake(c.size, c.size, 1) toTexture:dst destinationSlice:slice destinationLevel:0
++          destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [bl endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++
++        NmV2ResourceInfo s{}, d{};
++        get_ivar_bytes(src, "_res", &s, sizeof(s));
++        get_ivar_bytes(dst, "_res", &d, sizeof(d));
++        NmV2LinearMipLayout l{};
++        assert(nm_v2_compute_linear_mip_layout((uint32_t)c.size, (uint32_t)c.size, NM_FMT_BC7_RGBA_UNORM, 4u,
++                                               (uint32_t)c.slices, &l) == NM_V2_OK);
++        NmV2Device *rawDev = nullptr;
++        get_ivar_bytes(object_getIvar(src, class_getInstanceVariable(object_getClass(src), "_backendBox")), "_dev",
++                       &rawDev, sizeof(rawDev));
++        std::vector<uint8_t> batch(65536);
++        size_t len = 0;
++        uint64_t gen = 0;
++        assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, batch.data(), batch.size(), &len, &gen) == NM_V2_OK);
++        assert(len >= sizeof(NmCommandBatchHeader));
++        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
++        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
++        unsigned copies = 0;
++        for (uint32_t i = 0; i < hdr->command_count; ++i) {
++            if (cmds[i].opcode != NM_CMD_BLIT_COPY_BUFFER) continue;
++            ++copies;
++            assert(cmds[i].inline_args[0] == s.gpu_va);
++            assert(cmds[i].inline_args[1] == d.gpu_va + (uint64_t)slice * l.layer_size_bytes);
++            assert(cmds[i].inline_args[2] == (uint64_t)((c.size + 3u) / 4u) * l.level_pitch[0]);
++            assert(cmds[i].inline_args[2] <= l.level_offset[1]);
++        }
++        assert(copies == 1u);
++    }
++    printf("PASS: a copy of level 0 of a BC7 texture covers that level only\n");
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -6027,6 +6087,7 @@ int main() {
+         NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
+         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
++        NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 1beb534..66a4f15 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -31,6 +31,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+ | `depthholes` | no | 3072×2048, two BGRA8 attachments and Depth32Float, one pass per case: a solid surface at depth 0.9, a second at 0.5 that writes depth and lets the first show (fixed-function blending; write mask red+green; the second attachment not written; a solid one as control), a solid third at 0.7 drawn last and hidden, then 20 draws without effect so that the pass counts as a 3D pass. It fails when the early depth table of the tile path lets the hidden surface drop the first one | every pixel of both attachments against the CPU value, tolerance 2; pixels that show the clear colour in place of the first surface are counted as holes. With NativeMetal the verdict says how many passes ran in tile memory and used the table (`depth table 4/4`; `NM_A840_GMEM_LRZ=0` is the run without it) |
++| `bccopy` | no | Private BC7 2D arrays with 2 slices; the destination has 4 levels. Every level of every slice of both textures is filled with its own blocks by blits from a buffer, then one level is copied from slice 0 of the source to slice 1 of the destination. Seven cases: level 0 of the textures, of views that start at level 1 (two levels) and at level 2 (one level), at 10×10 and 256×256, and at 10×10 from a source with one level | every block of both textures after the uploads and again after the copy: only the copied level of slice 1 may change, and it must hold the source's blocks. `7 of 7 cases right` |
+ | `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC provisional worth=yes|no|not measured` with both desktop ratios (see below; only `--scanout-compare` prints the final `SCANOUT-UBWC worth=`). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 01fc726..589890c 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1790,6 +1790,154 @@ struct DepthHoles : Scenario {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------
++// K. bccopy
++// ----------------------------------------------------------------------------
++
++// Copying one level of a compressed texture may change only that level of that slice. A driver that takes the size of
++// the slice for the size of level 0 also writes the smaller levels: a game that loads those first shows wrong surfaces
++// at a distance. Seven cases, each with two Private BC7 2D arrays of two slices, the destination with 4 levels: level 0
++// of the textures themselves, and level 0 of views that start at level 1 (two levels) and at level 2 (one level), at
++// 10x10 (not whole blocks) and at 256x256; at 10x10 also from a source that has one level only. Every level of both
++// textures gets blocks of its own by a blit from a buffer and is read back (this checks the uploads), one level is
++// copied from slice 0 of the source to slice 1 of the destination, and everything is read back again.
++struct BcCopy : Scenario {
++    static constexpr int CASES = 7, SLICES = 2, LEVELS = 4, BLOCK = 16;
++    struct Case { int size, sourceLevels, base, viewLevels; };   // viewLevels 0: the textures themselves, no views
++    static constexpr Case kCases[CASES] = {{10, 4, 0, 0}, {10, 4, 1, 2}, {10, 4, 2, 1}, {10, 1, 0, 0},
++                                           {256, 4, 0, 0}, {256, 4, 1, 2}, {256, 4, 2, 1}};
++    struct Part { int tex, slice, level, blocks; size_t pitch, offset; };   // blocks x blocks at `offset` of the buffer
++    std::vector<Part> parts[CASES];
++    id<MTLTexture> tex[CASES][2], end[CASES][2];   // end: what the copy names, the texture or its view
++    id<MTLBuffer> staging[CASES];
++
++    const char *name() const override { return "bccopy"; }
++    const char *desc() const override {
++        return "Private BC7 2D arrays (2 slices, 4 levels; 10x10 and 256x256): one level is copied from slice 0 of a "
++               "texture to slice 1 of another, directly and through views; only that level of that slice may change";
++    }
++    static std::string caseName(const Case &k) {
++        std::string s = std::to_string(k.size) + "x" + std::to_string(k.size);
++        if (k.sourceLevels == 1) s += " from one level";
++        if (k.viewLevels) s += " view of level " + std::to_string(k.base) + (k.viewLevels > 1 ? "+" : "");
++        return s;
++    }
++    // A block of its own for every place; byte 0 makes it a valid BC7 block (mode 6).
++    static void block(int t, int slice, int level, int x, int y, uint8_t out[BLOCK]) {
++        uint32_t h = hash32((uint32_t)(((t * SLICES + slice) * LEVELS + level) << 20 | y << 10 | x) + 1u);
++        for (int i = 0; i < BLOCK; i += 4) {
++            memcpy(out + i, &h, 4);
++            h = hash32(h + 0x9e3779b9U);
++        }
++        out[0] = 0x40;
++    }
++    void setup(Ctx &c) override {
++        if (![c.dev supportsBCTextureCompression]) fail("the device has no BC textures");
++        for (int i = 0; i < CASES; ++i) {
++            const Case &k = kCases[i];
++            size_t bytes = 0;
++            for (int t = 0; t < 2; ++t) {
++                const int levels = t ? LEVELS : k.sourceLevels;
++                MTLTextureDescriptor *td =
++                    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm width:(NSUInteger)k.size
++                                                                      height:(NSUInteger)k.size mipmapped:YES];
++                td.textureType = MTLTextureType2DArray;
++                td.arrayLength = SLICES;
++                td.mipmapLevelCount = (NSUInteger)levels;
++                td.storageMode = MTLStorageModePrivate;
++                td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++                tex[i][t] = end[i][t] = [c.dev newTextureWithDescriptor:td];
++                if (!tex[i][t]) fail("BC7 texture array " + caseName(k));
++                if (k.viewLevels)
++                    end[i][t] = [tex[i][t] newTextureViewWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm textureType:MTLTextureType2D
++                                                                  levels:NSMakeRange((NSUInteger)k.base, (NSUInteger)k.viewLevels)
++                                                                  slices:NSMakeRange(t ? 1 : 0, 1)];
++                if (!end[i][t]) fail("BC7 texture view " + caseName(k));
++                for (int s = 0; s < SLICES; ++s)
++                    for (int l = 0; l < levels; ++l) {
++                        const int blocks = (std::max(k.size >> l, 1) + 3) / 4;
++                        const size_t pitch = alignUp((size_t)blocks * BLOCK, 256);
++                        parts[i].push_back(Part{t, s, l, blocks, pitch, bytes});
++                        bytes += pitch * (size_t)blocks;
++                    }
++            }
++            staging[i] = makeBuffer(c, bytes);
++        }
++    }
++    // Moves every level of every slice of both textures between the textures and the buffer.
++    void transfer(Ctx &c, int i, bool upload) {
++        id<MTLCommandBuffer> cb = [c.q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        for (const Part &p : parts[i]) {
++            const NSUInteger n = (NSUInteger)std::max(kCases[i].size >> p.level, 1), image = p.pitch * (size_t)p.blocks;
++            if (upload)
++                [bl copyFromBuffer:staging[i] sourceOffset:p.offset sourceBytesPerRow:p.pitch sourceBytesPerImage:image
++                        sourceSize:MTLSizeMake(n, n, 1) toTexture:tex[i][p.tex] destinationSlice:(NSUInteger)p.slice
++                  destinationLevel:(NSUInteger)p.level destinationOrigin:MTLOriginMake(0, 0, 0)];
++            else
++                [bl copyFromTexture:tex[i][p.tex] sourceSlice:(NSUInteger)p.slice sourceLevel:(NSUInteger)p.level
++                       sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(n, n, 1) toBuffer:staging[i]
++                  destinationOffset:p.offset destinationBytesPerRow:p.pitch destinationBytesPerImage:image];
++        }
++        [bl endEncoding];
++        submitWait(cb, upload ? "bccopy upload" : "bccopy readback");
++    }
++    // Reads everything back and counts the wrong blocks. With `copied`, level `base` of slice 1 of the destination holds
++    // the source's slice 0: `missing` counts wrong blocks there, `damaged` counts them everywhere else.
++    void check(Ctx &c, int i, bool copied, long long &missing, long long &damaged) {
++        uint8_t *data = (uint8_t *)staging[i].contents;
++        memset(data, 0, staging[i].length);
++        transfer(c, i, false);
++        missing = damaged = 0;
++        for (const Part &p : parts[i]) {
++            const bool target = copied && p.tex == 1 && p.slice == 1 && p.level == kCases[i].base;
++            for (int y = 0; y < p.blocks; ++y)
++                for (int x = 0; x < p.blocks; ++x) {
++                    uint8_t want[BLOCK];
++                    block(target ? 0 : p.tex, target ? 0 : p.slice, p.level, x, y, want);
++                    if (memcmp(data + p.offset + (size_t)y * p.pitch + (size_t)x * BLOCK, want, BLOCK) != 0)
++                        ++(target ? missing : damaged);
++                }
++        }
++    }
++    void run(Ctx &c, const Config &, Result &r) override {
++        int right = 0;
++        std::string wrong;
++        JV cases = JV::array();
++        for (int i = 0; i < CASES; ++i) {
++            uint8_t *data = (uint8_t *)staging[i].contents;
++            for (const Part &p : parts[i])
++                for (int y = 0; y < p.blocks; ++y)
++                    for (int x = 0; x < p.blocks; ++x)
++                        block(p.tex, p.slice, p.level, x, y, data + p.offset + (size_t)y * p.pitch + (size_t)x * BLOCK);
++            transfer(c, i, true);
++            long long none = 0, upload = 0, missing = 0, damaged = 0;
++            check(c, i, false, none, upload);
++            id<MTLCommandBuffer> cb = [c.q commandBuffer];
++            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++            [bl copyFromTexture:end[i][0] sourceSlice:0 sourceLevel:0 toTexture:end[i][1]
++               destinationSlice:(kCases[i].viewLevels ? 0 : 1) destinationLevel:0 sliceCount:1 levelCount:1];
++            [bl endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            const bool done = cb.status == MTLCommandBufferStatusCompleted;
++            check(c, i, true, missing, damaged);
++            const bool ok = done && !upload && !missing && !damaged;
++            right += ok;
++            const std::string what = caseName(kCases[i]);
++            fprintf(stderr, "  bccopy %-22s %s: copy %s, wrong blocks after the upload %lld, in the copied level %lld, outside it %lld\n",
++                    what.c_str(), ok ? "right" : "WRONG", done ? "completed" : "failed", upload, missing, damaged);
++            if (!ok) wrong += (wrong.empty() ? "; wrong: " : ", ") + what;
++            cases.push(JV::object().set("case", JV::str(what)).set("copy_completed", JV::boolean(done))
++                           .set("wrong_after_upload", JV::integer(upload)).set("wrong_in_level", JV::integer(missing))
++                           .set("wrong_outside_level", JV::integer(damaged)));
++        }
++        r.pass = right == CASES;
++        r.correctness.set("pixel_format", JV::str("BC7_RGBAUnorm")).set("cases", cases).set("right", JV::integer(right));
++        r.verdict = std::to_string(right) + " of " + std::to_string(CASES) + " cases right" + wrong;
++    }
++};
++
+ struct ScanoutUbwc : Scenario {
+     static constexpr int W = 3392, H = 2400, LAYERS = 4, NT = 3, NC = 3, NB = 2;
+     static constexpr uint32_t kBGRA = 0x42475241u;  // 'BGRA'
+@@ -2333,6 +2481,7 @@ void usage(FILE *f) {
+             "               NATIVE_METAL_DISABLE_UBWC=1, both with NATIVE_METAL_FORCE_SYSMEM=1 (no Metal device needed)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck depthholes\n"
++            "           bccopy\n"
+             "           scanoutubwc (only when --only names it)\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+@@ -2389,6 +2538,7 @@ int main(int argc, char **argv) {
+         all.emplace_back(new FetchBlendOrder);
+         all.emplace_back(new MipCheck);
+         all.emplace_back(new DepthHoles);
++        all.emplace_back(new BcCopy);
+         all.emplace_back(new ScanoutUbwc);
+         for (const std::string &n : cfg.only) {
+             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });

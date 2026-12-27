@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 03:44:02 +0200
+Subject: [PATCH 207/211] Entries of the shader store say which program they
+ are (format 12)
+
+An entry has only a hash for a name. To make a pack of ready-made shaders for
+the next driver version, somebody has to know which programs a device uses,
+and the store is the only complete list of them.
+
+An entry ends with one line of JSON now (nm_air_request_describe): function,
+flags, workgroup size, constants, and the hashes of its library and of its
+code; linked and stitched functions with theirs. With the same libraries at
+hand the request can be made again, on another machine and for another driver
+version. A request with something the line has no word for (visible function
+tables) is stored without it. The loader looks only at the length.
+
+The format number goes from 11 to 12, so older entries are misses. They are
+after every new build anyway. The line has about 240 bytes and takes 0.3 to
+2 ms to make on a PC, once for each program that was compiled.
+
+nm_air_cache_pack_info reads from the first entry of a pack which driver version
+it is for. The next commit uses it for a log line.
+
+NM_AIR_HARVEST_FC_LOG is gone. Nothing called the function behind it any more,
+and its unit test failed for that reason.
+
+Checked on a PC: 400 programs of the desktop's libraries, one with a linked
+and one with a stitched function among them, made again from the line alone
+have the same key and the same machine code.
+---
+ .../include/air_to_nir/air_cache_cabi.h       |  39 ++-
+ cpp/air-to-nir/src/air_cache.cpp              | 245 +++++++++++++++++-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 123 +--------
+ .../tests/test_air_shared_compile.cpp         |  11 +-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     | 125 ---------
+ .../NativeAdrenoMetalV2.mm                    |   2 +-
+ 6 files changed, 274 insertions(+), 271 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index bb545a4..6c6c108 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(11) /* v11: dynamic multi-slot threadgroup bases via slot-31 UBO + Selected ptr fix */
++#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: an entry ends with the description of its program (nm_air_request_describe) */
+ #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+ #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+ 
+@@ -60,6 +60,20 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+                                            int allow_mmap,
+                                            NmAirCompiledShader *out_shader);
+ 
++typedef struct NmAirPackInfo {
++    uint32_t programs;
++    uint64_t bytes;
++    char     revision[256]; /* nm_air_compiler_revision() of the driver its first program was compiled by */
++} NmAirPackInfo;
++
++/* What the pack at pack_path is, for a log line: NM_AIR_CACHE_HIT = it is for this driver version and chip,
++ * NM_AIR_CACHE_ERR_MISMATCH = for others, or empty (pack_air_cache.py makes no mixed pack), NM_AIR_CACHE_MISS = there is no
++ * file, otherwise it cannot be read. The loaders do not rely on this: they check every program by itself. */
++NmAirCacheStatus nm_air_cache_pack_info(const char *pack_path,
++                                        uint32_t chip_id,
++                                        int allow_mmap,
++                                        NmAirPackInfo *out_info);
++
+ /* Atomically persist a compiled IR3 shader + reflection to `<cache_dir>/<h01>/<h23>/<hex>.nmir3`
+  * via unique temp file + POSIX atomic rename. Not flushed to storage: the loader refuses an entry whose SHA-256 does
+  * not match, so one torn by a power loss is a miss. */
+@@ -67,6 +81,23 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                     const NmAirCacheKey *key,
+                                     const NmAirCompiledShader *shader);
+ 
++/* The same, and the entry says which program it is: it ends with nm_air_request_describe(req). */
++NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
++                                       const NmAirCacheKey *key,
++                                       const NmAirCompiledShader *shader,
++                                       const NmAirCompileRequest *req);
++
++/* Which program a request asks for, as one line of JSON without the program itself:
++ *   {"fn":"name","flags":N,"local_size":[x,y,z],"lib":"<hash>","code":"<hash>","fcs":[[index,type,"hex"],...]}
++ * "lib" is nm_air_metallib_digest() of its library, "code" the SHA-256 of its bitcode; a request with linked or stitched
++ * functions has "linked" / "stitched" too. With the same libraries at hand the request can be made again, on another machine
++ * and for another driver version (tools/nm_air_build_programs.cpp). free() it. NULL: this request cannot be described. */
++char *nm_air_request_describe(const NmAirCompileRequest *req);
++
++/* Names a Metal library: SHA-256 over the names and hashes of its functions, sorted. The hash of the file itself would take
++ * a second for the largest ones. */
++NmAirStatus nm_air_metallib_digest(const uint8_t *metallib_bytes, size_t metallib_size, uint8_t out_digest[32]);
++
+ /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
+  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store
+  * on NM_AIR_OK. Never caches Contract 7 errors. */
+@@ -87,9 +118,9 @@ enum NmAirSharedHow {
+ /* Compile with the one compiler the process has for this chip; it is made on first use. Any number of threads may call this
+  * at the same time; no lock is held during a compile. `key` (nm_air_cache_compute_key) may be NULL; with it, a request that
+  * another thread is compiling at this moment is not compiled again, and with `cache_dir` (may be NULL) the result is stored
+- * there before it stops counting as running, so that an equal request finds it in one of the two places at any moment. At most
+- * two programs that need hundreds of megabytes are compiled at once, small ones are not limited. `out_how` (may be NULL):
+- * NmAirSharedHow. */
++ * there (nm_air_cache_store_ex) before it stops counting as running, so that an equal request finds it in one of the two
++ * places at any moment. At most two programs that need hundreds of megabytes are compiled at once, small ones are not
++ * limited. `out_how` (may be NULL): NmAirSharedHow. */
+ NmAirStatus nm_air_compile_shared(uint32_t chip_id,
+                                   const NmAirCacheKey *key,
+                                   const NmAirCompileRequest *req,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 5e80748..cd23495 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -249,6 +249,169 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
+     }
+ }
+ 
++// --- nm_air_request_describe -------------------------------------------------------------------------------------------
++constexpr size_t kMaxDescriptionBytes = 1u << 20;
++
++void put_json_text(std::string &out, const std::string &s) {
++    out.push_back('"');
++    for (const char ch : s) {
++        const unsigned char c = static_cast<unsigned char>(ch);
++        if (c == '"' || c == '\\') {
++            out.push_back('\\');
++            out.push_back(ch);
++        } else if (c < 0x20u) {
++            char b[8];
++            std::snprintf(b, sizeof(b), "\\u%04x", c);
++            out += b;
++        } else {
++            out.push_back(ch);
++        }
++    }
++    out.push_back('"');
++}
++
++void put_json_hex(std::string &out, const uint8_t *p, size_t n) {
++    static constexpr char kHex[] = "0123456789abcdef";
++    out.push_back('"');
++    for (size_t i = 0; i < n; ++i) {
++        out.push_back(kHex[p[i] >> 4]);
++        out.push_back(kHex[p[i] & 0xFu]);
++    }
++    out.push_back('"');
++}
++
++void library_digest(const nm::air::MtlbArchive &arc, uint8_t out[32]) {
++    std::vector<std::pair<std::string, std::array<uint8_t, 32>>> fns;
++    fns.reserve(arc.functions.size());
++    for (const auto &fe : arc.functions) {
++        std::array<uint8_t, 32> h{};
++        mtlb_entry_fast_hash(fe, h.data());
++        fns.emplace_back(fe.name, h);
++    }
++    std::sort(fns.begin(), fns.end());
++    std::vector<uint8_t> buf;
++    put_u32(buf, static_cast<uint32_t>(fns.size()));
++    for (const auto &[name, h] : fns) {
++        put_lstr(buf, name);
++        put_bytes(buf, h.data(), h.size());
++    }
++    nm::air::sha256_bytes(buf.data(), buf.size(), out);
++}
++
++// ,"lib":"...","code":"...","fcs":[...]: where a function comes from (a library, or bare code, or neither: a stitched graph of
++// this request) and its constants, in the order of their index as the cache key has them.
++bool put_json_function(std::string &out, const uint8_t *lib, size_t lib_size, const uint8_t *code, size_t code_size,
++                       const std::string &name, const NmAirFuncConstValue *fcs, uint32_t fc_count) {
++    uint8_t digest[32]{};
++    out += ",\"lib\":";
++    if (lib && lib_size > 0) {
++        nm::air::MtlbArchive arc;
++        std::string err;
++        if (!nm::air::parse_mtlb(lib, lib_size, false, arc, err)) return false;
++        library_digest(arc, digest);
++        put_json_hex(out, digest, 32u);
++        const nm::air::MtlbFunctionEntry *fe = arc.find_function(name);
++        if (!fe && arc.functions.size() == 1u) fe = &arc.functions[0];
++        code = fe ? fe->bitcode_ptr : nullptr;
++        code_size = fe ? fe->bitcode_size : 0u;
++    } else {
++        out += "\"\"";
++    }
++    out += ",\"code\":";
++    if (code && code_size > 0) {
++        nm::air::sha256_bytes(code, code_size, digest);
++        put_json_hex(out, digest, 32u);
++    } else {
++        out += "\"\"";
++    }
++    if (fc_count > 0u && !fcs) return false;
++    std::map<uint32_t, const NmAirFuncConstValue *> sorted;
++    for (uint32_t i = 0; i < fc_count; ++i) sorted[fcs[i].index] = &fcs[i];
++    out += ",\"fcs\":[";
++    const char *sep = "[";
++    for (const auto &[index, fc] : sorted) {
++        const uint32_t n = (fc->size > 0u && fc->size <= sizeof(fc->data)) ? fc->size : static_cast<uint32_t>(sizeof(fc->data));
++        out += sep + std::to_string(index) + "," + std::to_string(fc->type) + ",";
++        put_json_hex(out, fc->data, n);
++        out.push_back(']');
++        sep = ",[";
++    }
++    out.push_back(']');
++    return true;
++}
++
++bool put_json_linked(std::string &out, const NmAirLinkedFunction *fns, uint32_t count) {
++    out.push_back('[');
++    for (uint32_t i = 0; i < count; ++i) {
++        const NmAirLinkedFunction &lf = fns[i];
++        const std::string sym = lf.symbol_name ? lf.symbol_name : "";
++        const std::string entry = lf.entry_name ? lf.entry_name : "";
++        out += (i > 0u) ? ",{\"sym\":" : "{\"sym\":";
++        put_json_text(out, sym);
++        out += ",\"fn\":";
++        put_json_text(out, entry);
++        if (!put_json_function(out, lf.metallib_bytes, lf.metallib_size, lf.bitcode_bytes, lf.bitcode_size,
++                               strip_vis_suffix(entry.empty() ? sym : entry), lf.func_constants, lf.func_constant_count)) {
++            return false;
++        }
++        out.push_back('}');
++    }
++    out.push_back(']');
++    return true;
++}
++
++// "" when the request has something the description has no word for.
++std::string describe_request(const NmAirCompileRequest &req) {
++    if (req.missing_linked_function_count > 0u || req.visible_function_table_count > 0u ||
++        (req.linked_function_count > 0u && !req.linked_functions) ||
++        (req.stitched_function_count > 0u && !req.stitched_functions)) {
++        return {};
++    }
++    const std::string name = req.function_name ? req.function_name : "";
++    std::string out = "{\"fn\":";
++    put_json_text(out, name);
++    out += ",\"flags\":" + std::to_string(req.flags & kSemanticCompileFlagsMask) + ",\"local_size\":[" +
++           std::to_string(req.local_size_override[0]) + "," + std::to_string(req.local_size_override[1]) + "," +
++           std::to_string(req.local_size_override[2]) + "]";
++    if (!put_json_function(out, req.metallib_bytes, req.metallib_size, req.bitcode_bytes, req.bitcode_size, name,
++                           req.func_constants, req.func_constant_count)) {
++        return {};
++    }
++    if (req.linked_function_count > 0u) {
++        out += ",\"linked\":";
++        if (!put_json_linked(out, req.linked_functions, req.linked_function_count)) return {};
++    }
++    if (req.stitched_function_count > 0u) {
++        // Each graph: its symbol, the node it returns, the nodes as [callee,[[is input,index],...]], its functions.
++        out += ",\"stitched\":[";
++        for (uint32_t g = 0; g < req.stitched_function_count; ++g) {
++            const NmAirStitchGraph &sg = req.stitched_functions[g];
++            if (!sg.symbol_name || (sg.node_count > 0u && !sg.nodes) || (sg.function_count > 0u && !sg.functions)) return {};
++            out += (g > 0u) ? ",{\"sym\":" : "{\"sym\":";
++            put_json_text(out, sg.symbol_name);
++            out += ",\"output\":" + std::to_string(sg.output_node_index) + ",\"nodes\":[";
++            for (uint32_t n = 0; n < sg.node_count; ++n) {
++                const NmAirStitchNode &node = sg.nodes[n];
++                if (!node.callee_name || (node.arg_count > 0u && !node.args)) return {};
++                out += (n > 0u) ? ",[" : "[";
++                put_json_text(out, node.callee_name);
++                out += ",[";
++                for (uint32_t a = 0; a < node.arg_count; ++a) {
++                    out += (a > 0u) ? ",[" : "[";
++                    out += (node.args[a].is_input ? "1," : "0,") + std::to_string(node.args[a].index) + "]";
++                }
++                out += "]]";
++            }
++            out += "],\"functions\":";
++            if (!put_json_linked(out, sg.functions, sg.function_count)) return {};
++            out.push_back('}');
++        }
++        out.push_back(']');
++    }
++    out.push_back('}');
++    return (out.size() <= kMaxDescriptionBytes) ? out : std::string();
++}
++
+ bool mkdir_p(const std::string &path) {
+     if (path.empty()) return false;
+     std::string cur;
+@@ -758,9 +921,30 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     return NM_AIR_OK;
+ }
+ 
++char *nm_air_request_describe(const NmAirCompileRequest *req) {
++    const std::string s = req ? describe_request(*req) : std::string();
++    return s.empty() ? nullptr : strdup(s.c_str());
++}
++
++NmAirStatus nm_air_metallib_digest(const uint8_t *metallib_bytes, size_t metallib_size, uint8_t out_digest[32]) {
++    if (!metallib_bytes || metallib_size == 0 || !out_digest) return NM_AIR_ERR_INVALID_ARGUMENT;
++    nm::air::MtlbArchive arc;
++    std::string err;
++    if (!nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) return NM_AIR_ERR_INVALID_MTLB;
++    library_digest(arc, out_digest);
++    return NM_AIR_OK;
++}
++
+ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                     const NmAirCacheKey *key,
+                                     const NmAirCompiledShader *shader) {
++    return nm_air_cache_store_ex(cache_dir, key, shader, nullptr);
++}
++
++NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
++                                       const NmAirCacheKey *key,
++                                       const NmAirCompiledShader *shader,
++                                       const NmAirCompileRequest *req) {
+     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
+         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+         return NM_AIR_CACHE_ERR_INVALID;
+@@ -873,6 +1057,8 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+     for (uint32_t i = 0; i < r.imm_word_count; ++i) {
+         put_u32(payload, r.imm_words[i]);
+     }
++    const std::string description = req ? describe_request(*req) : std::string();
++    put_bytes(payload, description.data(), description.size());
+ 
+     // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
+     if (payload.size() > kMaxCacheFileBytes - 128u) {
+@@ -894,8 +1080,8 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+     put_u32(file_buf, r.ubo_range_count);
+     put_u32(file_buf, r.inline_sampler_count);
+     put_u32(file_buf, r.imm_word_count);
+-    put_u32(file_buf, 0u); // reserved0
+-    put_u32(file_buf, 0u); // reserved1
++    put_u32(file_buf, static_cast<uint32_t>(description.size()));
++    put_u32(file_buf, 0u); // reserved
+     put_bytes(file_buf, key->bytes, 32);
+     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
+ 
+@@ -978,21 +1164,21 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+     uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
+     uint32_t payload_bytes = 0, rev_len = 0, ir3_len = 0;
+     uint32_t n_bind = 0, n_in = 0, n_out = 0, n_fc = 0, n_ubo = 0, n_ismp = 0, n_imm = 0;
+-    uint32_t rsv0 = 0, rsv1 = 0;
++    uint32_t description_len = 0, rsv = 0;
+     uint8_t file_key[32]{}, file_sha[32]{};
+     const bool hdr_ok =
+         rd.get_u32(magic) && rd.get_u32(fmt_ver) && rd.get_u32(cabi_ver) && rd.get_u32(file_chip) &&
+         rd.get_u32(payload_bytes) && rd.get_u32(rev_len) && rd.get_u32(ir3_len) &&
+         rd.get_u32(n_bind) && rd.get_u32(n_in) && rd.get_u32(n_out) && rd.get_u32(n_fc) &&
+         rd.get_u32(n_ubo) && rd.get_u32(n_ismp) && rd.get_u32(n_imm) &&
+-        rd.get_u32(rsv0) && rd.get_u32(rsv1) &&
++        rd.get_u32(description_len) && rd.get_u32(rsv) &&
+         rd.get_bytes(file_key, 32) && rd.get_bytes(file_sha, 32);
+     if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return NM_AIR_CACHE_ERR_CORRUPT;
+     if (fmt_ver != NM_AIR_CACHE_FORMAT_VERSION || cabi_ver != NM_AIR_CABI_VERSION || file_chip != chip_id) {
+         return NM_AIR_CACHE_ERR_MISMATCH;
+     }
+     if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
+-    if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
++    if (rsv != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
+     if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+         return NM_AIR_CACHE_ERR_CORRUPT;
+     }
+@@ -1121,7 +1307,8 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+     }
+ 
+-    if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
++    // The description at the end is for tools; here only its length counts.
++    if (rd.pos > raw_size || raw_size - rd.pos != description_len) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+     return NM_AIR_CACHE_HIT;
+ }
+ 
+@@ -1222,6 +1409,16 @@ static NmAirCacheStatus pread_all(int fd, uint8_t *dst, size_t len, uint64_t off
+     return NM_AIR_CACHE_HIT;
+ }
+ 
++// `len` bytes of the pack at `off`, copied, so that what is checked is what is used.
++static NmAirCacheStatus pack_read(const MappedAirPack &pack, uint8_t *dst, size_t len, uint64_t off) {
++    if (off > pack.file_size || len > pack.file_size - off) return NM_AIR_CACHE_ERR_CORRUPT;
++    if (pack.mapped_base) {
++        std::memcpy(dst, pack.mapped_base + off, len);
++        return NM_AIR_CACHE_HIT;
++    }
++    return (pack.fd >= 0) ? pread_all(pack.fd, dst, len, off) : NM_AIR_CACHE_ERR_IO;
++}
++
+ struct ScopedFd {
+     int fd = -1;
+     explicit ScopedFd(int f) : fd(f) {}
+@@ -1389,13 +1586,8 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+             // Read/copy matched blob once into a local snapshot so SHA-256 verification and
+             // deserialization operate on immutable bytes with zero TOCTOU or SIGBUS risk.
+             std::vector<uint8_t> blob_copy(static_cast<size_t>(sz));
+-            if (pack->mapped_base != nullptr) {
+-                std::memcpy(blob_copy.data(), pack->mapped_base + off, static_cast<size_t>(sz));
+-            } else if (pack->fd >= 0) {
+-                const NmAirCacheStatus rst = pread_all(pack->fd, blob_copy.data(), static_cast<size_t>(sz), off);
+-                if (rst != NM_AIR_CACHE_HIT) return rst;
+-            } else {
+-                return NM_AIR_CACHE_ERR_IO;
++            if (const NmAirCacheStatus rst = pack_read(*pack, blob_copy.data(), blob_copy.size(), off); rst != NM_AIR_CACHE_HIT) {
++                return rst;
+             }
+             return decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);
+         }
+@@ -1403,6 +1595,31 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+     return NM_AIR_CACHE_MISS;
+ }
+ 
++NmAirCacheStatus nm_air_cache_pack_info(const char *pack_path,
++                                        uint32_t chip_id,
++                                        int allow_mmap,
++                                        NmAirPackInfo *out_info) {
++    if (!pack_path || !pack_path[0] || !out_info) return NM_AIR_CACHE_ERR_INVALID;
++    std::memset(out_info, 0, sizeof(*out_info));
++    std::shared_ptr<const MappedAirPack> pack;
++    if (const NmAirCacheStatus st = get_mapped_pack(pack_path, allow_mmap != 0, pack); st != NM_AIR_CACHE_HIT) return st;
++    out_info->programs = pack->count;
++    out_info->bytes = pack->file_size;
++    if (pack->count == 0u) return NM_AIR_CACHE_ERR_MISMATCH;
++    uint8_t head[128];
++    const uint64_t first = rd_le64(pack->index_base + kPackHeaderBytes + NM_AIR_CACHE_KEY_BYTES);
++    if (const NmAirCacheStatus st = pack_read(*pack, head, sizeof(head), first); st != NM_AIR_CACHE_HIT) return st;
++    const uint32_t revision_len = rd_le32(head + 20);
++    if (rd_le32(head) != kCacheMagic || revision_len >= sizeof(out_info->revision)) return NM_AIR_CACHE_ERR_CORRUPT;
++    if (const NmAirCacheStatus st = pack_read(*pack, reinterpret_cast<uint8_t *>(out_info->revision), revision_len, first + sizeof(head));
++        st != NM_AIR_CACHE_HIT) {
++        return st;
++    }
++    const bool fits = rd_le32(head + 4) == NM_AIR_CACHE_FORMAT_VERSION && rd_le32(head + 8) == NM_AIR_CABI_VERSION &&
++                      rd_le32(head + 12) == chip_id && std::strcmp(out_info->revision, nm_air_compiler_revision()) == 0;
++    return fits ? NM_AIR_CACHE_HIT : NM_AIR_CACHE_ERR_MISMATCH;
++}
++
+ NmAirCacheStatus nm_air_cache_load_pack(const char *pack_path,
+                                         uint32_t chip_id,
+                                         const NmAirCacheKey *key,
+@@ -1442,7 +1659,7 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+ 
+     NmAirStatus st = nm_air_compile(compiler, req, out_shader);
+     if (st == NM_AIR_OK && have_key) {
+-        (void)nm_air_cache_store(cache_dir, &key, out_shader);
++        (void)nm_air_cache_store_ex(cache_dir, &key, out_shader, req);
+     }
+     return st;
+ }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 7ba42a2..9fbce8f 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -13,12 +13,10 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+-#include <fcntl.h>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+ #include <type_traits>
+-#include <unistd.h>
+ #include <unordered_map>
+ #include <unordered_set>
+ #if defined(__APPLE__)
+@@ -90,125 +88,6 @@ uint32_t last_bit_u32(uint32_t mask) {
+     }
+     return b;
+ }
+-
+-constexpr uint32_t kHarvestSemanticFlagsMask =
+-    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
+-
+-std::mutex g_fc_harvest_mu;
+-std::unordered_set<std::string> g_fc_harvest_seen;
+-
+-std::string json_escape_ident(const std::string &s) {
+-    std::string out;
+-    out.reserve(s.size() + 4u);
+-    for (unsigned char ch : s) {
+-        if (ch == '\\') out += "\\\\";
+-        else if (ch == '"') out += "\\\"";
+-        else if (ch < 0x20u || ch >= 0x80u) {
+-            char b[8];
+-            std::snprintf(b, sizeof(b), "\\u%04x", ch);
+-            out += b;
+-        } else {
+-            out.push_back(static_cast<char>(ch));
+-        }
+-    }
+-    return out;
+-}
+-
+-// Opt-in specialization logger, active only when NM_AIR_HARVEST_FC_LOG names a file. Appends one JSONL
+-// record per distinct successful specialized compile in the format nm_air_precompile --fc-manifest
+-// reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
+-// other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
+-// reproduce them).
+-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
+-                          const nm::air::MtlbArchive &arc,
+-                          const std::string &fn_name) {
+-    const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
+-    if (!log_path || log_path[0] == '\0') return;
+-    if (!req || !req->metallib_bytes || req->metallib_size == 0 || fn_name.empty()) return;
+-    if (arc.slice_size == 0 || arc.slice_offset > req->metallib_size ||
+-        arc.slice_size > req->metallib_size - arc.slice_offset) {
+-        return;
+-    }
+-    if (req->linked_function_count > 0 || req->visible_function_table_count > 0 ||
+-        req->stitched_function_count > 0) {
+-        return;
+-    }
+-    const bool has_special =
+-        (req->func_constant_count > 0 && req->func_constants != nullptr) ||
+-        req->local_size_override[0] != 0u || req->local_size_override[1] != 0u ||
+-        req->local_size_override[2] != 0u ||
+-        (req->flags & (NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4)) != 0u;
+-    if (!has_special) return;
+-
+-    uint8_t digest[32]{};
+-    nm::air::sha256_bytes(req->metallib_bytes + arc.slice_offset, arc.slice_size, digest);
+-    static constexpr char kHex[] = "0123456789abcdef";
+-    char sha_hex[65];
+-    for (int i = 0; i < 32; ++i) {
+-        sha_hex[i * 2] = kHex[(digest[i] >> 4) & 0xFu];
+-        sha_hex[i * 2 + 1] = kHex[digest[i] & 0xFu];
+-    }
+-    sha_hex[64] = '\0';
+-
+-    std::map<uint32_t, NmAirFuncConstValue> canon_fcs;
+-    for (uint32_t i = 0; i < req->func_constant_count; ++i) {
+-        canon_fcs[req->func_constants[i].index] = req->func_constants[i];
+-    }
+-
+-    const uint32_t sem_flags = req->flags & kHarvestSemanticFlagsMask;
+-    std::string line;
+-    line.reserve(256u + canon_fcs.size() * 48u);
+-    line += "{\"metallib_sha256\":\"";
+-    line += sha_hex;
+-    line += "\",\"fn\":\"";
+-    line += json_escape_ident(fn_name);
+-    line += "\",\"flags\":";
+-    line += std::to_string(sem_flags);
+-    line += ",\"local_size\":[";
+-    line += std::to_string(req->local_size_override[0]);
+-    line.push_back(',');
+-    line += std::to_string(req->local_size_override[1]);
+-    line.push_back(',');
+-    line += std::to_string(req->local_size_override[2]);
+-    line += "],\"fcs\":[";
+-    bool first = true;
+-    for (const auto &[idx, fc] : canon_fcs) {
+-        if (!first) line.push_back(',');
+-        first = false;
+-        const uint32_t valid = (fc.size > 0u && fc.size <= 16u) ? fc.size : 16u;
+-        line.push_back('[');
+-        line += std::to_string(idx);
+-        line.push_back(',');
+-        line += std::to_string(fc.type);
+-        line += ",\"";
+-        for (uint32_t b = 0; b < valid; ++b) {
+-            line.push_back(kHex[(fc.data[b] >> 4) & 0xFu]);
+-            line.push_back(kHex[fc.data[b] & 0xFu]);
+-        }
+-        line += "\"]";
+-    }
+-    line += "]}\n";
+-
+-    std::lock_guard<std::mutex> lk(g_fc_harvest_mu);
+-    const std::string dedup_key = std::string(log_path) + '\0' + line;
+-    if (g_fc_harvest_seen.size() < 4096u) {
+-        if (!g_fc_harvest_seen.insert(dedup_key).second) return;
+-    } else if (g_fc_harvest_seen.count(dedup_key)) {
+-        return;
+-    }
+-
+-    const int fd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+-    if (fd < 0) return;
+-    size_t off = 0u;
+-    while (off < line.size()) {
+-        const ssize_t n = ::write(fd, line.data() + off, line.size() - off);
+-        if (n <= 0) break;
+-        off += static_cast<size_t>(n);
+-    }
+-    ::close(fd);
+-}
+ } // namespace
+ 
+ struct NmAirCompiler {
+@@ -2503,7 +2382,7 @@ NmAirStatus nm_air_compile_shared(uint32_t chip_id,
+     if (compile) {
+         nm::air::RunningCompiles::publish(*compile, st, *out_shader);   // threads that wait do not wait for the disk
+         if (st == NM_AIR_OK && cache_dir && cache_dir[0]) {
+-            const NmAirCacheStatus kept = nm_air_cache_store(cache_dir, key, out_shader);
++            const NmAirCacheStatus kept = nm_air_cache_store_ex(cache_dir, key, out_shader, req);
+             how |= (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT) ? NM_AIR_SHARED_STORED : NM_AIR_SHARED_STORE_FAILED;
+         }
+         s.running.leave(id);
+diff --git a/cpp/air-to-nir/tests/test_air_shared_compile.cpp b/cpp/air-to-nir/tests/test_air_shared_compile.cpp
+index 6ca7ab8..5e758e4 100644
+--- a/cpp/air-to-nir/tests/test_air_shared_compile.cpp
++++ b/cpp/air-to-nir/tests/test_air_shared_compile.cpp
+@@ -15,10 +15,10 @@
+ #define parse_air_bitcode standin_parse_air_bitcode
+ #define parse_air_metadata standin_parse_air_metadata
+ #define compile_air_entry_to_ir3 standin_compile
+-#define nm_air_cache_store standin_cache_store
++#define nm_air_cache_store_ex standin_cache_store
+ #include "../src/air_to_nir_cabi.cpp"
+-#undef nm_air_cache_store
+-extern "C" NmAirCacheStatus nm_air_cache_store(const char *, const NmAirCacheKey *, const NmAirCompiledShader *);
++#undef nm_air_cache_store_ex
++extern "C" NmAirCacheStatus nm_air_cache_store_ex(const char *, const NmAirCacheKey *, const NmAirCompiledShader *, const NmAirCompileRequest *);
+ #endif
+ 
+ #include <algorithm>
+@@ -145,9 +145,10 @@ LoweringResult standin_compile(void *, uint32_t chip_id, const AirModule &, cons
+ }
+ } // namespace nm::air
+ 
+-extern "C" NmAirCacheStatus standin_cache_store(const char *dir, const NmAirCacheKey *key, const NmAirCompiledShader *shader) {
++extern "C" NmAirCacheStatus standin_cache_store(const char *dir, const NmAirCacheKey *key, const NmAirCompiledShader *shader,
++                                                const NmAirCompileRequest *req) {
+     if (gBeforeStore) gBeforeStore();
+-    return nm_air_cache_store(dir, key, shader);
++    return nm_air_cache_store_ex(dir, key, shader, req);
+ }
+ 
+ namespace {
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index ca903cf..5a3064d 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -3012,130 +3012,6 @@ bool test_sccp_fc_pruning_cyclic_cfg(struct ir3_compiler *ir3) {
+ }
+ 
+ 
+-// Opt-in NM_AIR_HARVEST_FC_LOG: every successful compile that needed function constants, a local size
+-// override or a raster sample count is appended once as a JSONL record that nm_air_precompile
+-// --fc-manifest accepts. Records carry only the MTLB slice SHA-256, the function name, semantic flags,
+-// local size and FC bytes; requests with linked/stitched/VFT functions are not recorded.
+-bool test_fc_harvest_log() {
+-    using namespace nm_test_fixture;
+-    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+-        {"fc_spec_fs", 1, kBcFcSpecialized, sizeof(kBcFcSpecialized), true},
+-        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+-        {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+-    });
+-    uint8_t digest[32]{};
+-    sha256_bytes(mtlb.data(), mtlb.size(), digest); // a synthetic MTLB is its own slice
+-    static constexpr char kHex[] = "0123456789abcdef";
+-    std::string expected_sha(64u, '0');
+-    for (size_t i = 0; i < 32u; ++i) {
+-        expected_sha[i * 2u] = kHex[(digest[i] >> 4) & 0xFu];
+-        expected_sha[i * 2u + 1u] = kHex[digest[i] & 0xFu];
+-    }
+-
+-    NmAirCompiler *comp = nullptr;
+-    if (nm_air_compiler_create(NM_AIR_CHIP_ADRENO_740, &comp) != NM_AIR_OK || !comp) {
+-        std::fprintf(stderr, "[FAIL] fc-harvest nm_air_compiler_create failed\n");
+-        return false;
+-    }
+-    const uint32_t base_flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+-    auto compile = [&](const char *fn, const uint32_t *mode_val, uint32_t extra_flags,
+-                       const NmAirLinkedFunction *lf) -> NmAirStatus {
+-        NmAirFuncConstValue fc{};
+-        fc.index = 0u;
+-        fc.type = NM_AIR_FC_UINT32;
+-        fc.size = 4u;
+-        if (mode_val) std::memcpy(fc.data, mode_val, 4u);
+-        NmAirCompileRequest req{};
+-        req.metallib_bytes = mtlb.data();
+-        req.metallib_size = mtlb.size();
+-        req.function_name = fn;
+-        req.flags = base_flags | extra_flags;
+-        req.func_constants = mode_val ? &fc : nullptr;
+-        req.func_constant_count = mode_val ? 1u : 0u;
+-        req.linked_functions = lf;
+-        req.linked_function_count = lf ? 1u : 0u;
+-        NmAirCompiledShader sh{};
+-        const NmAirStatus st = nm_air_compile(comp, &req, &sh);
+-        nm_air_shader_free(&sh);
+-        return st;
+-    };
+-
+-    const char *tmp_root = std::getenv("TMPDIR");
+-    const std::string log_path = std::string(tmp_root && tmp_root[0] ? tmp_root : "/tmp") +
+-                                 "/nm_air_fc_harvest_" + std::to_string(static_cast<unsigned long>(::getpid())) + ".jsonl";
+-    ::unlink(log_path.c_str());
+-
+-    bool ok = true;
+-    const uint32_t v2 = 2u, v3 = 3u, v4 = 4u, v5 = 5u;
+-    // Logger inactive without the environment variable.
+-    if (compile("fc_spec_fs", &v5, 0u, nullptr) != NM_AIR_OK || ::access(log_path.c_str(), F_OK) == 0) {
+-        std::fprintf(stderr, "[FAIL] fc-harvest compile without NM_AIR_HARVEST_FC_LOG failed or wrote a log\n");
+-        ok = false;
+-    }
+-
+-    ::setenv("NM_AIR_HARVEST_FC_LOG", log_path.c_str(), 1);
+-    NmAirLinkedFunction lf{};
+-    lf.symbol_name = "ColorConvert_f32";
+-    lf.entry_name = "ColorConvert_f32";
+-    lf.bitcode_bytes = kBcSiblingV2;
+-    lf.bitcode_size = sizeof(kBcSiblingV2);
+-    const struct {
+-        const char *fn;
+-        const uint32_t *mode;
+-        uint32_t extra_flags;
+-        const NmAirLinkedFunction *lf;
+-        NmAirStatus want;
+-    } steps[] = {
+-        {"fc_spec_fs", nullptr, 0u, nullptr, NM_AIR_ERR_MISSING_REQUIRED_FC}, // failure: not recorded
+-        {"fc_spec_fs", &v2, NM_AIR_FLAG_CAPTURE_DISASM, nullptr, NM_AIR_OK},  // non-semantic flag masked off
+-        {"fc_spec_fs", &v2, 0u, nullptr, NM_AIR_OK},                          // duplicate: deduplicated
+-        {"fc_spec_fs", &v3, 0u, nullptr, NM_AIR_OK},                          // new FC value: 2nd record
+-        {"fc_spec_fs", &v4, 0u, &lf, NM_AIR_OK},                              // linked functions: not recorded
+-        {"fragment_main", nullptr, 0u, nullptr, NM_AIR_OK},                   // nothing specialized: not recorded
+-    };
+-    for (const auto &stp : steps) {
+-        const NmAirStatus st = compile(stp.fn, stp.mode, stp.extra_flags, stp.lf);
+-        if (st != stp.want) {
+-            std::fprintf(stderr, "[FAIL] fc-harvest %s compile: st=%d want %d\n", stp.fn, st, stp.want);
+-            ok = false;
+-        }
+-    }
+-    ::unsetenv("NM_AIR_HARVEST_FC_LOG");
+-    nm_air_compiler_destroy(comp);
+-
+-    std::vector<std::string> lines;
+-    {
+-        std::ifstream ifs(log_path);
+-        std::string ln;
+-        while (std::getline(ifs, ln)) {
+-            if (!ln.empty()) lines.push_back(ln);
+-        }
+-    }
+-    ::unlink(log_path.c_str());
+-    if (!ok) return false;
+-
+-    const std::string head = "{\"metallib_sha256\":\"" + expected_sha + "\",\"fn\":\"fc_spec_fs\",\"flags\":" +
+-                             std::to_string(base_flags) + ",\"local_size\":[0,0,0],\"fcs\":[[0," +
+-                             std::to_string(static_cast<uint32_t>(NM_AIR_FC_UINT32)) + ",\"";
+-    const std::string exp0 = head + "02000000\"]]}";
+-    const std::string exp1 = head + "03000000\"]]}";
+-    if (lines.size() != 2u || lines[0] != exp0 || lines[1] != exp1) {
+-        std::fprintf(stderr, "[FAIL] fc-harvest JSONL mismatch (lines=%zu)\n  got[0]=%s\n  exp[0]=%s\n  got[1]=%s\n  exp[1]=%s\n",
+-                     lines.size(), lines.size() > 0 ? lines[0].c_str() : "<none>", exp0.c_str(),
+-                     lines.size() > 1 ? lines[1].c_str() : "<none>", exp1.c_str());
+-        return false;
+-    }
+-    for (const auto &ln : lines) {
+-        if (ln.find('/') != std::string::npos) {
+-            std::fprintf(stderr, "[FAIL] fc-harvest record contains a path: %s\n", ln.c_str());
+-            return false;
+-        }
+-    }
+-    std::printf("[PASS] NM_AIR_HARVEST_FC_LOG: opt-in, slice SHA-256, semantic flag mask, dedup, "
+-                "skips failures/linked/unspecialized, no paths\n");
+-    return true;
+-}
+-
+ // Resource arrays and texture pointer provenance:
+ //     (a) array<texture2d<float>, 3> pointer copied via llvm.memcpy into LocalAlloca + dynamic index sample
+ //         (direct clean-room repro of `load from invalid/untracked pointer origin (ptr_kind=Texture, res_tid=2)`!)
+@@ -5919,7 +5795,6 @@ int main() {
+     if (!test_sibling_mtlb_visible_functions()) ++failures;
+     if (!test_linked_fn_itanium_and_specialized_names()) ++failures;
+     if (!test_sccp_fc_pruning_cyclic_cfg(ir3)) ++failures;
+-    if (!test_fc_harvest_log()) ++failures;
+     if (!test_resource_array_args_and_texture_provenance(ir3)) ++failures;
+     if (!test_opaque_pointer_texture_arg(ir3)) ++failures;
+     if (!test_readonly_ssbo_can_reorder(ir3)) ++failures;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 49cadde..770ad22 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19474,7 +19474,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+                 if (ast == NM_AIR_OK && haveKey && cacheDir) {
+                     // Persist cold-compiled shaders into writable cacheDir only (never touch read-only seedDir).
+-                    const NmAirCacheStatus kept = nm_air_cache_store(cacheDir, &cacheKey, &compiled);
++                    const NmAirCacheStatus kept = nm_air_cache_store_ex(cacheDir, &cacheKey, &compiled, &req);
+                     (kept == NM_AIR_CACHE_STORED || kept == NM_AIR_CACHE_HIT ? sAirCacheStored : sAirCacheStoreFailed)
+                         .fetch_add(1u, std::memory_order_relaxed);
+                 }

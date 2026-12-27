@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:48:05 +0200
+Subject: [PATCH 195/211] Function names of any length: one name pool instead
+ of a 256-byte field
+
+nm_air_metallib_list_functions copied every function name into a 256-byte
+field, so a longer name was cut and the library kept the function under
+the cut name. newFunctionWithName: with the whole name then gave nil,
+which Metal reports without an NSError: Core Image logs "Metal function
+creation/specialization failed: (null)" and the picture is not drawn.
+Core Image joins the names of the filters it fuses into one; the glow,
+shadow and blend chain that IconServices uses for folder icons has a
+287-byte name (five failures in one session on the Adreno 840), HDR photo
+chains with 365 and 441 bytes are known from other ports.
+
+- NmAirFunctionDesc.name is a pointer. The descriptors and all names share
+  one allocation, so nm_air_metallib_free_functions stays one free().
+- nm_v2_wrap_air_bitcode_as_mtlb takes a name of up to 65534 bytes, all
+  that the NAME tag's 16-bit length can hold (4095 before).
+- newFunctionWithName: with a name the library does not hold logs
+  "nmv2-nofn no function named ...", each name once and at most 4 names in
+  a process. The first name over 255 bytes in a process logs
+  "nmv2-longname a function name of N bytes is kept whole: ...".
+
+No switch: a plain fix. The compiler and the disk cache key already work
+with the whole name, so the cache revision does not change.
+
+Method: UniXNU/NativeMetal 80ef94b38e (BSD-2-Clause-Patent).
+
+Tests: cpp/air-to-nir/tests/test_air_long_names.cpp (needs no Mesa) lists
+16 functions with names of 1 to 65534 bytes, two of which differ only
+after byte 255; each comes back whole and is found by that name by the
+parser, the constants query and the cache key. It fails on the code
+before. The ObjC runtime test covers the unknown name and its one log
+line, the wrapper's limit, and, with the AIR compiler linked, a 287-byte
+name through newLibraryWithData:.
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |   2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  14 +-
+ cpp/air-to-nir/tests/test_air_long_names.cpp  | 155 ++++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    |  43 ++++-
+ .../tests/nmv2_objc_runtime_test.mm           |  40 +++++
+ 5 files changed, 247 insertions(+), 7 deletions(-)
+ create mode 100644 cpp/air-to-nir/tests/test_air_long_names.cpp
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index e7959f7..3ee970b 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -451,7 +451,7 @@ typedef struct NmAirCompiledShader {
+ } NmAirCompiledShader;
+ 
+ typedef struct NmAirFunctionDesc {
+-    char     name[256];
++    const char *name;       /* The whole name, never NULL; it lives and is freed with the array it came in. */
+     uint32_t stage;         /* NmAirShaderStage */
+     uint32_t air_major;
+     uint32_t air_minor;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 66f500f..b47e2a1 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -469,13 +469,21 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+ 
+     if (arc.functions.empty()) return NM_AIR_OK;
+ 
+-    auto *arr = static_cast<NmAirFunctionDesc *>(
+-        std::calloc(arc.functions.size(), sizeof(NmAirFunctionDesc)));
++    // One allocation: the descriptors, then every name in full. Core Image joins the names of the filters it fuses
++    // (287, 365, 441 bytes seen) and asks for the function by that whole name, so a name is never cut to a fixed size.
++    // The sizes cannot overflow: the parser takes at most 512 MiB, and every name comes from those bytes.
++    const size_t desc_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
++    size_t name_bytes = 0;
++    for (const auto &f : arc.functions) name_bytes += f.name.size() + 1u;
++    auto *arr = static_cast<NmAirFunctionDesc *>(std::calloc(1u, desc_bytes + name_bytes));
+     if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
++    char *names = reinterpret_cast<char *>(arr) + desc_bytes;
+ 
+     for (size_t i = 0; i < arc.functions.size(); ++i) {
+         const auto &f = arc.functions[i];
+-        std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", f.name.c_str());
++        std::memcpy(names, f.name.c_str(), f.name.size() + 1u);
++        arr[i].name = names;
++        names += f.name.size() + 1u;
+         arr[i].stage = f.type;
+         arr[i].air_major = f.air_major;
+         arr[i].air_minor = f.air_minor;
+diff --git a/cpp/air-to-nir/tests/test_air_long_names.cpp b/cpp/air-to-nir/tests/test_air_long_names.cpp
+new file mode 100644
+index 0000000..e8aae2c
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_long_names.cpp
+@@ -0,0 +1,155 @@
++// SPDX-License-Identifier: MIT
++// Function names of every length a metallib can hold come back whole from nm_air_metallib_list_functions, and the
++// function is found by that name. Core Image joins the names of the filters it fuses into one (287, 365 and 441 bytes
++// were seen) and asks for the function by the whole name; the table kept 255 bytes before.
++// Needs no Mesa: link mtlb_parser.cpp, bitcode_reader.cpp, air_metadata.cpp, air_to_nir_cabi.cpp and air_cache.cpp.
++#include "air_to_nir/air_cache_cabi.h"
++#include "air_to_nir/air_to_nir.hpp"
++#include "air_to_nir/air_to_nir_cabi.h"
++#include "air_to_nir/mtlb_parser.hpp"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#ifndef NM_AIR_HAS_MESA
++// nm_air_compile's back end lives in the files that need Mesa. No test here compiles a shader.
++namespace nm::air {
++LoweringResult compile_air_entry_to_ir3(void *, uint32_t, const AirModule &, const AirEntryPointMeta &,
++                                        const LoweringOptions &, void *) {
++    return {};
++}
++} // namespace nm::air
++#endif
++
++namespace {
++
++int g_checks = 0, g_fails = 0;
++void check(bool ok, const char *what, size_t n) {
++    ++g_checks;
++    if (!ok) {
++        ++g_fails;
++        std::fprintf(stderr, "FAIL: %s (%zu)\n", what, n);
++    }
++}
++
++void put(std::vector<uint8_t> &v, uint64_t x, int bytes) {
++    for (int i = 0; i < bytes; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
++}
++
++struct Fn {
++    std::string name;
++    uint32_t stage;
++};
++
++// One bitcode module (the magic and a few bytes; nothing here parses its contents) shared by all functions.
++std::vector<uint8_t> make_metallib(const std::vector<Fn> &fns, uint8_t sha[32]) {
++    std::vector<uint8_t> mod = {'B', 'C', 0xC0, 0xDE};
++    for (uint8_t i = 0; i < 12; ++i) mod.push_back(static_cast<uint8_t>(0x40u + i));
++    nm::air::sha256_bytes(mod.data(), mod.size(), sha);
++
++    std::vector<uint8_t> list;
++    for (const Fn &f : fns) {
++        std::vector<uint8_t> rec;
++        auto tag = [&](const char *t, const void *p, size_t len) {
++            rec.insert(rec.end(), t, t + 4);
++            put(rec, len, 2);
++            const auto *b = static_cast<const uint8_t *>(p);
++            rec.insert(rec.end(), b, b + len);
++        };
++        const uint8_t type = static_cast<uint8_t>(f.stage);
++        const uint8_t offt[24] = {};
++        std::vector<uint8_t> mdsz;
++        put(mdsz, mod.size(), 8);
++        tag("NAME", f.name.c_str(), f.name.size() + 1u);
++        tag("TYPE", &type, 1);
++        tag("HASH", sha, 32);
++        tag("OFFT", offt, sizeof(offt));
++        tag("MDSZ", mdsz.data(), 8);
++        rec.insert(rec.end(), {'E', 'N', 'D', 'T'});
++        put(list, rec.size() + 4u, 4);
++        list.insert(list.end(), rec.begin(), rec.end());
++    }
++
++    std::vector<uint8_t> lib = {'M', 'T', 'L', 'B'};
++    put(lib, 0x8001, 2);
++    put(lib, 2, 2);
++    put(lib, 7, 2);
++    put(lib, 0x8100, 2);
++    put(lib, 26, 2);
++    put(lib, 0, 2);
++    const uint64_t bc = 88u + 4u + list.size();
++    put(lib, bc + mod.size(), 8);
++    put(lib, 88, 8);
++    put(lib, list.size(), 8);
++    for (int i = 0; i < 4; ++i) put(lib, 0, 8);
++    put(lib, bc, 8);
++    put(lib, mod.size(), 8);
++    put(lib, fns.size(), 4);
++    lib.insert(lib.end(), list.begin(), list.end());
++    lib.insert(lib.end(), mod.begin(), mod.end());
++    return lib;
++}
++
++} // namespace
++
++int main() {
++    // The kind of name Core Image builds, then lengths around the old limit and up to the most a name tag can hold
++    // (a 16-bit length that counts the closing NUL).
++    std::string fused = "ci_affine_clamp_to_alpha_premul_linear_to_srgb_unpremul_linearDodgeBlendMode";
++    while (fused.size() < 287u) fused += "_innerGorS";
++    fused.resize(287u);
++    std::vector<Fn> fns = {{fused, NM_AIR_STAGE_COMPUTE}, {"f", NM_AIR_STAGE_VERTEX}};
++    for (size_t n : {2u, 254u, 255u, 256u, 257u, 365u, 441u, 511u, 512u, 1024u, 4096u, 65534u}) {
++        std::string s = "n" + std::to_string(n) + "_";
++        s.resize(n, 'x');
++        fns.push_back({s, n % 2u ? NM_AIR_STAGE_FRAGMENT : NM_AIR_STAGE_COMPUTE});
++    }
++    // Two names that differ only after byte 255: the cut table filed both under one name.
++    fns.push_back({std::string(255u, 'p') + "_left", NM_AIR_STAGE_VERTEX});
++    fns.push_back({std::string(255u, 'p') + "_right", NM_AIR_STAGE_FRAGMENT});
++
++    uint8_t sha[32];
++    const std::vector<uint8_t> lib = make_metallib(fns, sha);
++
++    NmAirFunctionDesc *got = nullptr;
++    uint32_t count = 0;
++    const NmAirStatus st = nm_air_metallib_list_functions(lib.data(), lib.size(), 1, &got, &count);
++    check(st == NM_AIR_OK && got && count == fns.size(), "the library is listed", count);
++    if (st != NM_AIR_OK || !got || count != fns.size()) return 1;
++
++    nm::air::MtlbArchive arc;
++    std::string err;
++    check(nm::air::parse_mtlb(lib.data(), lib.size(), true, arc, err), "the library parses", 0);
++    NmAirCacheKey prev{};
++    for (size_t i = 0; i < fns.size(); ++i) {
++        const size_t n = fns[i].name.size();
++        check(fns[i].name == got[i].name, "the name comes back whole", n);
++        check(got[i].stage == fns[i].stage && got[i].bitcode_size == 16u && std::memcmp(got[i].sha256, sha, 32) == 0,
++              "stage, size and hash stay with their name", n);
++        const nm::air::MtlbFunctionEntry *fe = arc.find_function(got[i].name);
++        check(fe != nullptr && fe->name == fns[i].name && fe->type == fns[i].stage, "the compiler finds it by that name", n);
++        NmAirFuncConstInfo *fcs = nullptr;
++        uint32_t fcCount = 0;
++        const NmAirStatus fst =
++            nm_air_metallib_list_function_constants(lib.data(), lib.size(), got[i].name, &fcs, &fcCount);
++        check(fst != NM_AIR_ERR_FUNCTION_NOT_FOUND, "the constants query finds it by that name", n);
++        nm_air_metallib_free_function_constants(fcs);
++        NmAirCompileRequest req{};
++        req.metallib_bytes = lib.data();
++        req.metallib_size = lib.size();
++        req.function_name = got[i].name;
++        NmAirCacheKey key{};
++        check(nm_air_cache_compute_key(0x44050a31u, &req, &key) == NM_AIR_OK, "the disk cache takes the name", n);
++        check(i == 0 || std::memcmp(key.bytes, prev.bytes, sizeof(key.bytes)) != 0, "each name has its own cache key", n);
++        prev = key;
++    }
++    nm_air_metallib_free_functions(got);   // ASan: one free releases the names too
++    nm_air_metallib_free_functions(nullptr);
++
++    std::printf("%s: AIR function names: %d checks, %d failed (%zu functions, longest name %zu bytes)\n",
++                g_fails ? "FAIL" : "PASS", g_checks, g_fails, fns.size(), size_t{65534});
++    return g_fails ? 1 : 0;
++}
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0147e4e..72057eb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1929,6 +1929,39 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
+     if (fresh) nm_v2_oslog_err("%s error %ld: %s", domain, (long)code, text);
+ }
+ 
++// A library answers an unknown function name with nil and no error, so the client's own message says only "(null)"
++// (Core Image: "Metal function creation/specialization failed: (null)"). Name it here: each name once, at most 4 names a
++// process, because asking for an optional function is normal. A line of its own, so the error lines keep their count.
++static void nm_v2_note_missing_function(NSString *name, NSUInteger functionsInLibrary) {
++    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
++    static NSUInteger sSeen[4];
++    static uint32_t sCount = 0;
++    const NSUInteger h = name.hash;
++    bool fresh = false;
++    os_unfair_lock_lock(&sLock);
++    if (sCount < 4u) {
++        fresh = true;
++        for (uint32_t i = 0; i < sCount; ++i) fresh = fresh && sSeen[i] != h;
++        if (fresh) sSeen[sCount++] = h;
++    }
++    os_unfair_lock_unlock(&sLock);
++    if (!fresh) return;
++    char shown[160];   // the start is enough to know it by: a name can be several hundred bytes
++    snprintf(shown, sizeof(shown), "%s", name.UTF8String ?: "");
++    os_log(nm_v2_os_log(), "nmv2-nofn no function named (%lu characters, %lu functions in the library) %{public}s",
++           (unsigned long)name.length, (unsigned long)functionsInLibrary, shown);
++}
++
++// Once a process: a library holds a function whose name is longer than the 255 bytes the table kept before.
++[[maybe_unused]] static void nm_v2_note_long_function_name(const char *name) {
++    static std::atomic<bool> sNoted{false};
++    const size_t bytes = strlen(name);
++    if (bytes <= 255u || sNoted.exchange(true, std::memory_order_relaxed)) return;
++    char shown[96];
++    snprintf(shown, sizeof(shown), "%s", name);
++    os_log(nm_v2_os_log(), "nmv2-longname a function name of %zu bytes is kept whole: %{public}s", bytes, shown);
++}
++
+ // Marks a Metal entry point the driver does not implement or only partly honours: the first call per
+ // process and call site is logged, so the unified log shows which missing features clients reach.
+ #define NM_V2_NOTE_UNSUPPORTED(detail)                                                               \
+@@ -13748,8 +13781,8 @@ static NSData *nm_v2_wrap_air_bitcode_as_mtlb(const uint8_t *bcBytes,
+     uint8_t mtype = 0u;
+     if (!nm_v2_mtlb_fn_type(fnType, &mtype)) return nil;
+     const char *nameUtf8 = (fnName.length > 0u) ? fnName.UTF8String : "__main";
+-    const size_t nameLen = strnlen(nameUtf8, 4096u);
+-    if (nameLen == 0u || nameLen >= 4096u) return nil;
++    const size_t nameLen = strnlen(nameUtf8, UINT16_MAX);
++    if (nameLen == 0u || nameLen >= UINT16_MAX) return nil;   // name + NUL must fit the tag's 16-bit length
+ 
+     auto pushLe16 = [](std::vector<uint8_t> &v, uint16_t x) {
+         v.push_back((uint8_t)(x & 0xFFu));
+@@ -21058,7 +21091,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+     NMV2Function *proto = _functions[functionName];
+-    if (!proto) return nil;
++    if (!proto) {
++        nm_v2_note_missing_function(functionName, _functions.count);
++        return nil;
++    }
+     if (proto->_ir3Bytecode.length > 0) return proto;
+ #if NM_V2_HAS_AIR_COMPILER
+     NMV2Function *fn = [[NMV2Function alloc] init];
+@@ -37850,6 +37886,7 @@ static NSData *nm_v2_extract_air_mtlb_data(const uint8_t *bytes, size_t len, NSD
+     for (uint32_t i = 0; i < count; ++i) {
+         NSString *fnName = [NSString stringWithUTF8String:funcs[i].name];
+         if (!fnName || fnName.length == 0) continue;
++        nm_v2_note_long_function_name(funcs[i].name);
+         NMV2Function *fn = [[NMV2Function alloc] init];
+         fn->_device = (id<MTLDevice>)self;
+         fn->_name = fnName;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index af304c0..6cf8e1e 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -1259,6 +1259,38 @@ static void test_library_specialized_function_cache(id<MTLDevice> dev) {
+     assert(mismatches == 0u);
+     printf("PASS: library specialization cache hands out independent, complete clones\n");
+ }
++
++// A library answers a name it does not hold with nil and no error; the driver names it once in the unified log, so a
++// client's "(null)" can be understood. With the AIR compiler linked, a 287-byte name (Core Image's folder icons) is
++// listed whole and found.
++static void test_unknown_and_long_function_names(id<MTLDevice> dev) {
++    id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"present_kernel"], 6);
++    NSDate *start = [NSDate dateWithTimeIntervalSinceNow:-1.0];
++    os_log(os_log_create("org.unixnu.nativemetal", "test"), "nmv2-objc-test-canary-nofn");
++    const BOOL canReadLog = nmv2_count_containing(nmv2_driver_log_messages(start), @"nmv2-objc-test-canary-nofn") > 0;
++    for (int i = 0; i < 3; ++i) assert([lib newFunctionWithName:@"nmv2_unknown_kernel"] == nil);
++    assert([lib newFunctionWithName:@"present_kernel"] != nil);
++    if (canReadLog) {
++        NSArray<NSString *> *msgs = nmv2_driver_log_messages(start);
++        assert(nmv2_count_containing(msgs, @"nmv2_unknown_kernel") == 1u);
++        assert(nmv2_count_containing(msgs, @"present_kernel") == 0u);
++    }
++#if !defined(NM_V2_NO_AIR_COMPILER)
++    NSString *fused = [@"ci_affine_clamp_to_alpha_premul_linear_to_srgb_unpremul_linearDodgeBlendMode"
++        stringByPaddingToLength:287 withString:@"_innerGorS" startingAtIndex:0];
++    const uint8_t bitcode[16] = {'B', 'C', 0xC0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
++    NSData *mtlb = nm_v2_host_test_wrap_air_bitcode_as_mtlb(bitcode, sizeof(bitcode), fused, MTLFunctionTypeKernel);
++    dispatch_data_t dd = dispatch_data_create(mtlb.bytes, mtlb.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++    NSError *err = nil;
++    id<MTLLibrary> ciLib = [dev newLibraryWithData:dd error:&err];
++    assert(ciLib != nil && err == nil);
++    assert([ciLib.functionNames isEqualToArray:@[fused]]);
++    id<MTLFunction> fn = [ciLib newFunctionWithName:fused];
++    assert(fn != nil && [fn.name isEqualToString:fused] && fn.functionType == MTLFunctionTypeKernel);
++#endif
++    printf("PASS: an unknown function name is nil and named once in the log%s\n",
++           canReadLog ? "" : " (log not readable here)");
++}
+ static void set_ivar_bytes(id obj, const char *ivarName, const void *val, size_t len) {
+     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+     if (!iv) fprintf(stderr, "missing ivar %s on %s\n", ivarName, class_getName(object_getClass(obj)));
+@@ -4905,6 +4937,13 @@ static void test_r11b_mtlb_wrap_reflection_and_glir_path(id<MTLDevice> dev) {
+         const uint8_t badWrap[20] = { 0xDE, 0xC0, 0x17, 0x0B, 0, 0, 0, 0, 20, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0 };
+         assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(badWrap, sizeof(badWrap), @"__main", MTLFunctionTypeVertex) == nil);
+         assert(nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), @"__main", (MTLFunctionType)99) == nil);
++        // A name may use all of the tag's 16-bit length, which counts the closing NUL; one byte more is refused.
++        for (NSUInteger n : {(NSUInteger)287u, (NSUInteger)4096u, (NSUInteger)65534u, (NSUInteger)65535u}) {
++            NSString *name = [@"" stringByPaddingToLength:n withString:@"n" startingAtIndex:0];
++            NSData *lib = nm_v2_host_test_wrap_air_bitcode_as_mtlb(fakeBc, sizeof(fakeBc), name, MTLFunctionTypeKernel);
++            assert((lib != nil) == (n < 65535u));
++            if (lib) assert(memmem(lib.bytes, lib.length, name.UTF8String, n + 1u) != nullptr);
++        }
+ 
+         // 2. Verify NMV2RenderPipelineReflection pluginReturnData + usageFlags SPIs.
+         NSData *vsRet = [@"vs-bplist" dataUsingEncoding:NSUTF8StringEncoding];
+@@ -5930,6 +5969,7 @@ int main() {
+         NMV2_RUN_TEST(test_linked_functions_groups_collection_and_dedup, dev);
+         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
++        NMV2_RUN_TEST(test_unknown_and_long_function_names, dev);
+         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
+         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
