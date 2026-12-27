@@ -1,0 +1,88 @@
+name: CoreFP Helper & MusicBridge (macOS 27, arm64 + arm64e)
+
+# Wave 7.31 Group 3 prep: builds and ad-hoc signs (4 KiB pages) the open-source Apple Music / FairPlay
+# daemon (pure arm64 unixnu-corefp-helper) and in-process Music.app bridge (arm64e libunixnu_music_bridge.dylib)
+# from GuangYiDing/OPPO-Pad-Mini-macOS-Release PR #190. No proprietary Android blobs are ever committed or fetched here.
+
+on:
+  push:
+    branches:
+      - 'prep/wave731-*'
+    paths:
+      - 'userland/corefp-helper/**'
+      - 'userland/music-bridge/**'
+      - '.github/workflows/corefp-music.yml'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corefp-music-${{ github.ref_name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build & sign unixnu-corefp-helper (arm64) + libunixnu_music_bridge.dylib (arm64e)
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Build host ASan/UBSan smoke binary of corefp-helper
+        run: |
+          set -euo pipefail
+          python3 userland/corefp-helper/build.py "$RUNNER_TEMP/corefp-host-asan" host --asan --pagesize 4096
+          cat "$RUNNER_TEMP/corefp-host-asan/report.json"
+
+      - name: Build & ad-hoc sign (4 KiB) macOS 27 binaries
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/artifacts/corefp-music"
+          mkdir -p "$OUT/corefp-helper" "$OUT/music-bridge"
+          python3 userland/corefp-helper/build.py "$OUT/corefp-helper" macos27 --pagesize 4096
+          python3 userland/music-bridge/build.py "$OUT/music-bridge" macos27 --pagesize 4096
+
+          echo "=== corefp-helper report ==="
+          cat "$OUT/corefp-helper/report.json"
+          echo "=== music-bridge report ==="
+          cat "$OUT/music-bridge/report.json"
+
+          # Verify slice architectures and 4 KiB ad-hoc signatures
+          [ "$(lipo -archs "$OUT/corefp-helper/bin/unixnu-corefp-helper")" = "arm64" ]
+          [ "$(lipo -archs "$OUT/music-bridge/lib/libunixnu_music_bridge.dylib")" = "arm64e" ]
+          codesign --verify --strict "$OUT/corefp-helper/bin/unixnu-corefp-helper"
+          codesign --verify --strict "$OUT/music-bridge/lib/libunixnu_music_bridge.dylib"
+
+          tar -czf "$GITHUB_WORKSPACE/artifacts/corefp-music-macos27.tar.gz" -C "$OUT" corefp-helper music-bridge
+          shasum -a 256 "$GITHUB_WORKSPACE/artifacts/corefp-music-macos27.tar.gz" > "$GITHUB_WORKSPACE/artifacts/corefp-music-macos27.tar.gz.sha256"
+          cat "$GITHUB_WORKSPACE/artifacts/corefp-music-macos27.tar.gz.sha256"
+
+      - name: Upload CoreFP & MusicBridge artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: corefp-music-macos27
+          path: |
+            artifacts/corefp-music-macos27.tar.gz
+            artifacts/corefp-music-macos27.tar.gz.sha256
+            artifacts/corefp-music/corefp-helper/report.json
+            artifacts/corefp-music/music-bridge/report.json
+          retention-days: 14
+          if-no-files-found: error
