@@ -89,7 +89,7 @@ jobs:
           mkdir -p "$ART/tools"
 
           if xcrun --sdk macosx clang -target "$TARGET" -isysroot "$SDK_PATH" -O2 -Wall -Wextra \
-               -framework OpenGL -framework OpenCL -framework AppKit -framework CoreVideo -framework Foundation \
+               -framework OpenGL -framework OpenCL -framework AppKit -framework CoreVideo -framework IOSurface -framework QuartzCore -framework Foundation \
                nm/tools/nm-glcheck/glcheck_main.c nm/tools/nm-glcheck/glcheck_gl.c \
                nm/tools/nm-glcheck/glcheck_cl.c nm/tools/nm-glcheck/glcheck_window.m \
                -o "$ART/tools/nm-glcheck" 2>"$ART/nm-glcheck-build.log"; then
@@ -124,7 +124,7 @@ jobs:
           NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840 | tee "$ART/test-rust-a840.txt"
 
           echo "=== 3. ObjC runtime tests (with AIR compiler, mock a740 + a840) ==="
-          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build" --cargo-target "$CARGO_TARGET_DIR" | tee "$ART/test-objc-a840.txt"
+          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build" | tee "$ART/test-objc-a840.txt"
 
           echo "=== 4. A8XX emitter ASan/UBSan tests (with -ffp-contract=off) ==="
           printf '#!/bin/bash\nexec clang++ -ffp-contract=off "$@"\n' > "$RUNNER_TEMP/cxx-nofma"
