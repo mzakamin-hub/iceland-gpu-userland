@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 nm/tools/verify_mesa_pin.py
-          CXX="$(xcrun --find clang++)" python3 nm/tools/run_a8xx_tests.py
+          SDKROOT="$SDK_PATH" CXX="clang++" python3 nm/tools/run_a8xx_tests.py
 
       - name: Cache build-bundle downloads
         uses: actions/cache@v4
@@ -95,7 +95,7 @@ jobs:
           export CARGO_TARGET_DIR="$OUT/cargo-host-test"
 
           echo "=== 1. verify_schemas.py (C++ + Rust) ==="
-          python3 nm/tools/verify_schemas.py
+          SDKROOT="$SDK_PATH" CXX="clang++" python3 nm/tools/verify_schemas.py
 
           echo "=== 2. Rust backend-xnu-adreno + native-metal-v2-ffi tests (NM_V2_MOCK_DEVICE=a840) ==="
           NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840
