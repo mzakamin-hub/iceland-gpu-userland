@@ -60,7 +60,7 @@ jobs:
           echo "=== Applying 7 NativeMetal Wave 7.39 patches (01..07) ==="
           for p in patches/nm-w739/*.patch; do
             echo "  applying $p"
-            git -C nm apply --verbose "$p"
+            git -C nm apply --verbose "$GITHUB_WORKSPACE/$p"
           done
           python3 nm/tools/verify_mesa_pin.py
           git -C nm status -s
