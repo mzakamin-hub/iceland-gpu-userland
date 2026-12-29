@@ -1,0 +1,15 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ac2e5b63..af3eccc2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -25517,6 +25517,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_directUboRefBufMask = src->_directUboRefBufMask;
+     fn->_uboSlotMask = src->_uboSlotMask;
+     memcpy(fn->_uboSlotSizes, src->_uboSlotSizes, sizeof(fn->_uboSlotSizes));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+     fn->_usedBufSlotMask = src->_usedBufSlotMask;
+     fn->_directBindlessBufMask = src->_directBindlessBufMask;
+     fn->_rwBufSlotMask = src->_rwBufSlotMask;

@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:53:31 -0800
+Subject: [PATCH] ir3/legalize: Keep one state for each block
+
+Each block kept the state at its start and the one at its end, 4444 bytes
+each, until the whole shader was done.  With many small blocks this is what a
+compile needs the most memory for: 202 of 503 MB in a shader that has an array
+of 400 elements and 7500 branches.
+
+The state at the end is only read by the logical and physical successors,
+which add it to the one that they start with.  Let the block do that when it
+is finished, so that the state at its end is gone with it.
+
+A block is now gone through again when the state at its start changes, not
+when one at the end of a logical predecessor does.  That includes what comes
+over a physical edge only, which did not count before.  Going through a block
+again from the same start could only add nops: behind a scalar instruction
+that has some, as ir3_update_legalize_state() does not count these, and behind
+resinfo.  4 of 300 random shaders with scalar instructions lose such nops, the
+others come out the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_legalize.c | 55 +++++++++++++++++++-------------
+ 1 file changed, 32 insertions(+), 23 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index ecec444..286fdbc 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -47,7 +47,8 @@ struct ir3_legalize_ctx {
+ struct ir3_legalize_block_data {
+    bool valid;
+    struct ir3_legalize_state begin_state;
+-   struct ir3_legalize_state state;
++   /* Only while the successors take it over. */
++   struct ir3_legalize_state *end_state;
+ };
+ 
+ static inline bool
+@@ -349,7 +350,7 @@ static struct ir3_legalize_state *
+ get_block_legalize_state(struct ir3_block *block)
+ {
+    struct ir3_legalize_block_data *bd = block->data;
+-   return &bd->state;
++   return bd->end_state;
+ }
+ 
+ void
+@@ -680,6 +681,19 @@ insert_nop_flags(struct ir3_legalize_ctx *ctx,
+    return last_n;
+ }
+ 
++static void
++update_begin_state(struct ir3_block *block)
++{
++   struct ir3_legalize_block_data *bd = block->data;
++   struct ir3_legalize_state prev_state = bd->begin_state;
++
++   ir3_merge_pred_legalize_states(&bd->begin_state, block,
++                                  get_block_legalize_state);
++
++   if (memcmp(&prev_state, &bd->begin_state, sizeof(prev_state)))
++      bd->valid = false;
++}
++
+ /* We want to evaluate each block from the position of any other
+  * predecessor block, in order that the flags set are the union of
+  * all possible program paths.
+@@ -691,8 +705,8 @@ insert_nop_flags(struct ir3_legalize_ctx *ctx,
+  *
+  * How we handle that is by looping over all the blocks until the
+  * results converge.  If the output state of a given block changes
+- * in a given pass, this means that all successor blocks are not
+- * yet fully legalized.
++ * the input state of a successor in a given pass, this means that
++ * the successor is not yet fully legalized.
+  */
+ 
+ static bool
+@@ -705,16 +719,11 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+ 
+    struct ir3_instruction *last_n = NULL;
+    struct list_head instr_list;
+-   struct ir3_legalize_state prev_state = bd->state;
+-   struct ir3_legalize_state *state = &bd->begin_state;
++   struct ir3_legalize_state end_state = bd->begin_state;
++   struct ir3_legalize_state *state = &end_state;
+    bool last_input_needs_ss = false;
+    struct ir3_builder build = ir3_builder_at(ir3_after_block(block));
+ 
+-   ir3_merge_pred_legalize_states(state, block, get_block_legalize_state);
+-
+-   memcpy(&bd->state, state, sizeof(*state));
+-   state = &bd->state;
+-
+    unsigned input_count = 0;
+ 
+    if (block == ctx->input_release_block) {
+@@ -925,17 +934,13 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
+ 
+    bd->valid = true;
+ 
+-   if (memcmp(&prev_state, state, sizeof(*state))) {
+-      /* our output state changed, this invalidates all of our
+-       * successors:
+-       */
+-      for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
+-         if (!block->successors[i])
+-            break;
+-         struct ir3_legalize_block_data *pbd = block->successors[i]->data;
+-         pbd->valid = false;
+-      }
+-   }
++   bd->end_state = state;
++
++   /* The logical successors are among the physical ones. */
++   for (unsigned i = 0; i < block->physical_successors_count; i++)
++      update_begin_state(block->physical_successors[i]);
++
++   bd->end_state = NULL;
+ 
+    return true;
+ }
+@@ -2534,12 +2539,16 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
+       struct ir3_legalize_block_data *bd =
+          rzalloc(ctx, struct ir3_legalize_block_data);
+ 
+-      ir3_init_legalize_state(&bd->state, so->compiler);
+       ir3_init_legalize_state(&bd->begin_state, so->compiler);
+ 
+       block->data = bd;
+    }
+ 
++   /* No predecessor does this for the first block, which has to start with
++    * (ss) and (sy) in some stages.
++    */
++   update_begin_state(ir3_start_block(ir));
++
+    /* We may have failed to pull all input loads into the first block.
+     * In such cases, we may still be able to release varyings early if the last
+     * input happens in uniform control flow. If not, we release them at the end.

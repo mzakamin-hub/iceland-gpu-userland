@@ -1,0 +1,20 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 332734e..141f735 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -36664,6 +36664,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+     }
+ 
+     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
++        // Private linear textures whose region is not 4B/64B aligned (glyph atlases), or overlapping
++        // ranges: go through a 64B-pitched staging BO; A2D takes x/y origins in texels.
++        if (s->_layout == NM_LAYOUT_LINEAR && d->_layout == NM_LAYOUT_LINEAR &&
++            [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
++                                 sourceOrigin:sourceOrigin sourceSize:sourceSize
++                                    toTexture:d destinationSlice:destinationSlice
++                             destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
++            return;
++        }
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
+         }

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:14:19 -0800
+Subject: [PATCH] nir/search: Keep the known low zero bits when an instruction
+ is replaced
+
+Each replacement threw away what nir_def_num_lsb_zero had found, and the next
+question about an address that comes out of a loop went through all the phis
+that lead to it again.  With loops one after the other that is a walk for each
+loop, for each replacement: 60 loops that hand on 60 values, followed by 1000
+masked additions, spent 3.4 s in nir_opt_algebraic, and now 0.005 s.
+
+What was found stays true for the length of the pass.  A new instruction has
+an SSA index that no value had before, and the low bits that are known to be
+zero are zero in a replacement too, also where a rule changes other bits:
+those for only_lower_16_bits_used and the like keep the low ones.  What is
+known of floats still goes, as inexact replacements may change it.
+
+Within a loop the answer depends on where the search began, as it did before,
+so some shaders come out differently: 358 of 3000 random ones, 0.001 % larger
+in all.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir_search.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+index ec3f7fb..82e1c5b 100644
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -838,9 +838,8 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
+           nir_replace_instr(build, alu, state, states, table, xform->cond_index,
+                             &table->values[xform->search].expression,
+                             &table->values[xform->replace].value, worklist, dead_instrs)) {
++         /* numlsb_ht stays: low bits known to be zero are zero in a replacement too. */
+          nir_invalidate_fp_analysis_state(state->range_ht);
+-         if (state->numlsb_ht->entries)
+-            _mesa_hash_table_clear(state->numlsb_ht, NULL);
+          return true;
+       }
+    }

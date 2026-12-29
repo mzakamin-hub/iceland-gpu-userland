@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John962-65 <73239766+John962-65@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:31:57 +0800
+Subject: [PATCH] nir/copy_prop_vars: Skip unrelated arrays at barriers
+
+Getting a writable array clones the inherited copies of a variable.
+A barrier for device memory in each nested branch can therefore keep
+a private array worth of copies per level until the branches close.
+
+Record the destination modes when a deref gets its array. Check them
+before asking for a writable array, both at a barrier and when applying
+the writes of a control-flow node. At a barrier the source may also be
+in memory, so keep the full check when such copies are present.
+---
+ src/compiler/nir/nir_opt_copy_prop_vars.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index 9e080c0..27146fa 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -69,6 +69,11 @@ struct copies_dynarray {
+ 
+    /* The copies structure this dynarray was cloned or created for */
+    struct copies *owner;
++
++   /* A cast can give a deref more modes than its variable has. Keep a
++    * superset, since removing a copy need not narrow the mask.
++    */
++   nir_variable_mode dst_modes;
+ };
+ 
+ struct vars_written {
+@@ -328,6 +333,7 @@ get_copies_dynarray(struct copy_prop_var_state *state)
+    struct copies_dynarray *cp_arr =
+       ralloc(state->mem_ctx, struct copies_dynarray);
+    util_dynarray_init(&cp_arr->arr, state->mem_ctx);
++   cp_arr->dst_modes = 0;
+    return cp_arr;
+ }
+ 
+@@ -348,6 +354,7 @@ clone_copies_dynarray_from_src(struct copies_dynarray *dst,
+                                struct copies_dynarray *src)
+ {
+    util_dynarray_append_dynarray(&dst->arr, &src->arr);
++   dst->dst_modes = src->dst_modes;
+ }
+ 
+ /* Gets copies array from the hash table entry or clones the source array if
+@@ -423,6 +430,7 @@ copies_array_for_deref(struct copy_prop_var_state *state,
+    } else {
+       struct copies_dynarray *cpda =
+          copies_array_for_var(state, copies, deref->_path->path[0]->var);
++      cpda->dst_modes |= deref->instr->modes;
+       copies_array = &cpda->arr;
+    }
+ 
+@@ -719,6 +727,10 @@ apply_barrier_for_modes(struct copy_prop_var_state *state,
+                         struct copies *copies, nir_variable_mode modes)
+ {
+    hash_table_foreach(&copies->ht, ht_entry) {
++      const struct copies_dynarray *array = ht_entry->data;
++      if (!state->has_non_ssa_src_entries && !(array->dst_modes & modes))
++         continue;
++
+       struct copies_dynarray *copies_array =
+          get_copies_array_from_ht_entry(state, copies, ht_entry);
+ 
+@@ -1029,6 +1041,10 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
+    struct vars_written *written = ht_entry->data;
+    if (written->modes) {
+       hash_table_foreach(&copies->ht, ht_entry) {
++         const struct copies_dynarray *array = ht_entry->data;
++         if (!(array->dst_modes & written->modes))
++            continue;
++
+          struct copies_dynarray *copies_array =
+             get_copies_array_from_ht_entry(state, copies, ht_entry);
+ 

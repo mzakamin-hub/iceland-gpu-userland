@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 09:21:41 -0800
+Subject: [PATCH] ir3/spill: Set the flags of values within a live-in
+
+live_in_interval_rewrite left them as the memory was, and set_src_val and
+add_live_in_phi ask them whether the value is an immediate or a constant.
+Memory fresh from the system is zero, which means neither; memory that was in
+use before may say anything.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_spill.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index f18c6bb..076f76b 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -1520,6 +1520,7 @@ live_in_interval_rewrite(struct ra_spill_ctx *ctx,
+          reg_elems(child_reg), cursor);
+       struct reg_or_immed *child_val = ralloc(ctx, struct reg_or_immed);
+       child_val->def = child_def;
++      child_val->flags = child_def->flags;
+       live_in_interval_rewrite(ctx, child, child_val, block, pred_idx, cursor);
+    }
+ }
