@@ -1,0 +1,32 @@
+From 13edb2c8fc9226adb41934b967460dc8877c813a Mon Sep 17 00:00:00 2001
+From: iceland <iceland@local>
+Date: Wed, 30 Dec 2026 20:01:54 +0200
+Subject: [PATCH] w745: validate setVertexAmplificationCount (PR#18); keep NMV2
+ strict copy bounds
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b9fd564..62ce862 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31946,7 +31946,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ - (void)setAlphaTestReferenceValue:(float)value { (void)value; }
+ - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)viewMappings {
+-    (void)count; (void)viewMappings;
++    if (count != 1u) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:[NSString stringWithFormat:@"vertex amplification count %lu unsupported", (unsigned long)count]];
++        return;
++    }
++    if (viewMappings && (viewMappings[0].viewportArrayIndexOffset || viewMappings[0].renderTargetArrayIndexOffset)) {
++        [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"non-zero vertex amplification view mapping offset unsupported"];
++    }
+ }
+ - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value { (void)mode; (void)value; }
+ - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages {
+-- 
+2.43.0
+
