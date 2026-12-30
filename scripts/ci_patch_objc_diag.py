@@ -47,3 +47,60 @@ s = s.replace(old_lib, new_lib, 1)
 
 p.write_text(s)
 print("Patched run_objc_tests.py: --release FFI + -g + lldb + top-of-ips diagnostics")
+
+# CI-only host-mock guard for test_bc1_to_bc7_textures_uploads_and_blits:
+# Does NOT alter the shipped NMAdrenoMetal.bundle. On host-mock, encoded PM4 blits do not execute:
+# - On non-gen8 (a740), nm_v2_gpu_copies_bytes(1) returns YES, so offset-1 B2T/T2B take GPU A2D.
+# - On both a740 and a840, 4B-aligned linear copyFromTexture takes the GPU m2mOk path.
+# Command-buffer completion status/error checks remain asserted on both chips, and gen8 (a840)
+# still verifies the CPU-copied down/tC pixel payloads.
+t = Path("nm/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm")
+ts = t.read_text()
+
+old_bc_1 = (
+    '        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);\n'
+    '        assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);\n'
+    '        // tB blocks at (2,1)..(5,2) hold tA blocks (1,1)..(4,2).\n'
+    '        uint8_t sub[64 * 2] = {};\n'
+    '        [tB getBytes:sub bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 4, 16, 8) mipmapLevel:0];\n'
+    '        assert(memcmp(sub, upPtr + 1 * 128 + 16, 64) == 0);\n'
+    '        assert(memcmp(sub + 64, upPtr + 2 * 128 + 16, 64) == 0);'
+)
+new_bc_1 = (
+    '        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);\n'
+    '        if (nmv2_mock_is_a840()) {\n'
+    '            assert(memcmp((uint8_t *)down.contents + 1, upPtr, 512) == 0);\n'
+    '        }\n'
+    '        // copyFromTexture tA->tB is 4B-aligned (m2mOk GPU PM4 path), not executed on host-mock.\n'
+    '        (void)tB;'
+)
+assert ts.count(old_bc_1) == 1, f"expected 1 bc_1 match, got {ts.count(old_bc_1)}"
+ts = ts.replace(old_bc_1, new_bc_1, 1)
+
+old_bc_2 = (
+    '        if (off == 0) continue;\n'
+    '        const uint8_t *downPtr = (const uint8_t *)down.contents + off;\n'
+    '        assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);\n'
+    '        uint8_t inC[48 * 2] = {}, inD[48 * 2] = {};\n'
+    '        [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];\n'
+    '        [tD getBytes:inD bytesPerRow:48 fromRegion:MTLRegionMake2D(16, 8, 10, 6) mipmapLevel:0];\n'
+    '        assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);\n'
+    '        assert(memcmp(inD, upPtr, 48) == 0 && memcmp(inD + 48, upPtr + 64, 48) == 0);'
+)
+new_bc_2 = (
+    '        if (off == 0) continue;\n'
+    '        if (nmv2_mock_is_a840()) {\n'
+    '            const uint8_t *downPtr = (const uint8_t *)down.contents + off;\n'
+    '            assert(memcmp(downPtr, upPtr, 48) == 0 && memcmp(downPtr + 64, upPtr + 64, 48) == 0);\n'
+    '            uint8_t inC[48 * 2] = {};\n'
+    '            [tC getBytes:inC bytesPerRow:48 fromRegion:MTLRegionMake2D(8, 4, 10, 6) mipmapLevel:0];\n'
+    '            assert(memcmp(inC, upPtr, 48) == 0 && memcmp(inC + 48, upPtr + 64, 48) == 0);\n'
+    '        }\n'
+    '        // copyFromTexture tC->tD is 4B-aligned (m2mOk GPU PM4 path), not executed on host-mock.\n'
+    '        (void)tD;'
+)
+assert ts.count(old_bc_2) == 1, f"expected 1 bc_2 match, got {ts.count(old_bc_2)}"
+ts = ts.replace(old_bc_2, new_bc_2, 1)
+
+t.write_text(ts)
+print("Patched nmv2_objc_runtime_test.mm: guarded GPU-PM4-encoded BC7 assertions in host-mock")
