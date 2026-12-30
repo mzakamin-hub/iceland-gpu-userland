@@ -1395,6 +1395,17 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 @interface BaldurOskApp : NSObject <NSApplicationDelegate, BaldurControlCenterDelegate>
 @end
 
+// Tier 4 #22 (OPPO-Pad-Mini #387): read macOS screen-lock password grace delay (seconds).
+static int64_t baldurSystemScreenLockGraceSeconds(void) {
+    Boolean ok = false;
+    Boolean ask = CFPreferencesGetAppBooleanValue(CFSTR("askForPassword"), CFSTR("com.apple.screensaver"), &ok);
+    if (ok && !ask) return INT32_MAX;
+    Boolean delayOk = false;
+    CFIndex delay = CFPreferencesGetAppIntegerValue(CFSTR("askForPasswordDelay"), CFSTR("com.apple.screensaver"), &delayOk);
+    if (!delayOk || delay < 0) return 0;
+    return (int64_t)delay;
+}
+
 @implementation BaldurOskApp {
     BaldurHidKbd *_hid;
     BaldurExtKbdMonitor *_extKbdMonitor;
@@ -2329,18 +2340,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         return;
     }
 
-    // Tier 4 #22 (OPPO-Pad-Mini #387): read macOS screen-lock password grace delay (seconds).
-static int64_t baldurSystemScreenLockGraceSeconds(void) {
-    Boolean ok = false;
-    Boolean ask = CFPreferencesGetAppBooleanValue(CFSTR("askForPassword"), CFSTR("com.apple.screensaver"), &ok);
-    if (ok && !ask) return INT32_MAX;
-    Boolean delayOk = false;
-    CFIndex delay = CFPreferencesGetAppIntegerValue(CFSTR("askForPasswordDelay"), CFSTR("com.apple.screensaver"), &delayOk);
-    if (!delayOk || delay < 0) return 0;
-    return (int64_t)delay;
-}
-
-// Zero-TCC detection of macOS password dialogs (SecurityAgent / sudo / Keychain), where
+    // Zero-TCC detection of macOS password dialogs (SecurityAgent / sudo / Keychain), where
     // macOS blocks AXUIElement inspection while Secure Event Input is active.
     BOOL secNow = baldurIsSecureEventInputEnabled();
     BOOL secRising = (secNow && !_wasSecureInput);
