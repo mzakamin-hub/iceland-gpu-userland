@@ -111,30 +111,36 @@ jobs:
           shasum -a 256 "$ART/NMAdrenoMetal.bundle.tar.gz" > "$ART/NMAdrenoMetal.bundle.tar.gz.sha256"
           cat "$ART/build.txt"
 
-      - name: Build arm64 host Mesa AIR compiler libs (for ObjC runtime tests)
+      - name: Build arm64 Mesa static libs for host ObjC/AIR tests
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/nm-out"
-          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export PATH="$OUT/tools/bin:$PATH"
+          CC="$(xcrun --find clang)"
+          CXX="$(xcrun --find clang++)"
+          AR="$(xcrun --find ar)"
+          STRIP="$(xcrun --find strip)"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          HOST_TARGET="arm64-apple-macos15.0"
           MESA_OPTS=(--wrap-mode=nodownload -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled
-            -Degl=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled -Dshader-cache=disabled
-            -Dzstd=disabled -Dxmlconfig=disabled -Dlibunwind=disabled -Dbuild-tests=false -Dcpp_rtti=false)
+            -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dxmlconfig=disabled -Dshader-cache=enabled
+            -Dtools=freedreno -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dzstd=disabled -Dlibunwind=disabled -Dspirv-tools=disabled
+            -Db_staticpic=true)
           MESA_LIBS=(src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a
-            src/compiler/nir/libnir.a src/compiler/libcompiler.a src/compiler/glsl/libglsl.a
+            src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a
             src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a)
+          rm -rf "$OUT/mesa-build-arm64"
           {
             echo '[binaries]'
-            echo "c = ['clang', '-target', 'arm64-apple-macos15.0', '-isysroot', '$SDK_PATH']"
-            echo "cpp = ['clang++', '-target', 'arm64-apple-macos15.0', '-isysroot', '$SDK_PATH']"
-            echo "ar = 'ar'"
-            echo "strip = 'strip'"
-            echo '[host_machine]'
-            echo "system = 'darwin'"
-            echo "cpu_family = 'aarch64'"
-            echo "cpu = 'arm64'"
-            echo "endian = 'little'"
-            echo '[properties]'
-            echo 'needs_exe_wrapper = false'
+            echo "c = ['$CC', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "cpp = ['$CXX', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "objc = ['$CC', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "objcpp = ['$CXX', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "ar = ['$AR']"
+            echo "strip = ['$STRIP']"
+            printf '%s\n' '[built-in options]' "c_args = ['-ffile-prefix-map=$OUT/=']" "cpp_args = ['-ffile-prefix-map=$OUT/=']"
+            printf '%s\n' '[host_machine]' "system = 'darwin'" "cpu_family = 'aarch64'" "cpu = 'arm64'" "endian = 'little'"
+            printf '%s\n' '[properties]' 'needs_exe_wrapper = false'
           } > "$OUT/arm64-host.ini"
           meson setup "$OUT/mesa-build-arm64" "$OUT/mesa" --cross-file "$OUT/arm64-host.ini" "${MESA_OPTS[@]}"
           ninja -C "$OUT/mesa-build-arm64" -j"$(sysctl -n hw.ncpu)" "${MESA_LIBS[@]}"
