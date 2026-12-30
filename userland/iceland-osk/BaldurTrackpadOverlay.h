@@ -124,7 +124,7 @@
         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.86],
     };
-    [@"虚拟触控板 · 单指移动 · 双指滚动" drawAtPoint:NSMakePoint(14.0, 14.0) withAttributes:ta];
+    [@"Virtual Trackpad · 1-Finger Move · 2-Finger Scroll" drawAtPoint:NSMakePoint(14.0, 14.0) withAttributes:ta];
 
     // Close button
     NSBezierPath *cb = [NSBezierPath bezierPathWithOvalInRect:_closeBtnRect];
@@ -158,7 +158,7 @@
 
     // Bottom Left / Right Click glass buttons
     NSRect btnRects[2] = { _leftBtnRect, _rightBtnRect };
-    NSString *btnLabels[2] = { @"左键点按", @"右键菜单" };
+    NSString *btnLabels[2] = { @"Left Click", @"Right Click" };
     for (int i = 0; i < 2; ++i) {
         NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:btnRects[i] xRadius:10.0 yRadius:10.0];
         [[NSColor colorWithWhite:1.0 alpha:0.12] setFill];

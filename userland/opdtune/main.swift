@@ -71,14 +71,14 @@ enum OPDCalibrationLoader {
             let doc = try JSONDecoder().decode(OPDSpeakerCalibJSON.self, from: data)
             guard doc.schema_version == 1 else {
                 opd_dsp_clear_filter_banks()
-                return .invalid(reason: "不支持的 schema_version=\(doc.schema_version)")
+                return .invalid(reason: "Unsupported schema_version=\(doc.schema_version)")
             }
 
             let mediaL = doc.banks.media.left.map { $0.toC() }
             let mediaR = doc.banks.media.right.map { $0.toC() }
             guard !mediaL.isEmpty || !mediaR.isEmpty else {
                 opd_dsp_clear_filter_banks()
-                return .invalid(reason: "media 滤波器组为空")
+                return .invalid(reason: "media filter bank is empty")
             }
 
             let okMedia = mediaL.withUnsafeBufferPointer { lp in
@@ -92,7 +92,7 @@ enum OPDCalibrationLoader {
             }
             guard okMedia else {
                 opd_dsp_clear_filter_banks()
-                return .invalid(reason: "media 滤波器包含不稳定或超限系数")
+                return .invalid(reason: "media filter contains unstable or out-of-range coefficients")
             }
 
             let vocalBank = doc.banks.vocal ?? doc.banks.media
@@ -109,7 +109,7 @@ enum OPDCalibrationLoader {
             }
             guard okVocal else {
                 opd_dsp_clear_filter_banks()
-                return .invalid(reason: "vocal 滤波器包含不稳定或超限系数")
+                return .invalid(reason: "vocal filter contains unstable or out-of-range coefficients")
             }
 
             return .loaded(
@@ -350,7 +350,7 @@ final class OPDAudioTapHost {
             return nil
         }
         let uid = getStringProperty(devID, selector: kAudioDevicePropertyDeviceUID) ?? ""
-        let name = getStringProperty(devID, selector: kAudioDevicePropertyDeviceNameCFString) ?? "外接设备"
+        let name = getStringProperty(devID, selector: kAudioDevicePropertyDeviceNameCFString) ?? "External Device"
         return (devID, uid, name)
     }
 
@@ -401,7 +401,7 @@ final class OPDAudioTapHost {
         }
         guard let info = defaultOutputDeviceInfo() else {
             stopTap(keepStandbyWatcher: false)
-            state = .error("未检测到默认音频输出设备")
+            state = .error("No default audio output device detected")
             return
         }
         // Auto-bypass whenever headphones / AirPods / USB-C DAC / DisplayPort audio is active.
@@ -425,7 +425,7 @@ final class OPDAudioTapHost {
 
     private func startTap(speakerDeviceID: AudioDeviceID) {
         guard #available(macOS 14.2, *) else {
-            state = .error("需要 macOS 14.2+")
+            state = .error("Requires macOS 14.2+")
             return
         }
         guard opd_dsp_has_calibration() else {
@@ -454,13 +454,13 @@ final class OPDAudioTapHost {
         var newSpkProc: AudioDeviceIOProcID?
         let stOutProc = AudioDeviceCreateIOProcID(speakerDeviceID, opdSpeakerOutIOProc, nil, &newSpkProc)
         guard stOutProc == noErr, let outProc = newSpkProc else {
-            state = .error("注册扬声器输出回调失败 (\(stOutProc))")
+            state = .error("Failed to register speaker output callback (\(stOutProc))")
             return
         }
         let stOutStart = AudioDeviceStart(speakerDeviceID, outProc)
         guard stOutStart == noErr else {
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("启动扬声器输出流失败 (\(stOutStart))")
+            state = .error("Failed to start speaker output stream (\(stOutStart))")
             return
         }
 
@@ -468,7 +468,7 @@ final class OPDAudioTapHost {
         guard selfObj != kAudioObjectUnknown else {
             AudioDeviceStop(speakerDeviceID, outProc)
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("无法定位当前音频进程对象")
+            state = .error("Unable to locate current audio process object")
             return
         }
 
@@ -483,7 +483,7 @@ final class OPDAudioTapHost {
         guard stTap == noErr, newTapID != kAudioObjectUnknown else {
             AudioDeviceStop(speakerDeviceID, outProc)
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("创建音频 Tap 失败 (\(stTap))")
+            state = .error("Failed to create audio tap (\(stTap))")
             return
         }
 
@@ -512,7 +512,7 @@ final class OPDAudioTapHost {
             AudioHardwareDestroyProcessTap(newTapID)
             AudioDeviceStop(speakerDeviceID, outProc)
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("创建聚合音频桥接失败 (\(stAgg))")
+            state = .error("Failed to create aggregate audio bridge (\(stAgg))")
             return
         }
 
@@ -524,7 +524,7 @@ final class OPDAudioTapHost {
             AudioHardwareDestroyProcessTap(newTapID)
             AudioDeviceStop(speakerDeviceID, outProc)
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("注册 Tap 回调失败 (\(stTapProc))")
+            state = .error("Failed to register tap callback (\(stTapProc))")
             return
         }
 
@@ -535,7 +535,7 @@ final class OPDAudioTapHost {
             AudioHardwareDestroyProcessTap(newTapID)
             AudioDeviceStop(speakerDeviceID, outProc)
             AudioDeviceDestroyIOProcID(speakerDeviceID, outProc)
-            state = .error("启动音频 Tap 失败 (\(stTapStart))")
+            state = .error("Failed to start audio tap (\(stTapStart))")
             return
         }
 
@@ -570,7 +570,7 @@ final class OPDAudioTapHost {
                 self.state = .awaitingPermission
                 if ticks >= 15 {
                     // Release Speaker IOProc if TCC permission wasn't granted (L-19);
-                    // user can re-arm via menu "重新连接" after granting TCC.
+                    // user can re-arm via menu "Reconnect" after granting TCC.
                     self.stopTap(keepStandbyWatcher: false)
                     self.state = .awaitingPermission
                 }
@@ -838,20 +838,20 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         case .active:
             var m = OpdDspMeters()
             opd_dsp_get_meters(&m)
-            let protTag = m.active_ceiling_db < -1.0 ? " · 防破音生效中" : ""
-            statusLine = "● 外放校准运行中\(protTag)"
+            let protTag = m.active_ceiling_db < -1.0 ? " · Limiter Active" : ""
+            statusLine = "● Speaker Calibration Active\(protTag)"
         case .standby:
-            statusLine = "◐ 已就绪待机（播放时自动唤醒 · 零空载功耗）"
+            statusLine = "◐ Standby (Wakes on Playback · Zero Idle Load)"
         case .missingCalibration:
-            statusLine = "⚠️ 未启动：缺少 speaker_calib.json"
+            statusLine = "⚠️ Inactive: speaker_calib.json Missing"
         case .disabled:
-            statusLine = "○ 外放校准已关闭（裸放直通）"
+            statusLine = "○ Calibration Disabled (Bypass)"
         case .bypassedExternal(let dev):
-            statusLine = "◐ 已自动旁路（当前：\(dev)）"
+            statusLine = "◐ Auto-Bypassed (Output: \(dev))"
         case .awaitingPermission:
-            statusLine = "⚠️ 等待授权「系统音频录制」权限"
+            statusLine = "⚠️ Waiting for System Audio Recording Permission"
         case .error(let msg):
-            statusLine = "✕ 异常：\(msg)"
+            statusLine = "✕ Error: \(msg)"
         }
         let header = NSMenuItem(title: statusLine, action: nil, keyEquivalent: "")
         header.isEnabled = false
@@ -862,29 +862,29 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         case .loaded:
             break
         case .missing:
-            let hint = NSMenuItem(title: "请先运行 scripts/extract_speaker_acdb.py 提取本机配置", action: nil, keyEquivalent: "")
+            let hint = NSMenuItem(title: "Run scripts/extract_speaker_acdb.py to generate calibration", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             menu.addItem(hint)
-            let reload = NSMenuItem(title: "重新加载校准文件 (speaker_calib.json)", action: #selector(onReloadCalibration), keyEquivalent: "")
+            let reload = NSMenuItem(title: "Reload Calibration (speaker_calib.json)", action: #selector(onReloadCalibration), keyEquivalent: "")
             reload.target = self
             menu.addItem(reload)
-            let openDir = NSMenuItem(title: "打开校准文件目录", action: #selector(onOpenCalibDir), keyEquivalent: "")
+            let openDir = NSMenuItem(title: "Open Calibration Folder", action: #selector(onOpenCalibDir), keyEquivalent: "")
             openDir.target = self
             menu.addItem(openDir)
         case .invalid(let reason):
-            let warn = NSMenuItem(title: "✕ speaker_calib.json 无效：\(reason)", action: nil, keyEquivalent: "")
+            let warn = NSMenuItem(title: "✕ Invalid speaker_calib.json: \(reason)", action: nil, keyEquivalent: "")
             warn.isEnabled = false
             menu.addItem(warn)
-            let reload = NSMenuItem(title: "重新加载校准文件", action: #selector(onReloadCalibration), keyEquivalent: "")
+            let reload = NSMenuItem(title: "Reload Calibration", action: #selector(onReloadCalibration), keyEquivalent: "")
             reload.target = self
             menu.addItem(reload)
         }
 
         if case .awaitingPermission = audioHost.state {
-            let retry = NSMenuItem(title: "↻ 已点允许，立即重新连接", action: #selector(onRetryTap), keyEquivalent: "")
+            let retry = NSMenuItem(title: "↻ Permission Granted — Reconnect", action: #selector(onRetryTap), keyEquivalent: "")
             retry.target = self
             menu.addItem(retry)
-            let openPrivacy = NSMenuItem(title: "打开「系统设置 → 录屏与系统录音」", action: #selector(onOpenAudioPrivacy), keyEquivalent: "")
+            let openPrivacy = NSMenuItem(title: "Open Screen & System Audio Recording Settings", action: #selector(onOpenAudioPrivacy), keyEquivalent: "")
             openPrivacy.target = self
             menu.addItem(openPrivacy)
         }
@@ -893,29 +893,29 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         // 2. Flat One-Tap Audio Controls
         let toggleItem = NSMenuItem(
-            title: audioEnabled ? "关闭外放校准（切回裸放）" : "开启外放校准",
+            title: audioEnabled ? "Disable Speaker Calibration (Bypass)" : "Enable Speaker Calibration",
             action: #selector(onToggleAudio),
             keyEquivalent: ""
         )
         toggleItem.target = self
         menu.addItem(toggleItem)
 
-        let vbItem = NSMenuItem(title: "虚拟低音增强（45–130 Hz 纯净倍频）", action: #selector(onToggleSubBass), keyEquivalent: "")
+        let vbItem = NSMenuItem(title: "Virtual Bass Boost (45–130 Hz Harmonics)", action: #selector(onToggleSubBass), keyEquivalent: "")
         vbItem.target = self
         vbItem.state = subBassEnabled ? .on : .off
         menu.addItem(vbItem)
 
-        let loudItem = NSMenuItem(title: "轻柔响度增强（宽带微压缩）", action: #selector(onToggleLoudness), keyEquivalent: "")
+        let loudItem = NSMenuItem(title: "Gentle Loudness Enhancement", action: #selector(onToggleLoudness), keyEquivalent: "")
         loudItem.target = self
         loudItem.state = gentleLoudness ? .on : .off
         menu.addItem(loudItem)
 
-        let protItem = NSMenuItem(title: "满格防破音保护（-12 dB 纯线性限幅）", action: #selector(onToggleAntiDistort), keyEquivalent: "")
+        let protItem = NSMenuItem(title: "Anti-Distortion Limiter (-12 dB Peak)", action: #selector(onToggleAntiDistort), keyEquivalent: "")
         protItem.target = self
         protItem.state = antiDistortEnabled ? .on : .off
         menu.addItem(protItem)
 
-        let hardCapItem = NSMenuItem(title: "锁定系统音量上限（≤ 13/16 格）", action: #selector(onToggleHardCap), keyEquivalent: "")
+        let hardCapItem = NSMenuItem(title: "Cap System Volume (≤ 13/16 Steps)", action: #selector(onToggleHardCap), keyEquivalent: "")
         hardCapItem.target = self
         hardCapItem.state = hardVolCap ? .on : .off
         menu.addItem(hardCapItem)
@@ -923,12 +923,12 @@ final class OPDTuneAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(.separator())
 
         // 3. Autostart & Quit
-        let autoItem = NSMenuItem(title: "开机自动启动", action: #selector(onToggleAutostart), keyEquivalent: "")
+        let autoItem = NSMenuItem(title: "Launch at Login", action: #selector(onToggleAutostart), keyEquivalent: "")
         autoItem.target = self
         autoItem.state = OPDLaunchAgentHelper.isEnabled ? .on : .off
         menu.addItem(autoItem)
 
-        let quitItem = NSMenuItem(title: "退出 OPDTune", action: #selector(onQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit OPDTune", action: #selector(onQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }

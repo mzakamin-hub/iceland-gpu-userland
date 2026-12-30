@@ -22,8 +22,12 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hidsystem/ev_keymap.h>
 #import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <sys/sysctl.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1331,7 +1335,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
         [fill fill];
     }
 
-    NSString *sub = _subtitle ?: [NSString stringWithFormat:@"音量 %d%%", _levelPct];
+    NSString *sub = _subtitle ?: [NSString stringWithFormat:@"Volume %d%%", _levelPct];
     NSDictionary *sa = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.84],
@@ -1440,6 +1444,9 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     BOOL _wasSecureInput;
     NSTimeInterval _lastWakeTime;
     int _lastRotDeg;
+    int _autoRotCandDeg;
+    NSTimeInterval _autoRotCandSince;
+    NSTimeInterval _autoRotLastFire;
     CGFloat _floatW, _floatH;
     int _targetScalePct;
     int _targetRefreshHz;
@@ -1465,25 +1472,15 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 }
 
 - (BOOL)readRotationLockedPref {
-    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("Locked"), CFSTR("org.baldur.sm8750-rotated"));
-    BOOL locked = NO;
-    if (v) {
-        if (CFGetTypeID(v) == CFBooleanGetTypeID()) locked = CFBooleanGetValue((CFBooleanRef)v);
-        else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
-            int n = 0;
-            CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n);
-            locked = (n != 0);
-        }
-        CFRelease(v);
-    }
-    return locked;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id v = [ud objectForKey:@"BaldurRotationLocked"];
+    if (v == nil) return NO;
+    return [ud boolForKey:@"BaldurRotationLocked"];
 }
 
 - (void)writeRotationLockedPref:(BOOL)locked {
     _rotLocked = locked;
-    CFPreferencesSetAppValue(CFSTR("Locked"), locked ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("org.baldur.sm8750-rotated"));
-    CFPreferencesAppSynchronize(CFSTR("org.baldur.sm8750-rotated"));
-    notify_post("org.baldur.sm8750-rotated.prefs");
+    [[NSUserDefaults standardUserDefaults] setBool:locked forKey:@"BaldurRotationLocked"];
     [self refreshControlCenter];
 }
 
@@ -1581,19 +1578,132 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     }
 }
 
+static void baldurSyncTouchRotation(int deg) {
+    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
+    int v = deg;
+    if (sysctlbyname("kern.icetouch_cgrot", NULL, NULL, &v, sizeof(v)) != 0) {
+        oskLog("baldur-osk: sysctl kern.icetouch_cgrot=%d failed (errno=%d)", v, errno);
+    }
+}
+
+static struct {
+    int tried;
+    int ready;
+    Class mgr;
+    Class display;
+    SEL shared;
+    SEL withID;
+    SEL can;
+    SEL get;
+    SEL set;
+    char why[160];
+} gMpRot = { 0 };
+
+static int baldurMpTypesAre(Method m, const char *want) {
+    if (!m) return 0;
+    const char *t = method_getTypeEncoding(m);
+    char s[64];
+    size_t k = 0;
+    for (; t && *t && k + 1 < sizeof(s); ++t) {
+        if (*t < '0' || *t > '9') s[k++] = *t;
+    }
+    s[k] = 0;
+    return strcmp(s, want) == 0;
+}
+
+static void baldurMpInit(void) {
+    if (gMpRot.tried) return;
+    gMpRot.tried = 1;
+    if (!dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)) {
+        snprintf(gMpRot.why, sizeof(gMpRot.why), "MonitorPanel dlopen failed: %s", dlerror() ?: "unknown");
+        oskLog("baldur-osk: %s", gMpRot.why);
+        return;
+    }
+    gMpRot.mgr = objc_getClass("MPDisplayMgr");
+    gMpRot.display = objc_getClass("MPDisplay");
+    gMpRot.shared = sel_registerName("sharedMgr");
+    gMpRot.withID = sel_registerName("displayWithID:");
+    gMpRot.can = sel_registerName("canChangeOrientation");
+    gMpRot.get = sel_registerName("orientation");
+    gMpRot.set = sel_registerName("setOrientation:");
+    const char *missing = !gMpRot.mgr ? "class MPDisplayMgr"
+        : !gMpRot.display ? "class MPDisplay"
+        : !baldurMpTypesAre(class_getClassMethod(gMpRot.mgr, gMpRot.shared), "@@:") ? "+[MPDisplayMgr sharedMgr] @@:"
+        : !baldurMpTypesAre(class_getInstanceMethod(gMpRot.mgr, gMpRot.withID), "@@:i") ? "-[MPDisplayMgr displayWithID:] @@:i"
+        : !baldurMpTypesAre(class_getInstanceMethod(gMpRot.display, gMpRot.can), "B@:") ? "-[MPDisplay canChangeOrientation] B@:"
+        : !baldurMpTypesAre(class_getInstanceMethod(gMpRot.display, gMpRot.get), "i@:") ? "-[MPDisplay orientation] i@:"
+        : !baldurMpTypesAre(class_getInstanceMethod(gMpRot.display, gMpRot.set), "v@:i") ? "-[MPDisplay setOrientation:] v@:i"
+        : NULL;
+    if (missing) {
+        snprintf(gMpRot.why, sizeof(gMpRot.why), "MonitorPanel missing %s", missing);
+        oskLog("baldur-osk: %s", gMpRot.why);
+        return;
+    }
+    gMpRot.ready = 1;
+}
+
+static BOOL baldurApplyDisplayRotation(int deg) {
+    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return NO;
+    baldurMpInit();
+    CGDirectDisplayID did = baldurBuiltinDisplay();
+    if (!did || !gMpRot.ready) return NO;
+    id mgr = ((id (*)(Class, SEL))objc_msgSend)(gMpRot.mgr, gMpRot.shared);
+    id disp = mgr ? ((id (*)(id, SEL, int))objc_msgSend)(mgr, gMpRot.withID, (int)did) : nil;
+    if (!disp) {
+        oskLog("baldur-osk: MPDisplay displayWithID:%u returned nil", (unsigned)did);
+        return NO;
+    }
+    BOOL can = ((BOOL (*)(id, SEL))objc_msgSend)(disp, gMpRot.can);
+    if (!can) {
+        oskLog("baldur-osk: MPDisplay canChangeOrientation=NO for display %u", (unsigned)did);
+        return NO;
+    }
+    ((void (*)(id, SEL, int))objc_msgSend)(disp, gMpRot.set, deg);
+    int readBack = baldurCurrentDisplayRotationDeg();
+    oskLog("baldur-osk: setOrientation:%d requested (CGDisplayRotation readback=%d)", deg, readBack);
+    return YES;
+}
+
+static int baldurOrientToDeg(int orient) {
+    if (orient < 0 || orient > 3) return -1;
+    int map[4] = { 0, 90, 180, 270 };
+    NSString *custom = [[NSUserDefaults standardUserDefaults] stringForKey:@"BaldurOrientMap"];
+    if (custom.length > 0) {
+        NSArray<NSString *> *parts = [custom componentsSeparatedByString:@","];
+        if (parts.count == 4) {
+            BOOL ok = YES;
+            int tmp[4];
+            for (int i = 0; i < 4; ++i) {
+                int v = [parts[(NSUInteger)i] intValue];
+                if (v != 0 && v != 90 && v != 180 && v != 270) { ok = NO; break; }
+                tmp[i] = v;
+            }
+            if (ok) {
+                for (int i = 0; i < 4; ++i) map[i] = tmp[i];
+            }
+        }
+    }
+    return map[orient];
+}
+
 - (void)syncDynamicVolumeKeys {
     if (getuid() == 0) return;
     BOOL wantSwap = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
 
-    if (!_buttonsSvc) {
-        _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
-    }
     _kernelVolSwapActive = NO;
-    if (_buttonsSvc) {
-        NSNumber *val = @(wantSwap ? 1 : 0);
-        IOReturn rc = IORegistryEntrySetCFProperty(_buttonsSvc, CFSTR("baldur-volume-swap"), (__bridge CFNumberRef)val);
-        if (rc == kIOReturnSuccess) {
-            _kernelVolSwapActive = YES;
+    int swapVal = wantSwap ? 1 : 0;
+    if (sysctlbyname("kern.icebtn_volswap", NULL, NULL, &swapVal, sizeof(swapVal)) == 0) {
+        _kernelVolSwapActive = YES;
+    } else {
+        if (!_buttonsSvc) {
+            _buttonsSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("BaldurButtons"));
+        }
+        if (_buttonsSvc) {
+            NSNumber *val = @(wantSwap ? 1 : 0);
+            IOReturn rc = IORegistryEntrySetCFProperty(_buttonsSvc, CFSTR("baldur-volume-swap"), (__bridge CFNumberRef)val);
+            if (rc == kIOReturnSuccess) {
+                _kernelVolSwapActive = YES;
+            }
         }
     }
 
@@ -1660,15 +1770,27 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 
 // Transient dark fade veil during manual screen rotation (NO NSVisualEffectView, destroyed after ~380ms)
 - (void)performRotationToDeg:(int)deg {
-    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
-    [self writeRotationLockedPref:YES];
+    [self performRotationToDeg:deg lockAfter:YES];
+}
 
+- (void)performRotationToDeg:(int)deg lockAfter:(BOOL)lockAfter {
+    if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
+    if (lockAfter) {
+        [self writeRotationLockedPref:YES];
+    }
+
+    __weak typeof(self) weakRot = self;
     void (^launchRotate)(void) = ^{
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSTask *t = [[NSTask alloc] init];
-            t.executableURL = [NSURL fileURLWithPath:@"/opt/baldur/libexec/sm8750-rotated"];
-            t.arguments = @[ @"--set", [NSString stringWithFormat:@"%d", deg], @"--touch" ];
-            [t launchAndReturnError:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BaldurOskApp *sr = weakRot;
+            if (!sr) return;
+            baldurApplyDisplayRotation(deg);
+            int actual = baldurCurrentDisplayRotationDeg();
+            baldurSyncTouchRotation(actual);
+            if (actual != sr->_lastRotDeg) {
+                sr->_lastRotDeg = actual;
+                [sr syncDynamicVolumeKeys];
+            }
         });
     };
 
@@ -1787,8 +1909,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     else [_trackpadOverlay hide];
     [self updateStatusBarIcon];
     [self refreshControlCenter];
-    [self showRotationHud:(_trackpadMode ? @"已切换至虚拟触控板" : @"已切换至直触模式")
-                 subtitle:(_trackpadMode ? @"单指移动指针 · 双指滚动与右键" : @"原生多点直触已启用")
+    [self showRotationHud:(_trackpadMode ? @"Switched to Virtual Trackpad" : @"Switched to Direct Touch")
+                 subtitle:(_trackpadMode ? @"1-finger move · 2-finger scroll & right click" : @"Native multi-touch active")
                    symbol:(_trackpadMode ? @"rectangle.and.hand.point.up.left.filled" : @"hand.point.up.left.fill")];
 }
 
@@ -1890,12 +2012,12 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     if (_rotLocked == locked) return;
     [self writeRotationLockedPref:locked];
     if (locked) {
-        [self showRotationHud:@"方向已锁定"
-                     subtitle:@"重力感应自动旋屏已暂停"
+        [self showRotationHud:@"Rotation Locked"
+                     subtitle:@"Auto-rotate paused"
                        symbol:@"lock.rotation"];
     } else {
-        [self showRotationHud:@"自动旋转已开启"
-                     subtitle:(_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"6 轴 IMU 四向自动旋屏已恢复")
+        [self showRotationHud:@"Auto-Rotate Enabled"
+                     subtitle:(_dynamicVolumeKeys ? @"Touch & volume aligned automatically" : @"Accelerometer auto-rotate active")
                        symbol:@"rectangle.landscape.rotate"];
     }
 }
@@ -1910,8 +2032,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     [[NSUserDefaults standardUserDefaults] setBool:_dynamicVolumeKeys forKey:@"BaldurDynamicVolumeKeys"];
     [self syncDynamicVolumeKeys];
     [self refreshControlCenter];
-    [self showRotationHud:(_dynamicVolumeKeys ? @"动态音量键已开启" : @"动态音量键已关闭")
-                 subtitle:(_dynamicVolumeKeys ? @"Vol+ / Vol- 将随屏幕方向自动对齐" : @"音量键保持硬件原始方向")
+    [self showRotationHud:(_dynamicVolumeKeys ? @"Dynamic Volume Keys On" : @"Dynamic Volume Keys Off")
+                 subtitle:(_dynamicVolumeKeys ? @"Vol+ / Vol- align with rotation" : @"Hardware volume orientation")
                    symbol:@"speaker.wave.2.fill"];
 }
 
@@ -1935,8 +2057,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
         s->_applyingDisplayMode = NO;
         [s refreshControlCenter];
         if (ok) {
-            [s showRotationHud:[NSString stringWithFormat:@"刷新率已切换至 %d Hz", hz]
-                      subtitle:@"显示刷新率与系统设置已同步"
+            [s showRotationHud:[NSString stringWithFormat:@"Refresh Rate Set to %d Hz", hz]
+                      subtitle:@"Display refresh rate updated"
                         symbol:@"display"];
         }
     });
@@ -1973,41 +2095,39 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     return err;
 }
 
-- (void)triggerGuaranteedDirectReboot {
+- (void)triggerSafeRestart {
     OSStatus aeErr = baldurSendLoginWindowRestartEvent();
-    oskLog("baldur-osk: direct reboot requested (loginwindow kAERestart rc=%d)", (int)aeErr);
-    // Guarantee reboot via uid=0 firstboot root helper (/tmp/baldur-reboot-now -> /bin/sync && /sbin/reboot)
-    // if loginwindow does not complete restart (1.5s grace on AE ok, 0.35s on AE error/TCC block).
-    int64_t delayMs = (aeErr == noErr) ? 1500 : 350;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-        oskLog("baldur-osk: firing root reboot fallback (/tmp/baldur-reboot-now)");
-        [@"reboot-now\n" writeToFile:@"/tmp/baldur-reboot-now" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        [@"reboot-now\n" writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    });
+    oskLog("baldur-osk: safe restart requested (loginwindow kAERestart rc=%d)", (int)aeErr);
+    if (aeErr != noErr) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSTask *t = [[NSTask alloc] init];
+            t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            t.arguments = @[ @"-e", @"tell application \"System Events\" to restart" ];
+            [t launchAndReturnError:nil];
+        });
+    }
 }
 
 - (void)ccRequestRestartToAndroid {
     [_controlCenter hide];
-    // Defer modal alert to next main-queue turn so touch/mouse event handling & popover teardown finish cleanly.
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         BaldurOskApp *s = weakSelf;
         if (!s) return;
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"重启到安卓系统？";
-        alert.informativeText = @"将立即重启 macOS，并由启动槽位 tries=1 自动切回 Android（Slot A）。请确认已保存当前工作。";
-        [alert addButtonWithTitle:@"立即重启"];
-        [alert addButtonWithTitle:@"取消"];
+        alert.messageText = @"Restart macOS?";
+        alert.informativeText = @"Save your work before restarting.";
+        [alert addButtonWithTitle:@"Restart"];
+        [alert addButtonWithTitle:@"Cancel"];
         alert.alertStyle = NSAlertStyleWarning;
         [alert layout];
         alert.window.level = NSPopUpMenuWindowLevel + 4;
         if ([alert runModal] == NSAlertFirstButtonReturn) {
-            [s showRotationHud:@"正在重启到安卓…"
-                      subtitle:@"即将直接重启并通过 tries=1 自动回到 Android"
+            [s showRotationHud:@"Restarting macOS…"
+                      subtitle:@"Saving state and restarting"
                         symbol:@"arrow.triangle.2.circlepath.circle"];
-            [s triggerGuaranteedDirectReboot];
+            [s triggerSafeRestart];
         }
     });
 }
@@ -2066,9 +2186,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
             [_pillPanel orderOut:nil];
         }
         if (showHud) {
-            NSString *kname = _extKbdMonitor.externalKeyboardName ?: @"外接物理键盘";
-            [self showRotationHud:@"外接键盘已连接"
-                         subtitle:[NSString stringWithFormat:@"%@ · 虚拟键盘已自动隐藏", kname]
+            NSString *kname = _extKbdMonitor.externalKeyboardName ?: @"External Keyboard";
+            [self showRotationHud:@"External Keyboard Connected"
+                         subtitle:[NSString stringWithFormat:@"%@ · OSK hidden", kname]
                            symbol:@"keyboard"];
         }
     } else {
@@ -2276,8 +2396,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     }
     _volView.levelPct = _volPct;
     BOOL swapped = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
-    _volView.subtitle = [NSString stringWithFormat:@"音量 %d%%  (%s%s)",
-                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · 动态对齐" : ""];
+    _volView.subtitle = [NSString stringWithFormat:@"Volume %d%%  (%s%s)",
+                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · Aligned" : ""];
     [_volView setNeedsDisplay:YES];
 
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
@@ -2490,7 +2610,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     NSInteger savedHz = [ud integerForKey:@"BaldurRefreshHzV1"];
     if (savedHz < 30 || savedHz > 240) {
         savedHz = (NSInteger)llround(baldurCurrentRefreshRateHz());
-        if (savedHz < 30 || savedHz > 240) savedHz = 165;
+        if (savedHz < 30 || savedHz > 240) savedHz = 144;
     }
     _targetRefreshHz = (int)savedHz;
 
@@ -2636,6 +2756,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
   suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 
     _lastRotDeg = baldurCurrentDisplayRotationDeg();
+    baldurSyncTouchRotation(_lastRotDeg);
     [self syncDynamicVolumeKeys];
 
     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -2650,6 +2771,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         s->_lastRotDeg = curDeg;
 
         if (rotChanged) {
+            baldurSyncTouchRotation(curDeg);
             [s syncDynamicVolumeKeys];
         } else if (!s->_applyingDisplayMode) {
             // User may have changed refresh rate directly in System Settings -> Displays
@@ -2669,17 +2791,17 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
                 s->_applyingDisplayMode = NO;
                 [s positionPanels];
                 [s refreshControlCenter];
-                NSString *name = (curDeg == 0) ? @"竖屏 (0°)"
-                               : (curDeg == 90) ? @"横屏 (90°)"
-                               : (curDeg == 180) ? @"倒置竖屏 (180°)"
-                               : @"横屏 (270°)";
+                NSString *name = (curDeg == 0) ? @"Landscape (0°)"
+                               : (curDeg == 90) ? @"Portrait (90°)"
+                               : (curDeg == 180) ? @"Landscape (180°)"
+                               : @"Portrait (270°)";
                 NSString *sub = s->_rotLocked
-                    ? (s->_dynamicVolumeKeys ? @"方向已锁定，触控与音量已对齐" : @"方向已锁定，触控已对齐")
-                    : (s->_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"自动旋转开启，触控已对齐");
-                NSString *sym = (curDeg == 90 || curDeg == 270)
+                    ? (s->_dynamicVolumeKeys ? @"Locked · Touch & volume aligned" : @"Locked · Touch aligned")
+                    : (s->_dynamicVolumeKeys ? @"Auto-rotate · Touch & volume aligned" : @"Auto-rotate · Touch aligned");
+                NSString *sym = (curDeg == 0 || curDeg == 180)
                     ? @"rectangle.landscape.rotate"
                     : @"rectangle.portrait.rotate";
-                [s showRotationHud:[NSString stringWithFormat:@"已旋转至 %@", name] subtitle:sub symbol:sym];
+                [s showRotationHud:[NSString stringWithFormat:@"Rotated to %@", name] subtitle:sub symbol:sym];
             });
         } else {
             [s positionPanels];
@@ -2739,6 +2861,42 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         (void)t;
         [weakSelf pollTextFocus];
     }];
+    _autoRotCandDeg = -1;
+    [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        [weakSelf pollAutoRotate];
+    }];
+}
+
+- (void)pollAutoRotate {
+    if (getuid() == 0 || _rotLocked || _displayAsleep || _lockScreen.locked || _applyingDisplayMode) {
+        _autoRotCandDeg = -1;
+        return;
+    }
+    int orient = -1;
+    size_t sz = sizeof(orient);
+    if (sysctlbyname("kern.iceorient", &orient, &sz, NULL, 0) != 0) return;
+    int seq = 0;
+    size_t seqSz = sizeof(seq);
+    (void)sysctlbyname("kern.iceorient_seq", &seq, &seqSz, NULL, 0);
+    (void)seq;
+    int targetDeg = baldurOrientToDeg(orient);
+    if (targetDeg < 0 || targetDeg == _lastRotDeg) {
+        _autoRotCandDeg = -1;
+        return;
+    }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (targetDeg != _autoRotCandDeg) {
+        _autoRotCandDeg = targetDeg;
+        _autoRotCandSince = now;
+        return;
+    }
+    if ((now - _autoRotCandSince) < 0.60) return;
+    if ((now - _autoRotLastFire) < 1.00) return;
+    _autoRotLastFire = now;
+    _autoRotCandDeg = -1;
+    oskLog("baldur-osk: auto-rotate orient=%d -> %d deg", orient, targetDeg);
+    [self performRotationToDeg:targetDeg lockAfter:NO];
 }
 @end
 

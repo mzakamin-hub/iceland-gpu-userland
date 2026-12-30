@@ -36,12 +36,12 @@
 
 static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString * __autoreleasing *errOut) {
     if (!password) {
-        if (errOut) *errOut = @"密码不能为空";
+        if (errOut) *errOut = @"Password cannot be empty";
         return NO;
     }
     NSString *user = NSUserName();
     if (!user.length) {
-        if (errOut) *errOut = @"无法获取当前用户名";
+        if (errOut) *errOut = @"Unable to determine current user";
         return NO;
     }
 
@@ -71,7 +71,7 @@ static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString *
                                                                    error:&err];
                 if (rec) {
                     BOOL ok = [rec verifyPassword:password error:&err];
-                    if (!ok && errOut) *errOut = @"系统密码不正确";
+                    if (!ok && errOut) *errOut = @"Incorrect system password";
                     return ok;
                 }
             }
@@ -86,12 +86,12 @@ static inline BOOL baldurVerifySystemPasswordSync(NSString *password, NSString *
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
     NSError *launchErr = nil;
     if (![task launchAndReturnError:&launchErr]) {
-        if (errOut) *errOut = @"系统验证服务不可用";
+        if (errOut) *errOut = @"Authentication service unavailable";
         return NO;
     }
     [task waitUntilExit];
     BOOL ok = (task.terminationStatus == 0);
-    if (!ok && errOut) *errOut = @"系统密码不正确";
+    if (!ok && errOut) *errOut = @"Incorrect system password";
     return ok;
 }
 
@@ -159,18 +159,18 @@ static const uint32_t kBaldurPbkdf2Iterations = 100000u;
 }
 
 - (NSString *)summarySubtitle {
-    if (!self.hasConfiguredUnlock) return @"未配置 · 点击设置 PIN / 手势";
+    if (!self.hasConfiguredUnlock) return @"Not Set · Tap to Configure PIN / Pattern";
     NSString *modes = nil;
     if (_pinEnabled && _patternEnabled) {
-        modes = [NSString stringWithFormat:@"%ld 位 PIN · 9 点手势", (long)_pinLength];
+        modes = [NSString stringWithFormat:@"%ld-Digit PIN · 9-Pt Pattern", (long)_pinLength];
     } else if (_pinEnabled) {
-        modes = [NSString stringWithFormat:@"%ld 位 PIN", (long)_pinLength];
+        modes = [NSString stringWithFormat:@"%ld-Digit PIN", (long)_pinLength];
     } else {
-        modes = @"9 点手势";
+        modes = @"9-Pt Pattern";
     }
     return _enabled
-        ? [NSString stringWithFormat:@"已启用 · %@", modes]
-        : [NSString stringWithFormat:@"已暂停 · %@", modes];
+        ? [NSString stringWithFormat:@"Enabled · %@", modes]
+        : [NSString stringWithFormat:@"Paused · %@", modes];
 }
 
 - (void)load {
@@ -806,7 +806,7 @@ static inline NSImage *baldurRenderBlurredWallpaper(NSScreen *screen) {
     NSRect b = self.bounds;
 
     // Prompt text
-    NSString *prompt = _promptText ?: @"输入 4 位密码";
+    NSString *prompt = _promptText ?: @"Enter 4-Digit PIN";
     NSDictionary *pa = @{
         NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: _errorHighlight
@@ -1149,8 +1149,8 @@ typedef struct {
     CGFloat wRet = innerW * 0.24;
     CGFloat wSp = innerW - wL - wRet - gap * 2.0;
     _keys[_keyCount++] = (BaldurMiniKey){ NSMakeRect(pad, y3, wL, rowH), (_layer == 0) ? "123" : "ABC", 3 };
-    _keys[_keyCount++] = (BaldurMiniKey){ NSMakeRect(pad + wL + gap, y3, wSp, rowH), "空格", 4 };
-    _keys[_keyCount++] = (BaldurMiniKey){ NSMakeRect(pad + wL + wSp + gap * 2.0, y3, wRet, rowH), "确认解锁", 5 };
+    _keys[_keyCount++] = (BaldurMiniKey){ NSMakeRect(pad + wL + gap, y3, wSp, rowH), "Space", 4 };
+    _keys[_keyCount++] = (BaldurMiniKey){ NSMakeRect(pad + wL + wSp + gap * 2.0, y3, wRet, rowH), "Unlock", 5 };
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -1161,7 +1161,7 @@ typedef struct {
 
     // Header status line
     NSString *st = _statusText.length ? _statusText
-        : [NSString stringWithFormat:@"输入 %@ 的 macOS 登录密码（英文/数字/符号）", NSUserName()];
+        : [NSString stringWithFormat:@"Enter macOS login password for %@", NSUserName()];
     NSDictionary *sa = @{
         NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: _errorHighlight
@@ -1181,7 +1181,7 @@ typedef struct {
 
     NSString *shown = nil;
     if (_buffer.length == 0) {
-        shown = @"轻点下方键盘或使用外接键盘输入";
+        shown = @"Tap keyboard below or use external keyboard";
     } else if (_revealText) {
         shown = _buffer;
     } else {
@@ -1212,7 +1212,7 @@ typedef struct {
     NSBezierPath *sb = [NSBezierPath bezierPathWithRoundedRect:_submitBtnRect xRadius:12.0 yRadius:12.0];
     [[baldurAccentBlue() colorWithAlphaComponent:(_verifying ? 0.50 : 0.94)] setFill];
     [sb fill];
-    NSString *subLbl = _verifying ? @"..." : @"解锁";
+    NSString *subLbl = _verifying ? @"..." : @"Unlock";
     NSDictionary *sba = @{
         NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -1560,7 +1560,7 @@ typedef struct {
         [self drawGlassPill:_modeBtnRect
                      active:NO
                      symbol:inPattern ? @"number.circle" : @"circle.grid.3x3.fill"
-                      title:inPattern ? @"PIN 解锁" : @"手势解锁"];
+                      title:inPattern ? @"PIN Unlock" : @"Pattern Unlock"];
     }
 
     // 3-way Handedness segmented capsule
@@ -1595,7 +1595,7 @@ typedef struct {
     [self drawGlassPill:_sysPwBtnRect
                  active:inSys
                  symbol:inSys ? @"arrow.uturn.backward" : @"key.fill"
-                  title:inSys ? @"返回触控解锁" : @"使用系统密码"];
+                  title:inSys ? @"Back to Touch Unlock" : @"Use System Password"];
 }
 
 - (void)fireAt:(NSPoint)p {
@@ -1691,7 +1691,7 @@ typedef struct {
     NSDate *now = [NSDate date];
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
-    df.dateFormat = @"M月d日 EEEE";
+    df.dateFormat = @"EEEE, MMM d";
     _backdrop.dateText = [df stringFromDate:now];
 
     NSDateFormatter *tf = [[NSDateFormatter alloc] init];
@@ -1701,7 +1701,7 @@ typedef struct {
 
     BaldurLockoutDecision d = [_store currentLockoutDecision];
     if (d.forceNativePassword) {
-        _backdrop.bannerText = @"连续失败过多 · 请使用 macOS 系统密码解锁";
+        _backdrop.bannerText = @"Too many failed attempts · Use macOS system password";
         _backdrop.bannerError = YES;
         _pinView.disabled = YES;
         _patternView.disabled = YES;
@@ -1710,7 +1710,7 @@ typedef struct {
             [self applyActiveModeVisibility];
         }
     } else if (!d.allowed && d.cooldownRemaining > 0) {
-        _backdrop.bannerText = [NSString stringWithFormat:@"请等待 %u 秒后再试，或使用系统密码", d.cooldownRemaining];
+        _backdrop.bannerText = [NSString stringWithFormat:@"Try again in %us, or use system password", d.cooldownRemaining];
         _backdrop.bannerError = YES;
         _pinView.disabled = YES;
         _patternView.disabled = YES;
@@ -1836,15 +1836,15 @@ typedef struct {
             _pinView.enteredLength = 0;
             [_pinView flashError];
             if (d.forceNativePassword) {
-                _backdrop.bannerText = @"连续失败过多 · 请使用 macOS 系统密码解锁";
+                _backdrop.bannerText = @"Too many failed attempts · Use macOS system password";
                 _backdrop.bannerError = YES;
                 _activeMode = @"password";
                 [self applyActiveModeVisibility];
             } else if (!d.allowed) {
-                _backdrop.bannerText = [NSString stringWithFormat:@"请等待 %u 秒后再试，或使用系统密码", d.cooldownRemaining];
+                _backdrop.bannerText = [NSString stringWithFormat:@"Try again in %us, or use system password", d.cooldownRemaining];
                 _backdrop.bannerError = YES;
             } else {
-                _backdrop.bannerText = [NSString stringWithFormat:@"PIN 错误（还剩 %u 次尝试）", d.triesUntilNextLock];
+                _backdrop.bannerText = [NSString stringWithFormat:@"Incorrect PIN (%u attempts left)", d.triesUntilNextLock];
                 _backdrop.bannerError = YES;
             }
             [_backdrop setNeedsDisplay:YES];
@@ -1855,7 +1855,7 @@ typedef struct {
 - (void)handlePattern:(NSString *)pattern nodeCount:(int)cnt {
     if (cnt < 4 || !pattern) {
         [_patternView flashError];
-        _backdrop.bannerText = @"至少连接 4 个点";
+        _backdrop.bannerText = @"Connect at least 4 dots";
         _backdrop.bannerError = YES;
         [_backdrop setNeedsDisplay:YES];
         return;
@@ -1867,15 +1867,15 @@ typedef struct {
     } else {
         [_patternView flashError];
         if (d.forceNativePassword) {
-            _backdrop.bannerText = @"连续失败过多 · 请使用 macOS 系统密码解锁";
+            _backdrop.bannerText = @"Too many failed attempts · Use macOS system password";
             _backdrop.bannerError = YES;
             _activeMode = @"password";
             [self applyActiveModeVisibility];
         } else if (!d.allowed) {
-            _backdrop.bannerText = [NSString stringWithFormat:@"请等待 %u 秒后再试，或使用系统密码", d.cooldownRemaining];
+            _backdrop.bannerText = [NSString stringWithFormat:@"Try again in %us, or use system password", d.cooldownRemaining];
             _backdrop.bannerError = YES;
         } else {
-            _backdrop.bannerText = [NSString stringWithFormat:@"手势错误（还剩 %u 次尝试）", d.triesUntilNextLock];
+            _backdrop.bannerText = [NSString stringWithFormat:@"Incorrect pattern (%u attempts left)", d.triesUntilNextLock];
             _backdrop.bannerError = YES;
         }
         [_backdrop setNeedsDisplay:YES];
@@ -1884,7 +1884,7 @@ typedef struct {
 
 - (void)handleSystemPasswordSubmit:(NSString *)password {
     _sysPassView.verifying = YES;
-    _sysPassView.statusText = @"正在验证系统密码…";
+    _sysPassView.statusText = @"Verifying password…";
     _sysPassView.errorHighlight = NO;
     [_sysPassView setNeedsDisplay:YES];
     __weak typeof(self) weakSelf = self;
@@ -1895,7 +1895,7 @@ typedef struct {
         if (ok) {
             [s unlockSuccess];
         } else {
-            [s->_sysPassView flashError:errMsg ?: @"系统密码不正确"];
+            [s->_sysPassView flashError:errMsg ?: @"Incorrect system password"];
         }
     }];
 }
@@ -1977,7 +1977,7 @@ typedef struct {
     _pinView = [[BaldurPinPadView alloc] initWithFrame:NSZeroRect];
     _pinView.targetLength = _store.pinLength;
     _pinView.showPatternSwitch = _store.patternEnabled;
-    _pinView.promptText = [NSString stringWithFormat:@"输入 %ld 位 PIN 解锁", (long)_store.pinLength];
+    _pinView.promptText = [NSString stringWithFormat:@"Enter %ld-Digit PIN to Unlock", (long)_store.pinLength];
     _pinView.onDigitPressed = ^(NSString *digit) { [weakSelf handlePinDigit:digit]; };
     _pinView.onBackspacePressed = ^{
         BaldurLockScreenController *s = weakSelf;
@@ -2118,23 +2118,23 @@ typedef struct {
     _hideTrailSwitch.state = _store.hidePattern ? NSControlStateValueOn : NSControlStateValueOff;
     _defaultSeg.selectedSegment = [_store.defaultMode isEqualToString:@"pattern"] ? 1 : 0;
     _pinStatusLbl.stringValue = _store.pinEnabled
-        ? [NSString stringWithFormat:@"已设置 (%ld 位)", (long)_store.pinLength]
-        : @"未设置";
-    _patStatusLbl.stringValue = _store.patternEnabled ? @"已设置" : @"未设置";
+        ? [NSString stringWithFormat:@"Set (%ld-digit)", (long)_store.pinLength]
+        : @"Not set";
+    _patStatusLbl.stringValue = _store.patternEnabled ? @"Set" : @"Not set";
 
     BOOL inPin = (_enrollMode == 1 || _enrollMode == 2);
     BOOL inPat = (_enrollMode == 3 || _enrollMode == 4);
     _pinSetupPad.hidden = !inPin;
     _patSetupGrid.hidden = !inPat;
     if (inPin) {
-        _stageHintLbl.stringValue = (_enrollMode == 1) ? @"请输入新的 4 位 PIN" : @"请再次输入 4 位 PIN 以确认";
+        _stageHintLbl.stringValue = (_enrollMode == 1) ? @"Enter a new 4-digit PIN" : @"Re-enter your 4-digit PIN to confirm";
         _pinSetupPad.promptText = _stageHintLbl.stringValue;
         _pinSetupPad.enteredLength = (NSInteger)_pinDraft.length;
         [_pinSetupPad setNeedsDisplay:YES];
     } else if (inPat) {
-        _stageHintLbl.stringValue = (_enrollMode == 3) ? @"请绘制 9 点解锁手势（至少连接 4 点）" : @"请再次绘制相同手势以确认";
+        _stageHintLbl.stringValue = (_enrollMode == 3) ? @"Draw a 9-dot pattern (min 4 dots)" : @"Redraw the pattern to confirm";
     } else {
-        _stageHintLbl.stringValue = @"密码使用 PBKDF2-SHA256 本地加盐存储，随时可用系统密码解锁";
+        _stageHintLbl.stringValue = @"Stored locally with salted PBKDF2-SHA256. System password always works.";
     }
     if (self.onConfigChanged) self.onConfigChanged();
 }
@@ -2174,17 +2174,17 @@ typedef struct {
 
     // Coordinate helpers (standard bottom-up NSView coordinates: y from top = h - top)
     CGFloat topY = h - 38.0;
-    [cv addSubview:[self makeLabel:@"触控解锁设置" size:16.0 weight:NSFontWeightSemibold alpha:0.98
+    [cv addSubview:[self makeLabel:@"Touch Unlock Settings" size:16.0 weight:NSFontWeightSemibold alpha:0.98
                              frame:NSMakeRect(18, topY, 220, 24)]];
 
-    NSButton *closeBtn = [NSButton buttonWithTitle:@"完成" target:self action:@selector(close)];
+    NSButton *closeBtn = [NSButton buttonWithTitle:@"Done" target:self action:@selector(close)];
     closeBtn.bezelStyle = NSBezelStyleRounded;
     closeBtn.frame = NSMakeRect(w - 76, topY - 2, 60, 26);
     [cv addSubview:closeBtn];
 
     // Toggles
     CGFloat rowY = topY - 40.0;
-    [cv addSubview:[self makeLabel:@"启用触控解锁" size:13.0 weight:NSFontWeightMedium alpha:0.94
+    [cv addSubview:[self makeLabel:@"Enable Touch Unlock" size:13.0 weight:NSFontWeightMedium alpha:0.94
                              frame:NSMakeRect(18, rowY, 220, 20)]];
     _enableSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(w - 60, rowY - 2, 42, 24)];
     _enableSwitch.target = self;
@@ -2192,7 +2192,7 @@ typedef struct {
     [cv addSubview:_enableSwitch];
 
     rowY -= 34.0;
-    [cv addSubview:[self makeLabel:@"亮屏 / 唤醒时自动锁屏" size:13.0 weight:NSFontWeightMedium alpha:0.90
+    [cv addSubview:[self makeLabel:@"Lock Automatically on Wake" size:13.0 weight:NSFontWeightMedium alpha:0.90
                              frame:NSMakeRect(18, rowY, 240, 20)]];
     _wakeSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(w - 60, rowY - 2, 42, 24)];
     _wakeSwitch.target = self;
@@ -2200,7 +2200,7 @@ typedef struct {
     [cv addSubview:_wakeSwitch];
 
     rowY -= 34.0;
-    [cv addSubview:[self makeLabel:@"隐私模式（隐藏手势连线）" size:13.0 weight:NSFontWeightMedium alpha:0.90
+    [cv addSubview:[self makeLabel:@"Privacy Mode (Hide Pattern Line)" size:13.0 weight:NSFontWeightMedium alpha:0.90
                              frame:NSMakeRect(18, rowY, 240, 20)]];
     _hideTrailSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(w - 60, rowY - 2, 42, 24)];
     _hideTrailSwitch.target = self;
@@ -2208,9 +2208,9 @@ typedef struct {
     [cv addSubview:_hideTrailSwitch];
 
     rowY -= 38.0;
-    [cv addSubview:[self makeLabel:@"默认解锁方式" size:13.0 weight:NSFontWeightMedium alpha:0.90
+    [cv addSubview:[self makeLabel:@"Default Unlock Method" size:13.0 weight:NSFontWeightMedium alpha:0.90
                              frame:NSMakeRect(18, rowY + 2, 130, 20)]];
-    _defaultSeg = [NSSegmentedControl segmentedControlWithLabels:@[ @"4 位 PIN", @"9 点手势" ]
+    _defaultSeg = [NSSegmentedControl segmentedControlWithLabels:@[ @"4-Digit PIN", @"9-Dot Pattern" ]
                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
                                                           target:self
                                                           action:@selector(changeDefaultMode:)];
@@ -2219,31 +2219,31 @@ typedef struct {
 
     // PIN / Pattern config buttons
     rowY -= 44.0;
-    [cv addSubview:[self makeLabel:@"4 位 PIN：" size:13.0 weight:NSFontWeightMedium alpha:0.92
+    [cv addSubview:[self makeLabel:@"4-Digit PIN:" size:13.0 weight:NSFontWeightMedium alpha:0.92
                              frame:NSMakeRect(18, rowY + 3, 76, 20)]];
-    _pinStatusLbl = [self makeLabel:@"未设置" size:12.0 weight:NSFontWeightRegular alpha:0.70
+    _pinStatusLbl = [self makeLabel:@"Not set" size:12.0 weight:NSFontWeightRegular alpha:0.70
                               frame:NSMakeRect(92, rowY + 3, 108, 20)];
     [cv addSubview:_pinStatusLbl];
-    NSButton *setPinBtn = [NSButton buttonWithTitle:@"设置 PIN" target:self action:@selector(startEnrollPin:)];
+    NSButton *setPinBtn = [NSButton buttonWithTitle:@"Set PIN" target:self action:@selector(startEnrollPin:)];
     setPinBtn.bezelStyle = NSBezelStyleRounded;
     setPinBtn.frame = NSMakeRect(w - 166, rowY, 82, 26);
     [cv addSubview:setPinBtn];
-    NSButton *clrPinBtn = [NSButton buttonWithTitle:@"清除" target:self action:@selector(clearPinAction:)];
+    NSButton *clrPinBtn = [NSButton buttonWithTitle:@"Clear" target:self action:@selector(clearPinAction:)];
     clrPinBtn.bezelStyle = NSBezelStyleRounded;
     clrPinBtn.frame = NSMakeRect(w - 78, rowY, 60, 26);
     [cv addSubview:clrPinBtn];
 
     rowY -= 36.0;
-    [cv addSubview:[self makeLabel:@"9 点手势：" size:13.0 weight:NSFontWeightMedium alpha:0.92
+    [cv addSubview:[self makeLabel:@"9-Dot Pattern:" size:13.0 weight:NSFontWeightMedium alpha:0.92
                              frame:NSMakeRect(18, rowY + 3, 76, 20)]];
-    _patStatusLbl = [self makeLabel:@"未设置" size:12.0 weight:NSFontWeightRegular alpha:0.70
+    _patStatusLbl = [self makeLabel:@"Not set" size:12.0 weight:NSFontWeightRegular alpha:0.70
                               frame:NSMakeRect(92, rowY + 3, 108, 20)];
     [cv addSubview:_patStatusLbl];
-    NSButton *setPatBtn = [NSButton buttonWithTitle:@"绘制手势" target:self action:@selector(startEnrollPattern:)];
+    NSButton *setPatBtn = [NSButton buttonWithTitle:@"Draw Pattern" target:self action:@selector(startEnrollPattern:)];
     setPatBtn.bezelStyle = NSBezelStyleRounded;
     setPatBtn.frame = NSMakeRect(w - 166, rowY, 82, 26);
     [cv addSubview:setPatBtn];
-    NSButton *clrPatBtn = [NSButton buttonWithTitle:@"清除" target:self action:@selector(clearPatternAction:)];
+    NSButton *clrPatBtn = [NSButton buttonWithTitle:@"Clear" target:self action:@selector(clearPatternAction:)];
     clrPatBtn.bezelStyle = NSBezelStyleRounded;
     clrPatBtn.frame = NSMakeRect(w - 78, rowY, 60, 26);
     [cv addSubview:clrPatBtn];
@@ -2277,7 +2277,7 @@ typedef struct {
     [cv addSubview:_patSetupGrid];
 
     // Bottom Test Lock button
-    NSButton *testBtn = [NSButton buttonWithTitle:@"立即锁屏测试" target:self action:@selector(testLockAction:)];
+    NSButton *testBtn = [NSButton buttonWithTitle:@"Test Lock Screen Now" target:self action:@selector(testLockAction:)];
     testBtn.bezelStyle = NSBezelStyleRounded;
     testBtn.frame = NSMakeRect(round((w - 144.0) * 0.5), 14.0, 144.0, 28.0);
     [cv addSubview:testBtn];
@@ -2360,14 +2360,14 @@ typedef struct {
                 _firstSecret = nil;
                 [_pinDraft setString:@""];
                 [self refreshState];
-                _stageHintLbl.stringValue = @"4 位 PIN 已保存并启用";
+                _stageHintLbl.stringValue = @"4-digit PIN saved and enabled";
             } else {
                 [_pinDraft setString:@""];
                 _pinSetupPad.enteredLength = 0;
                 [_pinSetupPad flashError];
                 _enrollMode = 1;
                 _firstSecret = nil;
-                _stageHintLbl.stringValue = @"两次输入不一致，请重新输入 4 位 PIN";
+                _stageHintLbl.stringValue = @"PINs did not match. Enter again.";
             }
         }
     }
@@ -2377,7 +2377,7 @@ typedef struct {
     if (_enrollMode != 3 && _enrollMode != 4) return;
     if (cnt < 4 || !pat) {
         [_patSetupGrid flashError];
-        _stageHintLbl.stringValue = @"请至少连接 4 个点";
+        _stageHintLbl.stringValue = @"Connect at least 4 dots";
         return;
     }
     if (_enrollMode == 3) {
@@ -2392,12 +2392,12 @@ typedef struct {
             _firstSecret = nil;
             [_patSetupGrid resetVisuals];
             [self refreshState];
-            _stageHintLbl.stringValue = @"9 点手势已保存并启用";
+            _stageHintLbl.stringValue = @"9-dot pattern saved and enabled";
         } else {
             [_patSetupGrid flashError];
             _enrollMode = 3;
             _firstSecret = nil;
-            _stageHintLbl.stringValue = @"两次手势不一致，请重新绘制";
+            _stageHintLbl.stringValue = @"Patterns did not match. Draw again.";
         }
     }
 }
