@@ -170,10 +170,12 @@ jobs:
           export CARGO_HOME="$OUT/cargo-home"
           export CARGO_TARGET_DIR="$OUT/cargo-host-test"
           export SDKROOT="$SDK_PATH"
-          NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock | tee "$ART/test-rust-a840.txt"
-          passed=$(grep -E "^test result: ok\." "$ART/test-rust-a840.txt" | head -n 1 | sed -E 's/.*ok\. ([0-9]+) passed;.*/\1/')
-          echo "Rust host-mock tests passed: ${passed:-0}"
+          cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock | tee "$ART/test-rust-full.txt"
+          passed=$(grep -E "^test result: ok\." "$ART/test-rust-full.txt" | head -n 1 | sed -E 's/.*ok\. ([0-9]+) passed;.*/\1/')
+          echo "Rust host-mock full suite passed: ${passed:-0}"
           [ "${passed:-0}" -ge 67 ] || { echo "::error::Expected >= 67 Rust host-mock tests, got ${passed:-0}"; exit 1; }
+          NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840 | tee "$ART/test-rust-a840.txt"
+          grep -qE "^test result: ok\. [1-9][0-9]* passed; 0 failed" "$ART/test-rust-a840.txt"
 
       - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840)
         run: |
