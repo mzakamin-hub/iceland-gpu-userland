@@ -1,0 +1,30 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 332734e..fcc406c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -54076,9 +54076,14 @@ static void nm_v2_fill_base_limits(id device);
+     }
+     NMV2Argument *arg = [(id)bufferBinding isKindOfClass:[NMV2Argument class]] ? (NMV2Argument *)bufferBinding : nil;
+     id<MTLArgumentEncoder> enc = (arg && arg->_makeArgumentEncoder) ? arg->_makeArgumentEncoder() : nil;
+-    if (!enc && bufferBinding) {  // A binding whose type did not come from our own reflection
++    if (!enc && bufferBinding) {  // External binding or indirect argument buffer without _makeArgumentEncoder
+         MTLStructType *st = [bufferBinding bufferStructType];
+-        if (st) {
++        const BOOL allowFallback =
++            (st != nil) &&
++            (!arg ||
++             (arg->_bufferPointerType && arg->_bufferPointerType->_elementIsArgumentBuffer) ||
++             ([st isKindOfClass:[NMV2StructType class]] && [(NMV2StructType *)st isIndirectArgumentBuffer]));
++        if (allowFallback) {
+             enc = [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self
+                                                structType:st
+                                                  sizeHint:[bufferBinding bufferDataSize]
+@@ -54088,7 +54093,7 @@ static void nm_v2_fill_base_limits(id device);
+     static std::atomic<bool> sFirst{false};
+     if (enc && !sFirst.exchange(true, std::memory_order_relaxed)) {
+         os_log(nm_v2_os_log(), "nmv2-vfx first argument encoder from a buffer binding: index=%lu bytes=%lu",
+-               (unsigned long)arg->_index, (unsigned long)enc.encodedLength);
++               (unsigned long)(arg ? arg->_index : 0u), (unsigned long)enc.encodedLength);
+     }
+     if (!enc) {
+         nm_v2_oslog_err("newArgumentEncoderWithBufferBinding: -> nil (%s index=%lu)",
