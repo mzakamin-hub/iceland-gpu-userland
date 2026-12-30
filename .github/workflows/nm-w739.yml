@@ -177,18 +177,6 @@ jobs:
           NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840 | tee "$ART/test-rust-a840.txt"
           grep -qE "^test result: ok\. [1-9][0-9]* passed; 0 failed" "$ART/test-rust-a840.txt"
 
-      - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840)
-        run: |
-          set -euo pipefail
-          OUT="$RUNNER_TEMP/nm-out"
-          ART="$GITHUB_WORKSPACE/artifacts/nm-w739"
-          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
-          export CARGO_HOME="$OUT/cargo-home"
-          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
-          export SDKROOT="$SDK_PATH"
-          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build-arm64" | tee "$ART/test-objc-a840.txt"
-          grep -qE "PASS|ok" "$ART/test-objc-a840.txt"
-
       - name: Test group 4 — A8XX emitter ASan/UBSan tests (-ffp-contract=off, incl. ray-tracing check)
         run: |
           set -euo pipefail
@@ -205,6 +193,50 @@ jobs:
             echo "::error::Ray-tracing tests (nm_accel_test) reported failures (see test-a8xx-asan.txt)"
             exit 1
           fi
+
+      - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840, w/ lldb crash diag)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w739"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+          python3 - <<'PYPATCH'
+          from pathlib import Path
+          import signal
+          p = Path("nm/tools/run_objc_tests.py")
+          s = p.read_text()
+          old = '''        for chip in ("a740", "a840"):
+            print(f"== mock device {chip}", flush=True)
+            if subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip}).returncode != 0:
+                failed.append(chip)'''
+          new = '''        import glob, signal
+        for chip in ("a740", "a840"):
+            print(f"== mock device {chip}", flush=True)
+            r = subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip})
+            if r.returncode != 0:
+                sig = f" ({signal.Signals(-r.returncode).name})" if r.returncode < 0 else ""
+                print(f"DIAG: {chip} exited rc={r.returncode}{sig}", flush=True)
+                subprocess.run(
+                    ["lldb", "--batch", "-o", "run", "-o", "bt 30", "-o", "register read", "-o", "quit", "--", str(bin_path)],
+                    env={**os.environ, "NM_V2_MOCK_DEVICE": chip},
+                    timeout=120,
+                )
+                ips = sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*nmv2_objc_runtime_test*.ips")))
+                if ips:
+                    print(f"DIAG: latest ips={ips[-1]}", flush=True)
+                    print(Path(ips[-1]).read_text(errors="replace")[-4000:], flush=True)
+                failed.append(chip)'''
+          assert s.count(old) == 1, f"expected 1 match in run_objc_tests.py, got {s.count(old)}"
+          # Also add -g to clang flags so lldb shows exact file:line symbols
+          s = s.replace('"-DNM_V2_HOST_TEST=1",', '"-g", "-DNM_V2_HOST_TEST=1",', 1)
+          p.write_text(s.replace(old, new, 1))
+          print("Patched run_objc_tests.py with -g + lldb crash diagnostics")
+          PYPATCH
+          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build-arm64" 2>&1 | tee "$ART/test-objc-a840.txt"
+          grep -qE "PASS|ok" "$ART/test-objc-a840.txt"
 
       - name: Upload Wave 7.39 NativeMetal A840 test logs
         if: always()
