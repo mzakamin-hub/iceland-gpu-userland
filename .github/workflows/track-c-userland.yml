@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'test/track-c-*'
+      - 'test/w745-*'
   workflow_dispatch:
     inputs:
       xcode:
@@ -59,7 +60,13 @@ jobs:
             bash scripts/build-userland.sh "$comp" "$GITHUB_WORKSPACE/artifacts"
             echo "::endgroup::"
           done
-          ls -la "$GITHUB_WORKSPACE/artifacts"
+          echo "::group::airdrop-compat"
+          python3 userland/airdrop-compat/build.py "$RUNNER_TEMP/airdrop-compat" macos27 --pagesize 4096
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/lib"
+          cp -p "$RUNNER_TEMP/airdrop-compat/lib/libunixnu_airdrop_compat.dylib" "$GITHUB_WORKSPACE/artifacts/lib/"
+          cp -p "$RUNNER_TEMP/airdrop-compat/report.json" "$GITHUB_WORKSPACE/artifacts/airdrop-compat-report.json"
+          echo "::endgroup::"
+          ls -laR "$GITHUB_WORKSPACE/artifacts"
 
       - name: Upload Track C userland artifact
         uses: actions/upload-artifact@v4

@@ -1436,6 +1436,9 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     BOOL _rotationFadeAnim;
     BOOL _autoShown;
     BOOL _userDismissedThisFocus;
+    NSTimeInterval _dismissedAt;
+    pid_t _dismissedPid;
+    NSString *_dismissedRole;
     int _nonTextTicks;
     NSString *_lastTextFocusSig;
     int _axTrustedLogged;
@@ -2273,6 +2276,22 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
             }
         }
     }
+    // Tier 4 #22 (OPPO-Pad-Mini #444): reject oversized Electron/Chrome AXGroup containers & toolbars.
+    if (isText && [role isEqualToString:@"AXGroup"]) {
+        CFTypeRef szRef = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &szRef) == kAXErrorSuccess && szRef) {
+            CGSize sz = CGSizeZero;
+            if (AXValueGetValue((AXValueRef)szRef, kAXValueTypeCGSize, &sz)) {
+                NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+                CGFloat sw = scr ? scr.frame.size.width : 1260.0;
+                CGFloat sh = scr ? scr.frame.size.height : 840.0;
+                if (sz.width >= sw * 0.85 && (sz.height >= sh * 0.65 || sz.height <= 56.0)) {
+                    isText = NO;
+                }
+            }
+            CFRelease(szRef);
+        }
+    }
 
     if (isText && sigOut) {
         CFTypeRef posRef = NULL;
@@ -2310,7 +2329,18 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         return;
     }
 
-    // Zero-TCC detection of macOS password dialogs (SecurityAgent / sudo / Keychain), where
+    // Tier 4 #22 (OPPO-Pad-Mini #387): read macOS screen-lock password grace delay (seconds).
+static int64_t baldurSystemScreenLockGraceSeconds(void) {
+    Boolean ok = false;
+    Boolean ask = CFPreferencesGetAppBooleanValue(CFSTR("askForPassword"), CFSTR("com.apple.screensaver"), &ok);
+    if (ok && !ask) return INT32_MAX;
+    Boolean delayOk = false;
+    CFIndex delay = CFPreferencesGetAppIntegerValue(CFSTR("askForPasswordDelay"), CFSTR("com.apple.screensaver"), &delayOk);
+    if (!delayOk || delay < 0) return 0;
+    return (int64_t)delay;
+}
+
+// Zero-TCC detection of macOS password dialogs (SecurityAgent / sudo / Keychain), where
     // macOS blocks AXUIElement inspection while Secure Event Input is active.
     BOOL secNow = baldurIsSecureEventInputEnabled();
     BOOL secRising = (secNow && !_wasSecureInput);
@@ -2352,8 +2382,15 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
                 s->_nonTextTicks = 0;
                 BOOL focusChanged = (sig && (![s->_lastTextFocusSig isEqualToString:sig]));
                 if (focusChanged) {
+                    NSTimeInterval nowT = [NSDate timeIntervalSinceReferenceDate];
+                    NSArray<NSString *> *parts = [sig componentsSeparatedByString:@":"];
+                    pid_t curPid = (parts.count >= 1) ? (pid_t)parts[0].intValue : 0;
+                    NSString *curRole = (parts.count >= 2) ? parts[1] : @"";
+                    BOOL driftSuppressed = (s->_userDismissedThisFocus && s->_dismissedPid == curPid &&
+                                            [s->_dismissedRole isEqualToString:curRole] &&
+                                            (nowT - s->_dismissedAt) < 1.5);
                     s->_lastTextFocusSig = sig;
-                    s->_userDismissedThisFocus = NO;
+                    if (!driftSuppressed) s->_userDismissedThisFocus = NO;
                 }
                 if (!s->_visible && !s->_userDismissedThisFocus) {
                     s->_autoShown = YES;
@@ -2574,7 +2611,13 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 
 - (void)userDismissKeyboard {
     _autoShown = NO;
-    if (_lastTextFocusSig) _userDismissedThisFocus = YES;
+    if (_lastTextFocusSig) {
+        _userDismissedThisFocus = YES;
+        _dismissedAt = [NSDate timeIntervalSinceReferenceDate];
+        NSArray<NSString *> *parts = [_lastTextFocusSig componentsSeparatedByString:@":"];
+        _dismissedPid = (parts.count >= 1) ? (pid_t)parts[0].intValue : 0;
+        _dismissedRole = (parts.count >= 2) ? [parts[1] copy] : @"";
+    }
     [self hideKeyboard];
 }
 
@@ -2821,8 +2864,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         if (!s) return;
         s->_displayAsleep = YES;
         oskLog("baldur-osk: sleep event=%s", n.name.UTF8String);
-        // Pre-lock BEFORE sleep when Touch Lock Screen is enabled -> zero desktop flash on wake!
-        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
+        // Pre-lock BEFORE sleep when Touch Lock Screen is enabled and grace delay is 0 (#387).
+        int64_t graceSec = baldurSystemScreenLockGraceSeconds();
+        if (graceSec == 0 && s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
             s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
             [s ccTriggerLockNow];
         }
@@ -2833,7 +2877,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         s->_displayAsleep = NO;
         s->_lastWakeTime = [NSDate timeIntervalSinceReferenceDate];
         oskLog("baldur-osk: wake event=%s", n.name.UTF8String);
-        if (s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
+        int64_t graceSec = baldurSystemScreenLockGraceSeconds();
+        if ((graceSec == 0 || baldurIsSystemScreenLocked()) &&
+            s->_unlockStore.enabled && s->_unlockStore.lockOnWake &&
             s->_unlockStore.hasConfiguredUnlock && !s->_lockScreen.locked) {
             [s ccTriggerLockNow];
         }
