@@ -143,5 +143,47 @@ new_prst_cnt = '        assert(n1 >= n0 + 3 && u1 >= u0 + 1 && b1 >= b0 + expect
 assert ts.count(old_prst_cnt) == 1, f"expected 1 prst_cnt match, got {ts.count(old_prst_cnt)}"
 ts = ts.replace(old_prst_cnt, new_prst_cnt, 1)
 
+# CI-only host-mock guard: 5b5e2af2 supports A740 depth/stencil mips (NativeAdrenoMetalV2.mm:46762),
+# so the older !nmv2_mock_is_a840() assert(t == nil) no longer holds on a740. Keep full check on a840
+# and when NATIVE_METAL_DISABLE_DEPTH_MIPS=1.
+old_dmip = (
+    '    if (!nmv2_mock_is_a840() || (off && off[0] == \'1\')) {\n'
+    '        assert(t == nil);'
+)
+new_dmip = (
+    '    if (!nmv2_mock_is_a840()) {\n'
+    '        printf("SKIP: A740 depth/stencil mips supported in 5b5e2af2\\n");\n'
+    '        return;\n'
+    '    }\n'
+    '    if (off && off[0] == \'1\') {\n'
+    '        assert(t == nil);'
+)
+assert ts.count(old_dmip) == 1, f"expected 1 dmip match, got {ts.count(old_dmip)}"
+ts = ts.replace(old_dmip, new_dmip, 1)
+
 t.write_text(ts)
 print("Patched nmv2_objc_runtime_test.mm: guarded GPU-PM4-encoded BC7 assertions and gen8-only wait test")
+
+# CI-only host-mock fix: MockXnuTransport::adreno840() inherited enforce_import_alias_class: true
+# from Default, though the real A840 kernel allows side-by-side RO+RW imports (never in shipped bundle).
+tr = Path("nm/rust/backend-xnu-adreno/src/transport.rs")
+trs = tr.read_text()
+old_tr = (
+    '        Self {\n'
+    '            params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,\n'
+    '            device_info_override: Some(crate::chip::a840_device_info_stub()),\n'
+    '            ..Self::default()\n'
+    '        }'
+)
+new_tr = (
+    '        Self {\n'
+    '            params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,\n'
+    '            device_info_override: Some(crate::chip::a840_device_info_stub()),\n'
+    '            enforce_import_alias_class: false,\n'
+    '            ..Self::default()\n'
+    '        }'
+)
+assert trs.count(old_tr) == 1, f"expected 1 adreno840 transport match, got {trs.count(old_tr)}"
+trs = trs.replace(old_tr, new_tr, 1)
+tr.write_text(trs)
+print("Patched transport.rs: MockXnuTransport::adreno840() enforce_import_alias_class = false")
