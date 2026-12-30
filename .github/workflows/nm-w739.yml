@@ -194,7 +194,7 @@ jobs:
             exit 1
           fi
 
-      - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840, w/ lldb crash diag)
+      - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840, lldb diag)
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/nm-out"
@@ -203,38 +203,7 @@ jobs:
           export CARGO_HOME="$OUT/cargo-home"
           export CARGO_TARGET_DIR="$OUT/cargo-host-test"
           export SDKROOT="$SDK_PATH"
-          python3 - <<'PYPATCH'
-          from pathlib import Path
-          import signal
-          p = Path("nm/tools/run_objc_tests.py")
-          s = p.read_text()
-          old = '''        for chip in ("a740", "a840"):
-            print(f"== mock device {chip}", flush=True)
-            if subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip}).returncode != 0:
-                failed.append(chip)'''
-          new = '''        import glob, signal
-        for chip in ("a740", "a840"):
-            print(f"== mock device {chip}", flush=True)
-            r = subprocess.run([str(bin_path)], env={**os.environ, "NM_V2_MOCK_DEVICE": chip})
-            if r.returncode != 0:
-                sig = f" ({signal.Signals(-r.returncode).name})" if r.returncode < 0 else ""
-                print(f"DIAG: {chip} exited rc={r.returncode}{sig}", flush=True)
-                subprocess.run(
-                    ["lldb", "--batch", "-o", "run", "-o", "bt 30", "-o", "register read", "-o", "quit", "--", str(bin_path)],
-                    env={**os.environ, "NM_V2_MOCK_DEVICE": chip},
-                    timeout=120,
-                )
-                ips = sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*nmv2_objc_runtime_test*.ips")))
-                if ips:
-                    print(f"DIAG: latest ips={ips[-1]}", flush=True)
-                    print(Path(ips[-1]).read_text(errors="replace")[-4000:], flush=True)
-                failed.append(chip)'''
-          assert s.count(old) == 1, f"expected 1 match in run_objc_tests.py, got {s.count(old)}"
-          # Also add -g to clang flags so lldb shows exact file:line symbols
-          s = s.replace('"-DNM_V2_HOST_TEST=1",', '"-g", "-DNM_V2_HOST_TEST=1",', 1)
-          p.write_text(s.replace(old, new, 1))
-          print("Patched run_objc_tests.py with -g + lldb crash diagnostics")
-          PYPATCH
+          python3 scripts/ci_patch_objc_diag.py
           python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build-arm64" 2>&1 | tee "$ART/test-objc-a840.txt"
           grep -qE "PASS|ok" "$ART/test-objc-a840.txt"
 
