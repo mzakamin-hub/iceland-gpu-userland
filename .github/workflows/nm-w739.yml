@@ -55,7 +55,7 @@ jobs:
           git -C nm checkout -q FETCH_HEAD
           [ "$(git -C nm rev-parse HEAD)" = "$NM_COMMIT" ]
           sed -i '' 's/\[ "${v%%\.\*}" -ge 27 \]/[ "${v%%.*}" -ge 26 ]/' nm/tools/build-bundle
-          echo "=== Adding 6 TurnipMetal v1.1.0 Mesa ir3/nir patches (0017..0022) ==="
+          echo "=== Adding 8 TurnipMetal v1.1.0 Mesa ir3/nir patches (0017..0024) ==="
           cp -v patches/nm-w739-mesa/*.patch nm/patches/
           echo "=== Applying 7 NativeMetal Wave 7.39 patches (01..07) ==="
           for p in patches/nm-w739/*.patch; do
@@ -132,7 +132,7 @@ jobs:
             echo "system = 'darwin'"
             echo "cpu_family = 'aarch64'"
             echo "cpu = 'arm64'"
-            echo 'endian = '''little''''
+            echo "endian = 'little'"
             echo '[properties]'
             echo 'needs_exe_wrapper = false'
           } > "$OUT/arm64-host.ini"

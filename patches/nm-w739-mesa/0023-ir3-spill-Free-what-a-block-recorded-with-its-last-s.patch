@@ -1,0 +1,84 @@
+diff --git a/src/freedreno/ir3/ir3_spill.c b/src/freedreno/ir3/ir3_spill.c
+index fc50cb6..8189fd0 100644
+--- a/src/freedreno/ir3/ir3_spill.c
++++ b/src/freedreno/ir3/ir3_spill.c
+@@ -85,7 +85,8 @@ struct ra_spill_block_state {
+ 
+    /* Map from SSA def to reg_or_immed it is mapped to at the end of the block.
+     * This map only contains values which we didn't spill, so it also serves as
+-    * a record of the new live-out set for this block.
++    * a record of the new live-out set for this block. Only the successors read
++    * it, so it is freed, with its values, once they have all been visited.
+     */
+    struct hash_table *remap;
+ 
+@@ -1604,6 +1605,9 @@ live_in_interval_rewrite(struct ra_spill_ctx *ctx,
+                          struct reg_or_immed *new_val, struct ir3_block *block,
+                          unsigned pred_idx, struct ir3_cursor cursor)
+ {
++   struct ir3_block *pred = block->predecessors[pred_idx];
++   struct ra_spill_block_state *state = &ctx->blocks[pred->index];
++
+    live_in_rewrite(ctx, interval, new_val, block, pred_idx);
+ 
+    rb_tree_foreach (struct ra_spill_interval, child,
+@@ -1615,7 +1619,8 @@ live_in_interval_rewrite(struct ra_spill_ctx *ctx,
+          (child_reg->interval_start - interval->interval.reg->interval_start) /
+             reg_elem_size(new_val->def),
+          reg_elems(child_reg), cursor);
+-      struct reg_or_immed *child_val = ralloc(ctx, struct reg_or_immed);
++      struct reg_or_immed *child_val =
++         ralloc(state->remap, struct reg_or_immed);
+       child_val->def = child_def;
+       child_val->flags = child_def->flags;
+       live_in_interval_rewrite(ctx, child, child_val, block, pred_idx, cursor);
+@@ -1639,7 +1644,7 @@ reload_live_in(struct ra_spill_ctx *ctx, struct ir3_register *def,
+       struct reg_or_immed *new_val = read_live_in(ctx, def, block, i);
+ 
+       if (!new_val) {
+-         new_val = ralloc(ctx, struct reg_or_immed);
++         new_val = ralloc(state->remap, struct reg_or_immed);
+          if (interval->can_rematerialize)
+             new_val->def = rematerialize(def, ir3_before_terminator(pred));
+          else
+@@ -1936,7 +1941,7 @@ record_live_out(struct ra_spill_ctx *ctx,
+ {
+    if (!(interval->dst.flags & IR3_REG_SSA) ||
+        interval->dst.def) {
+-      struct reg_or_immed *val = ralloc(ctx, struct reg_or_immed);
++      struct reg_or_immed *val = ralloc(state->remap, struct reg_or_immed);
+       *val = interval->dst;
+       _mesa_hash_table_insert(state->remap, interval->interval.reg, val);
+    }
+@@ -1958,6 +1963,20 @@ record_live_outs(struct ra_spill_ctx *ctx, struct ir3_block *block)
+    }
+ }
+ 
++static void
++free_unused_live_outs(struct ra_spill_ctx *ctx, struct ir3_block *block)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(block->successors); i++) {
++      if (block->successors[i] &&
++          !ctx->blocks[block->successors[i]->index].visited)
++         return;
++   }
++
++   struct ra_spill_block_state *state = &ctx->blocks[block->index];
++   ralloc_free(state->remap);
++   state->remap = NULL;
++}
++
+ static void
+ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+ {
+@@ -2029,6 +2048,10 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
+    if (ctx->spilling) {
+       record_live_outs(ctx, block);
+       ctx->blocks[block->index].visited = true;
++
++      free_unused_live_outs(ctx, block);
++      for (unsigned i = 0; i < block->predecessors_count; i++)
++         free_unused_live_outs(ctx, block->predecessors[i]);
+    }
+ }
+ 
