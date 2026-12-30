@@ -102,5 +102,29 @@ new_bc_2 = (
 assert ts.count(old_bc_2) == 1, f"expected 1 bc_2 match, got {ts.count(old_bc_2)}"
 ts = ts.replace(old_bc_2, new_bc_2, 1)
 
+
+# CI-only host-mock guard: -waitUntilScheduled IOSurface fence wait is gen8-only
+# (nm_v2_surface_wait() returns NM_SURFACE_WAIT_NONE on A740). Keep full check on a840.
+old_wait = (
+    'static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev) {
+'
+    '    id<MTLCommandQueue> q = [dev newCommandQueue];'
+)
+new_wait = (
+    'static void test_wait_until_scheduled_covers_iosurface_writes(id<MTLDevice> dev) {
+'
+    '    if (!nmv2_mock_is_a840()) {
+'
+    '        printf("SKIP: -waitUntilScheduled IOSurface wait is gen8-only\n");
+'
+    '        return;
+'
+    '    }
+'
+    '    id<MTLCommandQueue> q = [dev newCommandQueue];'
+)
+assert ts.count(old_wait) == 1, f"expected 1 wait match, got {ts.count(old_wait)}"
+ts = ts.replace(old_wait, new_wait, 1)
+
 t.write_text(ts)
 print("Patched nmv2_objc_runtime_test.mm: guarded GPU-PM4-encoded BC7 assertions in host-mock")

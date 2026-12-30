@@ -1,0 +1,60 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -46783,9 +46783,11 @@
+                 // CPU, and cleans those lines only when the kernel says owned memory is not coherent; clean them here
+                 // whatever it says (ddfac71 cleans the whole re-initialised range).
+                 if (nm_v2_pool_reinit_enabled() && info.cpu_ptr) {
+-                    const uint64_t riBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
+-                        ? info.size_bytes
+-                        : ubwc.total_bo_bytes;
++                    const uint64_t riBytes = (info.size_bytes != 0ULL) ? info.size_bytes : ubwc.total_bo_bytes;
++                    if (info.size_bytes > ubwc.total_bo_bytes) {
++                        memset((uint8_t *)info.cpu_ptr + ubwc.total_bo_bytes, 0,
++                               (size_t)(info.size_bytes - ubwc.total_bo_bytes));
++                    }
+                     nm_v2_pool_reinit_clean_lines(info.cpu_ptr, riBytes);
+                     [st _notePoolTextureReuseBytes:riBytes ubwc:YES reinitialised:YES];
+                 }
+@@ -47027,9 +47029,11 @@
+             const BOOL skipPoolZero = !poolReinit &&
+                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                 ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+-            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++            const uint64_t zeroBytes = (poolReinit && info.size_bytes != 0ULL)
+                 ? info.size_bytes
+-                : tiled.total_bo_bytes;
++                : ((info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++                    ? info.size_bytes
++                    : tiled.total_bo_bytes);
+             if (!skipPoolZero) {
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                 if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+@@ -47289,9 +47293,11 @@
+                 gotBo = NO;
+             }
+             if (gotBo && info.cpu_ptr && (!colorPrivRt || isSmallColorT63)) {
+-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++                const uint64_t zeroBytes = (nm_v2_pool_reinit_enabled() && info.size_bytes != 0ULL)
+                     ? info.size_bytes
+-                    : tiled.total_bo_bytes;
++                    : ((info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++                        ? info.size_bytes
++                        : tiled.total_bo_bytes);
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags);
+@@ -47520,9 +47526,11 @@
+         const BOOL skipPoolZero = !poolReinit &&
+             (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+             ((desc.usage & MTLTextureUsageRenderTarget) != 0);
+-        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
++        const uint64_t zeroBytes = (poolReinit && info.size_bytes != 0ULL)
+             ? info.size_bytes
+-            : totalBytes;
++            : ((info.size_bytes != 0ULL && info.size_bytes < totalBytes)
++                ? info.size_bytes
++                : totalBytes);
+         if (!skipPoolZero) {
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+             if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);

@@ -8,6 +8,7 @@ on:
       - '.github/workflows/nm-w739.yml'
       - 'patches/nm-w739/**'
       - 'patches/nm-w739-mesa/**'
+      - 'scripts/ci_patch_objc_diag.py'
   workflow_dispatch:
     inputs:
       xcode:
