@@ -187,3 +187,21 @@ assert trs.count(old_tr) == 1, f"expected 1 adreno840 transport match, got {trs.
 trs = trs.replace(old_tr, new_tr, 1)
 tr.write_text(trs)
 print("Patched transport.rs: MockXnuTransport::adreno840() enforce_import_alias_class = false")
+
+# CI-only host-mock fix: native-metal-v2-ffi overwrites enforce_import_alias_class right after
+# MockXnuTransport::for_mock_device(), so preserve false for a840 (never in shipped bundle).
+ffi = Path("nm/rust/native-metal-v2-ffi/src/lib.rs")
+ffis = ffi.read_text()
+old_ffi = (
+    '            let mut tr = backend_xnu_adreno::transport::MockXnuTransport::for_mock_device(mock.as_deref());\n'
+    '            tr.enforce_import_alias_class = cfg!(feature = "host-mock");'
+)
+new_ffi = (
+    '            let mut tr = backend_xnu_adreno::transport::MockXnuTransport::for_mock_device(mock.as_deref());\n'
+    '            tr.enforce_import_alias_class = cfg!(feature = "host-mock")\n'
+    '                && !matches!(mock.as_deref(), Some("a840") | Some("0x44050a31"));'
+)
+assert ffis.count(old_ffi) == 1, f"expected 1 ffi alias match, got {ffis.count(old_ffi)}"
+ffis = ffis.replace(old_ffi, new_ffi, 1)
+ffi.write_text(ffis)
+print("Patched native-metal-v2-ffi/src/lib.rs: keep enforce_import_alias_class=false on a840 mock")
