@@ -101,6 +101,7 @@ typedef struct {
 @implementation BaldurHidKbd {
     IOHIDManagerRef _mgr;
     IOHIDDeviceRef _dev;
+    BOOL _useSysctl;
     BOOL _keyDown;
     uint64_t _tapSeq;
     int _logCount;
@@ -116,7 +117,7 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     [(__bridge BaldurHidKbd *)ctx detachDevice:dev];
 }
 
-- (BOOL)connected { return _dev != NULL; }
+- (BOOL)connected { return _useSysctl || (_dev != NULL); }
 
 - (void)attachDevice:(IOHIDDeviceRef)dev {
     if (!dev || dev == _dev) return;
@@ -148,6 +149,14 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)start {
+    int probe = 0;
+    size_t psz = sizeof(probe);
+    if (sysctlbyname("kern.icehid_vkbd", &probe, &psz, NULL, 0) == 0) {
+        _useSysctl = YES;
+        oskLog("BaldurHidKbd: using kern.icehid_vkbd kernel HID bridge");
+        if (self.onConnectionChanged) self.onConnectionChanged(YES);
+        return;
+    }
     _mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!_mgr) {
         oskLog("BaldurHidKbd: IOHIDManagerCreate failed");
@@ -180,6 +189,11 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (IOReturn)writeReportMods:(uint8_t)mods key:(uint8_t)hid {
+    if (_useSysctl) {
+        int v = ((int)mods << 8) | (int)hid;
+        return (sysctlbyname("kern.icehid_vkbd", NULL, NULL, &v, sizeof(v)) == 0)
+            ? kIOReturnSuccess : kIOReturnError;
+    }
     if (!_dev) return kIOReturnNotAttached;
     uint8_t pkt[8] = { 7, mods, hid, 0, 0, 0, 0, 0 };
     IOReturn rc = IOHIDDeviceSetReport(_dev, kIOHIDReportTypeFeature, 7, pkt, sizeof(pkt));
@@ -190,7 +204,7 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 }
 
 - (void)sendMods:(uint8_t)mods key:(uint8_t)hid {
-    if (!_dev) {
+    if (!_useSysctl && !_dev) {
         if (_logCount < 20) {
             _logCount++;
             oskLog("BaldurHidKbd: tap dropped (no device) mods=0x%02x hid=0x%02x", mods, hid);
