@@ -1,0 +1,22 @@
+diff --git a/cpp/air-to-nir/src/airr_reflection.hpp b/cpp/air-to-nir/src/airr_reflection.hpp
+index 2561c9a..77dc58f 100644
+--- a/cpp/air-to-nir/src/airr_reflection.hpp
++++ b/cpp/air-to-nir/src/airr_reflection.hpp
+@@ -172,7 +172,8 @@ class Reader {
+         type_of_node_.assign(count, UINT32_MAX);
+         size_t signature = 0;
+         if (!nodes_[0].has_table || !b_.child(nodes_[0].table, 1, signature)) return false;
+-        result = type(b_.u32(signature, 0, UINT32_MAX));
++        const uint32_t ret_node = b_.u32(signature, 0, UINT32_MAX);
++        result = (ret_node != UINT32_MAX) ? type(ret_node) : push(make(61u, 0u));
+         uint32_t index = 0;
+         for (const uint32_t p : b_.indices(signature, 1)) {
+             if (p < count && nodes_[p].has_table) arguments.push_back(argument(nodes_[p].table, index));
+@@ -197,6 +198,7 @@ class Reader {
+             // 0x1002: bool, char, uchar, short, ushort, int, uint, long, ulong
+             {53, 1}, {45, 1}, {49, 1}, {37, 2}, {41, 2}, {29, 4}, {33, 4}, {81, 8}, {85, 8},
+         };
++        if (kind == 0x1001u) { size = 0u; return 61u; }  // void (Apple Metal private MTLDataTypeVoid)
+         if (kind == 0x100du) { size = 2u; return 16u; }  // half
+         if (kind == 0x100eu) { size = 4u; return 3u; }   // float
+         if (kind < 0x1002u || kind > 0x100au) return 0u;
