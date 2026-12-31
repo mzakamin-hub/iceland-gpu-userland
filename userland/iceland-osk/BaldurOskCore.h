@@ -528,8 +528,37 @@ typedef struct {
 static inline int baldur_select_display_mode(const BaldurDisplayModeDesc *modes, int count,
                                              bool landscape, int scalePct, double preferredHz) {
     if (!modes || count <= 0 || scalePct < 100 || scalePct > 250) return -1;
-    const double shortTarget = 1904.0 * 100.0 / (double)scalePct;
-    const double longTarget  = 3040.0 * 100.0 / (double)scalePct;
+    double nativeLong = 0.0;
+    double nativeShort = 0.0;
+    double hidpiLong = 0.0;
+    double hidpiShort = 0.0;
+    for (int i = 0; i < count; ++i) {
+        const BaldurDisplayModeDesc *m = &modes[i];
+        if (m->width == 0 || m->height == 0) continue;
+        if (m->pixelWidth == m->width) {
+            double hi = (double)(m->width >= m->height ? m->width : m->height);
+            double lo = (double)(m->width >= m->height ? m->height : m->width);
+            if (hi * lo > nativeLong * nativeShort) {
+                nativeLong = hi;
+                nativeShort = lo;
+            }
+        } else if (m->pixelWidth > m->width) {
+            double pw = (double)m->pixelWidth;
+            double ph = floor(((double)m->pixelWidth * (double)m->height) / (double)m->width + 0.5);
+            double hi = (pw >= ph) ? pw : ph;
+            double lo = (pw >= ph) ? ph : pw;
+            if (hi * lo > hidpiLong * hidpiShort) {
+                hidpiLong = hi;
+                hidpiShort = lo;
+            }
+        }
+    }
+    if (nativeLong <= 0.0 || nativeShort <= 0.0) {
+        nativeLong = (hidpiLong > 0.0) ? hidpiLong : 3040.0;
+        nativeShort = (hidpiShort > 0.0) ? hidpiShort : 1904.0;
+    }
+    const double shortTarget = nativeShort * 100.0 / (double)scalePct;
+    const double longTarget  = nativeLong * 100.0 / (double)scalePct;
     const double tw = landscape ? longTarget : shortTarget;
     const double th = landscape ? shortTarget : longTarget;
     const bool wantNative1x = (scalePct <= 105);

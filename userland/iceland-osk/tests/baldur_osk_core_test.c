@@ -189,6 +189,29 @@ static void testDisplayModeSelectionPreservesRefreshRate(void) {
     assert(baldur_select_display_mode(modes, 6, true, 200, 0.0) == 3);
     // Switching to 250% preserves 165 Hz
     assert(baldur_select_display_mode(modes, 6, true, 250, 165.0) == 5);
+
+    // OnePlus Pad 4 (3392x2400 landscape, 200% HiDPI -> 1696x1200)
+    const BaldurDisplayModeDesc opdModesLand[] = {
+        { 1696, 1200, 3392,  60.0 },
+        { 1696, 1200, 3392, 120.0 },
+        { 1696, 1200, 3392, 144.0 },
+        { 3392, 2400, 3392,  60.0 },
+        { 3392, 2400, 3392, 144.0 },
+    };
+    assert(baldur_select_display_mode(opdModesLand, 5, true, 200, 144.0) == 2);
+    assert(baldur_select_display_mode(opdModesLand, 5, true, 200, 120.0) == 1);
+    assert(baldur_select_display_mode(opdModesLand, 5, true, 200,  60.0) == 0);
+    assert(baldur_select_display_mode(opdModesLand, 5, true, 100, 144.0) == 4);
+
+    // OnePlus Pad 4 portrait (2400x3392, HiDPI-only list fallback -> 1200x1696)
+    const BaldurDisplayModeDesc opdModesPort[] = {
+        { 1200, 1696, 2400,  60.0 },
+        { 1200, 1696, 2400, 120.0 },
+        { 1200, 1696, 2400, 144.0 },
+    };
+    assert(baldur_select_display_mode(opdModesPort, 3, false, 200, 144.0) == 2);
+    assert(baldur_select_display_mode(opdModesPort, 3, false, 200, 120.0) == 1);
+    assert(baldur_select_display_mode(opdModesPort, 3, false, 200,  60.0) == 0);
 }
 
 static void testControlCenterScrollAndPan(void) {

@@ -1458,6 +1458,8 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
     BOOL _wasSecureInput;
     NSTimeInterval _lastWakeTime;
     int _lastRotDeg;
+    int _pendingRotDeg;
+    NSTimeInterval _pendingRotUntil;
     int _autoRotCandDeg;
     NSTimeInterval _autoRotCandSince;
     NSTimeInterval _autoRotLastFire;
@@ -1594,7 +1596,10 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
 
 static void baldurSyncTouchRotation(int deg) {
     if (deg != 0 && deg != 90 && deg != 180 && deg != 270) return;
-    int v = deg;
+    // macOS 27 WindowServer already rotates DisplayIntegrated=Yes touch screens.
+    // Default kern.icetouch_cgrot=0 to avoid double-rotation; opt-in debug override via BaldurKernelTouchRot.
+    BOOL useKernelRot = [[NSUserDefaults standardUserDefaults] boolForKey:@"BaldurKernelTouchRot"];
+    int v = useKernelRot ? deg : 0;
     if (sysctlbyname("kern.icetouch_cgrot", NULL, NULL, &v, sizeof(v)) != 0) {
         oskLog("baldur-osk: sysctl kern.icetouch_cgrot=%d failed (errno=%d)", v, errno);
     }
@@ -1798,13 +1803,39 @@ static int baldurOrientToDeg(int orient) {
         dispatch_async(dispatch_get_main_queue(), ^{
             BaldurOskApp *sr = weakRot;
             if (!sr) return;
+            sr->_pendingRotDeg = deg;
+            sr->_pendingRotUntil = [NSDate timeIntervalSinceReferenceDate] + 2.5;
+            baldurSyncTouchRotation(deg);
             baldurApplyDisplayRotation(deg);
-            int actual = baldurCurrentDisplayRotationDeg();
-            baldurSyncTouchRotation(actual);
-            if (actual != sr->_lastRotDeg) {
-                sr->_lastRotDeg = actual;
-                [sr syncDynamicVolumeKeys];
-            }
+            // Do NOT update _lastRotDeg yet so NSApplicationDidChangeScreenParametersNotification
+            // detects rotChanged=YES and restores _targetScalePct / _targetRefreshHz.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                BaldurOskApp *sr2 = weakRot;
+                if (!sr2) return;
+                int actual = baldurCurrentDisplayRotationDeg();
+                if (actual != deg) return;
+                baldurSyncTouchRotation(actual);
+                double liveHz = baldurCurrentRefreshRateHz();
+                if (sr2->_targetRefreshHz >= 30 && fabs(liveHz - (double)sr2->_targetRefreshHz) >= 1.5 &&
+                    !sr2->_applyingDisplayMode) {
+                    sr2->_applyingDisplayMode = YES;
+                    baldurApplyDisplayScaleAndRate(sr2->_targetScalePct, (double)sr2->_targetRefreshHz);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                                   dispatch_get_main_queue(), ^{
+                        BaldurOskApp *sr3 = weakRot;
+                        if (!sr3) return;
+                        sr3->_applyingDisplayMode = NO;
+                        [sr3 positionPanels];
+                        [sr3 refreshControlCenter];
+                    });
+                }
+                if (actual != sr2->_lastRotDeg) {
+                    sr2->_lastRotDeg = actual;
+                    [sr2 syncDynamicVolumeKeys];
+                }
+                sr2->_pendingRotDeg = -1;
+            });
         });
     };
 
@@ -2798,6 +2829,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
               object:nil
   suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 
+    _pendingRotDeg = -1;
+    _pendingRotUntil = 0.0;
     _lastRotDeg = baldurCurrentDisplayRotationDeg();
     baldurSyncTouchRotation(_lastRotDeg);
     [self syncDynamicVolumeKeys];
@@ -2814,22 +2847,25 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         s->_lastRotDeg = curDeg;
 
         if (rotChanged) {
+            s->_pendingRotDeg = -1;
             baldurSyncTouchRotation(curDeg);
             [s syncDynamicVolumeKeys];
         } else if (!s->_applyingDisplayMode) {
-            // User may have changed refresh rate directly in System Settings -> Displays
-            int liveHz = (int)llround(baldurCurrentRefreshRateHz());
-            if (liveHz >= 30 && liveHz <= 240 && liveHz != s->_targetRefreshHz) {
-                s->_targetRefreshHz = liveHz;
-                [[NSUserDefaults standardUserDefaults] setInteger:liveHz forKey:@"BaldurRefreshHzV1"];
-                oskLog("baldur-osk: synced user System Settings refresh rate -> %d Hz", liveHz);
+            // Only adopt System Settings refresh-rate changes outside a rotation transition.
+            if ([NSDate timeIntervalSinceReferenceDate] >= s->_pendingRotUntil) {
+                int liveHz = (int)llround(baldurCurrentRefreshRateHz());
+                if (liveHz >= 30 && liveHz <= 240 && liveHz != s->_targetRefreshHz) {
+                    s->_targetRefreshHz = liveHz;
+                    [[NSUserDefaults standardUserDefaults] setInteger:liveHz forKey:@"BaldurRefreshHzV1"];
+                    oskLog("baldur-osk: synced user System Settings refresh rate -> %d Hz", liveHz);
+                }
             }
         }
 
         if (!s->_applyingDisplayMode && rotChanged) {
             s->_applyingDisplayMode = YES;
             baldurApplyDisplayScaleAndRate(s->_targetScalePct, (double)s->_targetRefreshHz);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
                            dispatch_get_main_queue(), ^{
                 s->_applyingDisplayMode = NO;
                 [s positionPanels];
@@ -2916,6 +2952,10 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 
 - (void)pollAutoRotate {
     if (getuid() == 0 || _rotLocked || _displayAsleep || _lockScreen.locked || _applyingDisplayMode) {
+        _autoRotCandDeg = -1;
+        return;
+    }
+    if (_pendingRotDeg >= 0 && [NSDate timeIntervalSinceReferenceDate] < _pendingRotUntil) {
         _autoRotCandDeg = -1;
         return;
     }
