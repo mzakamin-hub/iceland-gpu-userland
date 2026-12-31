@@ -1,0 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 709ed55..2698445 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -29100,6 +29100,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+         fn->_airCompiledKey = src->_airCompiledKey;
+ #endif
+     }
++    fn->_binningVariant = src->_binningVariant;
++    fn->_binningVariantAttempted = src->_binningVariantAttempted;
+ #endif
+     return fn;
+ }
