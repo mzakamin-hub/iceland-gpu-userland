@@ -1,0 +1,63 @@
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 16903b7..1fec35d 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -7881,7 +7881,10 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+         rwTex2 = nil;
+     }
+ 
+-    CFRelease(surf);
++    // Defer CFRelease across wsCases so macOS does not recycle an IOSurfaceID
++    // already recorded in _rwSeenIoSurfaces.
++    std::vector<IOSurfaceRef> deferredSurfs;
++    deferredSurfs.push_back(surf);
+ 
+     // 5. SkyLight UtilityDisplayController::clear_to_black + WS::Displays::CASurface::metal_texture
+     //    combinations: WSIOSurfaceCreateWithFormatDisplayable omits explicit kIOSurfaceBytesPerRow
+@@ -7930,6 +7933,8 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+                 // both src_texture and dst_texture via CASurface::metal_texture (usage=5).
+                 id<MTLTexture> compRo = [dev newTextureWithDescriptor:compRoDesc iosurface:dstSurf plane:0];
+                 assert(compRo != nil);
++                BOOL compShadow = NO, compRoFlag = NO;
++                assert(nm_v2_host_test_texture_backing_info(compRo, &compShadow, &compRoFlag, nullptr));
+ 
+                 id<MTLTexture> srcTex = [dev newTextureWithDescriptor:caDesc iosurface:srcSurf plane:0];
+                 id<MTLTexture> dstTex = [dev newTextureWithDescriptor:caDesc iosurface:dstSurf plane:0];
+@@ -7939,16 +7944,18 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+ 
+                 BOOL dstShadow = NO, dstRo = YES;
+                 assert(nm_v2_host_test_texture_backing_info(dstTex, &dstShadow, &dstRo, nullptr));
+-                assert(dstShadow == needsShadow && !dstRo);
++                const BOOL expectDstShadow = compShadow || (needsShadow && compRoFlag);
++                assert(dstShadow == expectDstShadow && !dstRo);
+ 
+                 compRo = nil;
+                 srcTex = nil;
+                 dstTex = nil;
+             }
+-            CFRelease(srcSurf);
+-            CFRelease(dstSurf);
++            deferredSurfs.push_back(srcSurf);
++            deferredSurfs.push_back(dstSurf);
+         }
+     }
++    for (IOSurfaceRef s : deferredSurfs) CFRelease(s);
+ 
+     // 6. Bi-planar '420v' IOSurface (#116): reject combined YCbCr requests without CSC (0, 500..505)
+     //    consistently with supportsYCBCRFormats/supportsExtendedYUVFormats == NO, while explicit
+@@ -8002,7 +8009,15 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+                                                                                             height:yh
+                                                                                          mipmapped:NO];
+             yDesc.usage = MTLTextureUsageShaderRead;
++#if defined(NM_V2_NO_AIR_COMPILER)
+             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
++#else
++            @autoreleasepool {
++                id<MTLTexture> yCsc = [dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0];
++                assert(yCsc != nil);
++                yCsc = nil;
++            }
++#endif
+             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+             assert([dev newTextureWithDescriptor:yDesc iosurface:ySurf plane:0] == nil);
+             yDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
