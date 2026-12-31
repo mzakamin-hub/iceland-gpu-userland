@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:53:31 -0800
+Subject: [PATCH] ir3/postsched: Free the graph of a block with the block
+
+sched_dag_destroy() only forgot the graph.  The nodes and edges of all blocks
+stayed until the end of the pass, 40 MB in a shader that has an array of 400
+elements and 7500 branches.  Free it as ir3_sched does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_postsched.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index 4c7863d..732970f 100644
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -567,7 +567,7 @@ static void
+ sched_node_init(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
+ {
+    struct ir3_postsched_node *n =
+-      rzalloc(ctx->mem_ctx, struct ir3_postsched_node);
++      rzalloc(ctx->dag, struct ir3_postsched_node);
+ 
+    dag_init_node(ctx->dag, &n->dag);
+ 
+@@ -622,14 +622,14 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+     * extra dependency on them for tex/mem instructions
+     */
+    struct util_dynarray kills;
+-   util_dynarray_init(&kills, ctx->mem_ctx);
++   util_dynarray_init(&kills, ctx->dag);
+ 
+    /* The last bary.f with the (ei) flag must be scheduled before any kills,
+     * or the hw gets angry. Keep track of inputs here so we can add the
+     * false dep on the kill instruction.
+     */
+    struct util_dynarray inputs;
+-   util_dynarray_init(&inputs, ctx->mem_ctx);
++   util_dynarray_init(&inputs, ctx->dag);
+ 
+    /*
+     * Normal srcs won't be in SSA at this point, those are dealt with in
+@@ -686,6 +686,7 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+ static void
+ sched_dag_destroy(struct ir3_postsched_ctx *ctx)
+ {
++   ralloc_free(ctx->dag);
+    ctx->dag = NULL;
+ }
+ 

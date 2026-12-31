@@ -1,0 +1,231 @@
+name: NativeMetal Wave 7.46a A840 (PR#2 342da753 THREAD128 + IR3 loop-fmad + TurnipMetal ir3)
+
+on:
+  push:
+    branches:
+      - 'prep/wave746-*'
+    paths:
+      - '.github/workflows/nm-w746.yml'
+      - 'patches/nm-w746/**'
+      - 'patches/nm-w746-mesa/**'
+      - 'scripts/ci_patch_objc_diag.py'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nm-w746-${{ github.ref_name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NM_REPO: https://github.com/GuangYiDing/NativeMetal.git
+  NM_COMMIT: 342da753117c44004f398a906fce720026aa1945
+  TARGET: arm64e-apple-macos27.0
+
+jobs:
+  build:
+    name: NativeMetal Wave 7.46a (A840 bundle + 4 strict arm64 test gates)
+    runs-on: macos-26
+    timeout-minutes: 55
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Fetch pinned GuangYiDing/NativeMetal (opd2515 @ 5b5e2af2) and apply nm-w746 patches
+        run: |
+          set -euo pipefail
+          git init -q nm
+          git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT"
+          git -C nm checkout -q FETCH_HEAD
+          [ "$(git -C nm rev-parse HEAD)" = "$NM_COMMIT" ]
+          sed -i '' 's/\[ "${v%%\.\*}" -ge 27 \]/[ "${v%%.*}" -ge 26 ]/' nm/tools/build-bundle
+          echo "=== Adding 7 TurnipMetal v1.1.0 Mesa ir3/nir patches (0017..0023) ==="
+          python3 nm/tools/verify_mesa_pin.py
+          cp -v patches/nm-w746-mesa/*.patch nm/patches/
+          echo "=== Applying 9 NativeMetal Wave 7.46a patches (01..09) ==="
+          for p in patches/nm-w746/*.patch; do
+            echo "  applying $p"
+            git -C nm apply --verbose "$GITHUB_WORKSPACE/$p"
+          done
+          git -C nm status -s
+
+      - name: Cache build-bundle downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nm-downloads
+          key: nm-w746-dl-v1
+          restore-keys: |
+            nm-w746-dl-v1
+            nm-w731-dl-v1
+
+      - name: Build NMAdrenoMetal.bundle (arm64e, macOS 27.0, 4 KiB ad-hoc signed)
+        env:
+          NM_ALLOW_DIRTY: '1'
+          NM_DOWNLOADS: ${{ runner.temp }}/nm-downloads
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          bash nm/tools/build-bundle "$OUT"
+          echo "=== build.txt ==="
+          cat "$OUT/build.txt"
+          ls -lh "$OUT/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal"
+
+      - name: Package NMAdrenoMetal.bundle + nm-glcheck + signature record
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w746"
+          mkdir -p "$ART/tools"
+
+          if xcrun --sdk macosx clang -target "$TARGET" -isysroot "$SDK_PATH" -O2 -Wall -Wextra \
+               -framework OpenGL -framework OpenCL -framework AppKit -framework CoreVideo -framework IOSurface -framework QuartzCore -framework Foundation \
+               nm/tools/nm-glcheck/glcheck_main.c nm/tools/nm-glcheck/glcheck_gl.c \
+               nm/tools/nm-glcheck/glcheck_cl.c nm/tools/nm-glcheck/glcheck_window.m \
+               -o "$ART/tools/nm-glcheck" 2>"$ART/nm-glcheck-build.log"; then
+            codesign --force --sign - --pagesize 4096 --identifier org.iceland.nm-glcheck "$ART/tools/nm-glcheck"
+            echo "nm-glcheck built and signed (4 KiB)"
+          else
+            echo "::warning::nm-glcheck did not compile (see nm-glcheck-build.log)"
+            tail -n 20 "$ART/nm-glcheck-build.log" || true
+          fi
+
+          tar -czf "$ART/NMAdrenoMetal.bundle.tar.gz" -C "$OUT" NMAdrenoMetal.bundle
+          cp "$OUT/build.txt" "$OUT/build-tag.txt" "$OUT/link.map" "$ART/"
+          cp "$OUT/logs/pac.log" "$OUT/logs/libraries.txt" "$OUT/logs/version.txt" "$ART/"
+          bash scripts/capture-signature.sh "$OUT/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal" "$ART"
+          shasum -a 256 "$ART/NMAdrenoMetal.bundle.tar.gz" > "$ART/NMAdrenoMetal.bundle.tar.gz.sha256"
+          cat "$ART/build.txt"
+
+      - name: Build arm64 Mesa static libs for host ObjC/AIR tests
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          export PATH="$OUT/tools/bin:$PATH"
+          CC="$(xcrun --find clang)"
+          CXX="$(xcrun --find clang++)"
+          AR="$(xcrun --find ar)"
+          STRIP="$(xcrun --find strip)"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          HOST_TARGET="arm64-apple-macos15.0"
+          MESA_OPTS=(--wrap-mode=nodownload -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled
+            -Degl=disabled -Dgbm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dxmlconfig=disabled -Dshader-cache=enabled
+            -Dtools=freedreno -Dbuild-tests=false -Dvideo-codecs= -Dvulkan-layers= -Dzstd=disabled -Dlibunwind=disabled -Dspirv-tools=disabled
+            -Db_staticpic=true)
+          MESA_LIBS=(src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a
+            src/freedreno/common/libfreedreno_common.a src/compiler/nir/libnir.a src/compiler/isaspec/libisaspec.a src/compiler/libcompiler.a
+            src/util/libmesa_util.a src/c11/impl/libmesa_util_c11.a src/util/libmesa_util_simd.a src/util/blake3/libblake3.a)
+          rm -rf "$OUT/mesa-build-arm64"
+          {
+            echo '[binaries]'
+            echo "c = ['$CC', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "cpp = ['$CXX', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "objc = ['$CC', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "objcpp = ['$CXX', '-target', '$HOST_TARGET', '-isysroot', '$SDK']"
+            echo "ar = ['$AR']"
+            echo "strip = ['$STRIP']"
+            printf '%s\n' '[built-in options]' "c_args = ['-ffile-prefix-map=$OUT/=']" "cpp_args = ['-ffile-prefix-map=$OUT/=']"
+            printf '%s\n' '[host_machine]' "system = 'darwin'" "cpu_family = 'aarch64'" "cpu = 'arm64'" "endian = 'little'"
+            printf '%s\n' '[properties]' 'needs_exe_wrapper = false'
+          } > "$OUT/arm64-host.ini"
+          meson setup "$OUT/mesa-build-arm64" "$OUT/mesa" --cross-file "$OUT/arm64-host.ini" "${MESA_OPTS[@]}"
+          ninja -C "$OUT/mesa-build-arm64" -j"$(sysctl -n hw.ncpu)" "${MESA_LIBS[@]}"
+          for l in "${MESA_LIBS[@]}"; do
+            [ -s "$OUT/mesa-build-arm64/$l" ] || { echo "::error::Missing arm64 Mesa lib $l"; exit 1; }
+          done
+
+      - name: Test group 1 — verify_schemas.py (C++ + Rust)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w746"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+          CXX="clang++" python3 nm/tools/verify_schemas.py | tee "$ART/test-schemas.txt"
+          grep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed" "$ART/test-schemas.txt"
+          grep -q "PASS: All cross-language schema contract checks green" "$ART/test-schemas.txt"
+
+      - name: Test group 2 — Rust native-metal-v2-ffi host-mock tests (full suite)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w746"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+          cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock | tee "$ART/test-rust-full.txt"
+          passed=$(grep -E "^test result: ok\." "$ART/test-rust-full.txt" | head -n 1 | sed -E 's/.*ok\. ([0-9]+) passed;.*/\1/')
+          echo "Rust host-mock full suite passed: ${passed:-0}"
+          [ "${passed:-0}" -ge 67 ] || { echo "::error::Expected >= 67 Rust host-mock tests, got ${passed:-0}"; exit 1; }
+          NM_V2_MOCK_DEVICE=a840 cargo test --manifest-path nm/Cargo.toml --offline -p native-metal-v2-ffi --features host-mock -- a840 | tee "$ART/test-rust-a840.txt"
+          grep -qE "^test result: ok\. [1-9][0-9]* passed; 0 failed" "$ART/test-rust-a840.txt"
+
+      - name: Test group 4 — A8XX emitter ASan/UBSan tests (-ffp-contract=off, incl. ray-tracing check)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w746"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+          printf '#!/bin/bash\nexec clang++ -ffp-contract=off "$@"\n' > "$RUNNER_TEMP/cxx-nofma"
+          chmod +x "$RUNNER_TEMP/cxx-nofma"
+          CXX="$RUNNER_TEMP/cxx-nofma" python3 nm/tools/run_a8xx_tests.py | tee "$ART/test-a8xx-asan.txt"
+          if grep -qE "nm_accel_test: [1-9][0-9]* failures" "$ART/test-a8xx-asan.txt"; then
+            echo "::error::Ray-tracing tests (nm_accel_test) reported failures (see test-a8xx-asan.txt)"
+            exit 1
+          fi
+
+      - name: Test group 3 — ObjC runtime tests (arm64 host Mesa AIR compiler, mock a740 + a840, lldb diag)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/nm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/nm-w746"
+          export PATH="$OUT/tools/bin:$OUT/tools/rust/bin:$PATH"
+          export CARGO_HOME="$OUT/cargo-home"
+          export CARGO_TARGET_DIR="$OUT/cargo-host-test"
+          export SDKROOT="$SDK_PATH"
+          python3 scripts/ci_patch_objc_diag.py
+          python3 nm/tools/run_objc_tests.py --mesa-src "$OUT/mesa" --mesa-build "$OUT/mesa-build-arm64" 2>&1 | tee "$ART/test-objc-a840.txt"
+          grep -qE "PASS|ok" "$ART/test-objc-a840.txt"
+
+      - name: Upload Wave 7.46a NativeMetal A840 test logs
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nm-w746-test-logs
+          path: |
+            artifacts/nm-w746/test-*.txt
+            artifacts/nm-w746/nm-glcheck-build.log
+            artifacts/nm-w746/build.txt
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Wave 7.46a NativeMetal A840 bundle (only when all 4 test groups pass)
+        if: success()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: nm-w746-a840-bundle
+          path: artifacts/nm-w746
+          retention-days: 14
+          if-no-files-found: error

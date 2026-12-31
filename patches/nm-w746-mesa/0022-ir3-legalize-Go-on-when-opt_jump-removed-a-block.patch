@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wuyi-levard <1681252+wuyi-levard@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:47:56 -0800
+Subject: [PATCH] ir3/legalize: Go on when opt_jump removed a block
+
+opt_jump() ended when it removed a block, and was called again to go through
+all instructions from the start.  An if without an else has a block that is
+removed, unless it is predicated, so the time grew with the square of the
+ifs: 79 s for 5000 of them, and 10 s now.
+
+foreach_block looks for the next block at the end of each round, so that one
+may be removed.  The jump that led to the removed block still waits for the
+next time to be looked at, as it did before, so the same code comes out.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/ir3/ir3_legalize.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+index ecec444..ae7cb92 100644
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1170,6 +1170,8 @@ opt_jump(struct ir3 *ir)
+       block->index = index++;
+ 
+    foreach_block (block, &ir->block_list) {
++      bool removed_block = false;
++
+       /* This pass destroys the physical CFG so don't keep it around to avoid
+        * validation errors.
+        */
+@@ -1184,14 +1186,19 @@ opt_jump(struct ir3 *ir)
+          if (tblock != instr->cat0.target) {
+             progress = true;
+ 
+-            /* Exit early if we deleted a block to avoid iterator
+-             * weirdness/assert fails
+-             */
+-            if (retarget_jump(instr, tblock))
+-               return true;
++            removed_block = retarget_jump(instr, tblock);
++            if (removed_block)
++               break;
+          }
+       }
+ 
++      /* The new target may be the next block now, but may also be resolved
++       * further.  Keep the jump until the next time, or the two sides of a
++       * predt/predf would end up with different successors.
++       */
++      if (removed_block)
++         continue;
++
+       /* Detect the case where the block ends either with:
+        * - A single unconditional jump to the next block.
+        * - Two jump instructions with opposite conditions, and one of the
