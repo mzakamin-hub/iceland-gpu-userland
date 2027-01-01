@@ -167,7 +167,7 @@ def main():
     prepare_mesa(tree)
     rel, nok = ['buildtype=release', 'b_ndebug=true'], 'freedreno-kmds=wsl'
     native = broot / 'host-native.ini'
-    native.write_text("[binaries]\npkg-config = '/usr/bin/false'\ncmake = '/usr/bin/false'\ncmake = '/usr/bin/false'\n")
+    native.write_text("[binaries]\npkg-config = '/usr/bin/false'\ncmake = '/usr/bin/false'\n")
     host = MesaBuild(tree, broot / 'build-host-compiler', [nok, 'buildtype=debugoptimized'], native_file=native)
     host_lib = host.archive(broot / 'host-compiler/libturnip.a', False)
     bs_obj, bs_bin, bs_hdr = broot / 'builtin-shaders.o', broot / 'builtin-shaders', broot / 'builtin_shaders.h'
@@ -176,7 +176,7 @@ def main():
     bs_hdr.write_text(subprocess.check_output([str(bs_bin)], text=True))
     cross = broot / 'darwin-arm64e.cross'
     cross.write_text(
-        f"[binaries]\nc = ['{CLANG}']\ncpp = ['{CLANGXX}']\nobjc = ['{CLANG}']\nar = '{AR}'\npkg-config = '/usr/bin/false'\n"
+        f"[binaries]\nc = ['{CLANG}']\ncpp = ['{CLANGXX}']\nobjc = ['{CLANG}']\nar = '{AR}'\npkg-config = '/usr/bin/false'\ncmake = '/usr/bin/false'\n"
         "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
         "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n"
         f"c_args = {CROSS_FLAGS!r}\ncpp_args = {CROSS_FLAGS!r}\nobjc_args = {CROSS_FLAGS!r}\n"
