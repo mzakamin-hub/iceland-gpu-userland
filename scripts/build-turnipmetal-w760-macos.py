@@ -50,15 +50,16 @@ def sha256_file(p: Path) -> str:
 
 class Symbols:
     def __init__(self, names):
-        self.by_fn = {}
+        self.by_function = {}
         for name in names:
-            if name.endswith('_' + GENERATION):
-                continue
-            m = re.match(r'^((?:tu|vk_common)_\w+?)(<A\dXX>)?$', name)
-            if m:
-                self.by_fn.setdefault(m.group(1), set()).add(m.group(2) or '')
-    def has(self, fn, var):
-        return (var or '') in self.by_fn.get(fn, set())
+            mangled = re.match(r'_Z(\d+)(.*)', name)
+            function = mangled[2][:int(mangled[1])] if mangled else name
+            self.by_function.setdefault(function, set()).add(name)
+    def has(self, function, variant):
+        start = f'_Z{len(function)}{function}'
+        instance = f'{start}IL4chip{variant[2]}E' if variant else None
+        return any(name.startswith(instance) if instance else name == function or not name.startswith(start + 'I')
+                   for name in self.by_function.get(function, ()))
 
 class MesaBuild:
     def __init__(self, tree: Path, directory: Path, options, cross_file=None, native_file=None):
@@ -124,6 +125,8 @@ class MesaBuild:
                     if defined.has(fn, var):
                         lines.append(f'VKAPI_ATTR {e.return_type} VKAPI_CALL vk{e.name}({e.decl_params()}) {{ return {fn}{var}({e.call_params()}); }}')
                         break
+            assert len(lines) > 100, f'Expected >100 vk wrappers, got {len(lines)}'
+            print(f'Generated vulkan.cc with {len(lines) - 3} vk* wrappers', flush=True)
             src = gen / 'vulkan.cc'
             src.write_text('\n'.join([*lines, '}', '']))
             made.append(self.compile(src, 'tu_device.cc', src.with_suffix('.o')))
