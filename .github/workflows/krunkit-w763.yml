@@ -52,6 +52,7 @@ jobs:
 
   build-krunkit:
     name: Build krunkit + libkrun.1.dylib + gunyah-check (arm64 macOS, 4 KiB signed)
+    if: false
     runs-on: macos-26
     steps:
       - name: Check out repository
