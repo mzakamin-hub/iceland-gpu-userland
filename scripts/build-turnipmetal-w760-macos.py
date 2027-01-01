@@ -169,7 +169,7 @@ def main():
     host_lib = host.archive(broot / 'host-compiler/libturnip.a', False)
     bs_obj, bs_bin, bs_hdr = broot / 'builtin-shaders.o', broot / 'builtin-shaders', broot / 'builtin_shaders.h'
     host.compile(tree / 'src/freedreno/vulkan/darwin/backend/builtin_shaders.cc', 'tu_shader.cc', bs_obj, '-std=c++20')
-    run(CLANGXX, bs_obj, host_lib, '-lz', '-lm', '-lpthread', '-o', bs_bin)
+    run(CLANGXX, '-isysroot', str(SDK), bs_obj, host_lib, '-lz', '-lm', '-lpthread', '-o', bs_bin)
     bs_hdr.write_text(subprocess.check_output([str(bs_bin)], text=True))
     cross = broot / 'darwin-arm64e.cross'
     cross.write_text(
