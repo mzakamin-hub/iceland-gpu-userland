@@ -990,6 +990,7 @@ typedef struct {
         BOOL pressed = (i == _pressedIdx);
         BOOL active = [self isKeyActive:sp];
         BOOL flicking = (pressed && _flickEngaged && sp->flickLabel != NULL);
+        BOOL shiftSym = (_shiftState > 0 && baldur_osk_is_shift_symbol_key(sp->label, sp->flickLabel));
 
         CGFloat corner = (sp->style == kStyleTopBar || sp->style == kStyleTopAction) ? 8.0 : 9.5;
         NSColor *fg = (sp->style == kStyleAccent || active)
@@ -998,9 +999,10 @@ typedef struct {
 
         baldurDrawLiquidKeycap(kr, corner, gst, sp->style, active, pressed);
 
-        // Draw top-left secondary flick hint (e.g. 1..0, @#$&*()'"+-/!?)
+        // Draw top-left secondary flick hint (swaps to primary label when Shift activates special char)
         if (sp->flickLabel) {
-            NSString *fl = [NSString stringWithUTF8String:sp->flickLabel];
+            const char *cornerCstr = (shiftSym && !flicking) ? sp->label : sp->flickLabel;
+            NSString *fl = [NSString stringWithUTF8String:cornerCstr];
             CGFloat flSize = flicking ? round(16.0 * scale) : round(9.5 * scale);
             NSFont *flFont = [NSFont systemFontOfSize:flSize weight:(flicking ? NSFontWeightSemibold : NSFontWeightRegular)];
             NSColor *flColor = flicking
@@ -1042,8 +1044,8 @@ typedef struct {
         }
 
         if (sp->label) {
-            NSString *txt = [NSString stringWithUTF8String:sp->label];
-            if (_layer == 0 && _shiftState > 0 && txt.length == 1) {
+            NSString *txt = [NSString stringWithUTF8String:(shiftSym ? sp->flickLabel : sp->label)];
+            if (!shiftSym && _shiftState > 0 && txt.length == 1) {
                 unichar ch = [txt characterAtIndex:0];
                 if (ch >= 'a' && ch <= 'z') txt = [txt uppercaseString];
             }
@@ -1181,9 +1183,15 @@ typedef struct {
         }
     }
 
-    uint8_t hid = (useFlick && sp->flickHid) ? sp->flickHid : sp->hid;
-    uint8_t mods = (useFlick && sp->flickHid) ? sp->flickMods : sp->mods;
-    if (!useFlick && _shiftState > 0 && !((sp->style == kStyleTopBar || sp->style == kStyleTopAction) && (sp->mods & kModCmd) && sp->hid != 0x1D)) mods |= kModShift;
+    BOOL shiftSym = (!useFlick && _shiftState > 0 && sp->flickHid != 0 &&
+                     baldur_osk_is_shift_symbol_key(sp->label, sp->flickLabel));
+    BOOL useSecondary = ((useFlick && sp->flickHid != 0) || shiftSym);
+    uint8_t hid = useSecondary ? sp->flickHid : sp->hid;
+    uint8_t mods = useSecondary ? sp->flickMods : sp->mods;
+    if (!useSecondary && _shiftState > 0 &&
+        !((sp->style == kStyleTopBar || sp->style == kStyleTopAction) && (sp->mods & kModCmd) && sp->hid != 0x1D)) {
+        mods |= kModShift;
+    }
     if (_ctrlOn) mods |= kModCtrl;
     if (_altOn)  mods |= kModAlt;
     if (_cmdOn)  mods |= kModCmd;

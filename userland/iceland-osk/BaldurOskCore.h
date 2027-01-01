@@ -871,6 +871,15 @@ static inline void baldur_trackpad_apply_delta(double curX, double curY,
     if (outY) *outY = baldur_clampd(ny, minY, hiY);
 }
 
+// Returns true for double-function non-letter keys (e.g. 1/!, -/_, [/{, ,/;, ./:)
+// whose secondary special character should activate when Shift is engaged.
+// Single lowercase ASCII letters (a..z) return false so Shift uppercases them instead.
+static inline bool baldur_osk_is_shift_symbol_key(const char *label, const char *flickLabel) {
+    if (!label || !label[0] || !flickLabel || !flickLabel[0]) return false;
+    if (label[0] >= 'a' && label[0] <= 'z' && label[1] == '\0') return false;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

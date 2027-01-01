@@ -343,6 +343,16 @@ static void testLayoutsGlassAndTrackpad(void) {
     assert(fabs(ox - 1695.0) < 1e-6 && fabs(oy - 1199.0) < 1e-6);
     baldur_trackpad_apply_delta(5.0, 5.0, -50.0, -50.0, 2.0, 0.0, 0.0, 1695.0, 1199.0, &ox, &oy);
     assert(fabs(ox - 0.0) < 1e-6 && fabs(oy - 0.0) < 1e-6);
+
+    // Shift enables special characters on non-letter double-function keys only
+    assert(baldur_osk_is_shift_symbol_key("1", "!"));
+    assert(baldur_osk_is_shift_symbol_key("-", "_"));
+    assert(baldur_osk_is_shift_symbol_key(",", ";"));
+    assert(baldur_osk_is_shift_symbol_key(".", ":"));
+    assert(!baldur_osk_is_shift_symbol_key("q", "1"));
+    assert(!baldur_osk_is_shift_symbol_key("a", "@"));
+    assert(!baldur_osk_is_shift_symbol_key("a", NULL));
+    assert(!baldur_osk_is_shift_symbol_key(NULL, "!"));
 }
 
 int main(void) {
