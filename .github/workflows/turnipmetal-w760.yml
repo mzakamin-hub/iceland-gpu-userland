@@ -48,7 +48,7 @@ jobs:
       - name: Install Meson, Ninja, CMake, llvm@21, python deps
         run: |
           set -euo pipefail
-          brew install meson ninja cmake llvm@21 || true
+          brew install meson ninja cmake glslang llvm@21 || true
           python3 -m pip install --break-system-packages -q mako pyyaml packaging || python3 -m pip install -q mako pyyaml packaging
 
       - name: Fetch TurnipMetal v1.2.0 and apply 1-line A840 chipID patch (0x44050a31)
