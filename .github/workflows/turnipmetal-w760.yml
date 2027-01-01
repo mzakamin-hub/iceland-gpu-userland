@@ -64,7 +64,8 @@ jobs:
           git -C tm checkout -q FETCH_HEAD
           [ "$(git -C tm rev-parse HEAD)" = "$TM_COMMIT" ]
           sed -i '' 's/constexpr uint32_t chipID = 0x44050001;/constexpr uint32_t chipID = 0x44050a31;/' tm/shader_abi.h
-          git -C tm diff shader_abi.h
+          sed -i '' 's/- (NSString \*)productName { return @"830"; }/- (NSString *)productName { return @"840"; }/' tm/driver/Capabilities.mm
+          git -C tm diff shader_abi.h driver/Capabilities.mm
 
       - name: Cache Mesa + LLVM 21.1.8 downloads
         uses: actions/cache@v4
