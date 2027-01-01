@@ -1,0 +1,151 @@
+Subject: [PATCH] ir3: Share one iteration mask for independent shuffles on Adreno 840
+
+When air-to-nir lowers vector simd_shuffle* / quad_shuffle* intrinsics on
+compute shaders with dynamic workgroup sizes (workgroup_size_variable), it
+emits 2..4 independent scalar 32-bit nir_intrinsic_shuffle ops sharing the
+same divergent lane key. Without batching, ir3_lower_subgroups lowers each
+component into its own waterfall loop.
+
+Batch up to 4 independent scalar 32-bit shuffles in the same block with an
+identical divergent index into a single waterfall loop on Adreno 840
+(chip_id 0x44050a31, gen 8, wave64 single-only).
+
+Ported from bobsixsixsix-boop/Y700-Gen5-macOS (tools/baldur-turnipmetal/
+baldur-turnipmetal.patch -> mesa/0065-ir3-Share-one-iteration-mask-for-independent-shuffles.patch).
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
+index c354289..838fbbd 100644
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -838,11 +838,115 @@ make_shuffle_uniform(nir_builder *b, nir_def *val, nir_def *index,
+    return nir_load_var(b, result);
+ }
+ 
++/* Avoid repeating an identical waterfall for independent scalar components.
++ * Only move an earlier shuffle down across ALU/constant instructions or
++ * other shuffles in this block. Stop before the first user of any component.
++ */
++struct shuffle_group {
++   nir_intrinsic_instr *part[4];
++   unsigned count;
++};
++
++static bool
++independent_shuffle_src(nir_src *src, void *data)
++{
++   struct shuffle_group *g = data;
++   for (unsigned i = 0; i < g->count; ++i)
++      if (src->ssa == &g->part[i]->def)
++         return false;
++   return true;
++}
++
++static nir_def *
++batch_cs_shuffle(nir_builder *b, nir_intrinsic_instr *first)
++{
++   if (first->intrinsic != nir_intrinsic_shuffle ||
++       !first->src[1].ssa->divergent ||
++       first->def.num_components != 1 || first->def.bit_size != 32 ||
++       first->src[1].ssa->num_components != 1 ||
++       first->src[1].ssa->bit_size != 32 ||
++       b->shader->info.stage != MESA_SHADER_COMPUTE ||
++       !b->shader->info.workgroup_size_variable)
++      return NULL;
++
++   struct shuffle_group g = { .part = {first}, .count = 1 };
++   unsigned window = 32;
++   nir_def *key = first->src[1].ssa;
++   for (nir_instr *p = nir_instr_next(&first->instr);
++        p && window && g.count < ARRAY_SIZE(g.part);
++        p = nir_instr_next(p), --window) {
++      /* nir_function_impl_lower_instructions has detached the first
++       * result's ordinary use list. Inspect each proposed move directly.
++       */
++      if (!nir_foreach_src(p, independent_shuffle_src, &g))
++         break;
++      if (p->type == nir_instr_type_alu || p->type == nir_instr_type_load_const)
++         continue;
++      if (p->type != nir_instr_type_intrinsic)
++         break;
++      nir_intrinsic_instr *other = nir_instr_as_intrinsic(p);
++      if (other->intrinsic != nir_intrinsic_shuffle)
++         break;
++      if (other->src[1].ssa == key && other->def.num_components == 1 &&
++          other->def.bit_size == 32)
++         g.part[g.count++] = other;
++   }
++   if (g.count < 2)
++      return NULL;
++
++   /* All input definitions dominate this point and no result is used
++    * earlier. Keep the original relative rotation, active mask and key.
++    */
++   b->cursor = nir_after_instr(&g.part[g.count - 1]->instr);
++   nir_def *index = nir_isub(b, key, nir_load_subgroup_invocation(b));
++   nir_variable *done =
++      nir_local_variable_create(b->impl, glsl_bool_type(), "done");
++   nir_store_var(b, done, nir_imm_false(b), 1);
++   nir_variable *result[4];
++   for (unsigned i = 0; i < g.count; ++i) {
++      result[i] = nir_local_variable_create(
++         b->impl, glsl_type_for_def(g.part[i]->src[0].ssa), "result");
++   }
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *next = nir_read_invocation_cond_ir3(
++         b, index->bit_size, index, nir_inot(b, nir_load_var(b, done)));
++      next->divergent = false;
++      nir_def *shuffled[4];
++      for (unsigned i = 0; i < g.count; ++i)
++         shuffled[i] = nir_rotate(b, g.part[i]->src[0].ssa, next);
++
++      nir_if *nif = nir_push_if(b, nir_ieq(b, index, next));
++      {
++         for (unsigned i = 0; i < g.count; ++i)
++            nir_store_var(b, result[i], shuffled[i], 1);
++         nir_store_var(b, done, nir_imm_true(b), 1);
++      }
++      nir_pop_if(b, nif);
++      nir_break_if(b, nir_vote_all(b, 1, nir_load_var(b, done)));
++   }
++   nir_pop_loop(b, loop);
++
++   /* nir_shader_lower_instructions owns the first result and its uses.
++    * The other shuffles have no uses in the newly inserted loop.
++    */
++   for (unsigned i = 1; i < g.count; ++i)
++      nir_def_replace(&g.part[i]->def, nir_load_var(b, result[i]));
++   return nir_load_var(b, result[0]);
++}
++
+ static nir_def *
+ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
+ {
+    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+    nir_def *val = intrin->src[0].ssa;
++   if (data) {
++      nir_def *grouped = batch_cs_shuffle(b, intrin);
++      if (grouped)
++         return grouped;
++   }
++
+    nir_def *index = intrin->src[1].ssa;
+ 
+    if (intrin->intrinsic == nir_intrinsic_shuffle) {
+@@ -873,6 +977,12 @@ ir3_nir_lower_shuffle(nir_shader *nir, struct ir3_shader *shader)
+    }
+ 
+    nir_divergence_analysis(nir);
++   const struct ir3_compiler *compiler = shader->compiler;
++   const bool group = compiler->gen == 8 && compiler->dev_id &&
++                      compiler->dev_id->chip_id == 0x44050a31 &&
++                      compiler->info->threadsize_base == 64 &&
++                      !compiler->info->props.supports_double_threadsize &&
++                      shader->options.real_wavesize == IR3_SINGLE_ONLY;
+    return nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
+-                                        NULL);
++                                        group ? shader : NULL);
+ }

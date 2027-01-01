@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bobsixsixsix-boop <304558835+bobsixsixsix-boop@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:20:00 +0900
+Subject: [PATCH] ir3: Look past a fetch for the use of its coordinates
+
+Among instructions that add to the live registers the scheduler takes the one
+whose result is used next, by the order before scheduling. The use of a fetch's
+coordinates is the fetch, and that of a fetch the split of its result. Neither
+says how long a register stays taken.
+
+A blur whose weights are the same on both sides comes from Metal's compiler as
+all fetches and then their sums in pairs, the first texel with the last. Each
+fetch was the next one's neighbour, so all came first: with 129 texels of four
+components 147 values went through memory, with 243 309. 65536 pixels of the
+latter took an A840 60 to 150 ms.
+
+Take the use that ends the value: past splits and collects, and past one fetch.
+The blur of 129 drops from 2005 to 1365 instructions and spills nothing, and
+65536 pixels of 243 texels take 0.23 ms. Of the 12824 compute stages made from
+the shader libraries of macOS 433 change; their instructions grow by 0.006 %,
+and none sends more through memory.
+
+Past one fetch only: where each texel is the coordinate of the next, both its
+components lead to it, and the look would double with each step.
+
+Ported from bobsixsixsix-boop/Y700-Gen5-macOS (tools/baldur-turnipmetal/
+baldur-turnipmetal.patch -> mesa/0061-ir3-Look-past-a-fetch-for-the-use-of-its-coordinates.patch).
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 5fbc460..60047bd 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -616,6 +616,32 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+    return true;
+ }
+ 
++/* The first use that ends a value, by instr->ip: past the splits and collects
++ * that only pass its components on, and past one fetch that it is a coordinate
++ * of, for the texel lives on in its place. A shader that fetches a hundred
++ * texels and then adds the first to the last would otherwise fetch in that
++ * order, and keep them all. Past one fetch and no more: where each texel is the
++ * coordinate of the next, both its components would lead to all that follow.
++ */
++static unsigned
++nearest_end(struct ir3_instruction *instr, bool past_fetch)
++{
++   unsigned nearest = ~0;
++   foreach_ssa_use (use, instr) {
++      if (is_scheduled(use))
++         continue;
++
++      unsigned ip = ~0;
++      if (use->opc == OPC_META_SPLIT || use->opc == OPC_META_COLLECT)
++         ip = nearest_end(use, past_fetch);
++      else if (past_fetch && is_tex(use))
++         ip = nearest_end(use, false);
++      nearest = MIN2(nearest, ip == ~0u ? use->ip : ip);
++   }
++
++   return nearest;
++}
++
+ /* Find the instr->ip of the closest use of an instruction, in
+  * pre-sched order.  This isn't going to be the same as post-sched
+  * order, but it is a reasonable approximation to limit scheduling
+@@ -630,10 +656,7 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+ static int
+ nearest_use(struct ir3_instruction *instr)
+ {
+-   unsigned nearest = ~0;
+-   foreach_ssa_use (use, instr)
+-      if (!is_scheduled(use))
+-         nearest = MIN2(nearest, use->ip);
++   unsigned nearest = nearest_end(instr, true);
+ 
+    /* slight hack.. this heuristic tends to push bary.f's to later
+     * in the shader, closer to their uses.  But we actually would

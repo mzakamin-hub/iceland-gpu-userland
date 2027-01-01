@@ -1,0 +1,55 @@
+Subject: [PATCH] ir3: refine SY scheduling (Mesa !47680)
+
+Two fixes in ir3_sched.c from upstream Mesa merge request !47680:
+- Skip false dependencies (__is_false_dep) in sched_check_src_cond() so
+  ordering edges do not trigger spurious (sy)/(ss) delay deferrals.
+- Do not defer (sy) consumers via ctx->sy_delay once sy_limit (>= 8
+  outstanding (sy) producers) is already active, avoiding mutual deferral
+  of both (sy) producers and consumers.
+
+Ported from bobsixsixsix-boop/Y700-Gen5-macOS (tools/baldur-turnipmetal/
+baldur-turnipmetal.patch -> mesa/0062-ir3-refine-SY-scheduling.patch).
+SPDX-License-Identifier: MIT
+Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
+---
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 60047bd..320de31 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -183,7 +183,10 @@ sched_check_src_cond(struct ir3_instruction *instr,
+                                   struct ir3_sched_ctx *),
+                      struct ir3_sched_ctx *ctx)
+ {
+-   foreach_ssa_src (src, instr) {
++   foreach_ssa_src_n (src, i, instr) {
++      if (__is_false_dep(instr, i))
++         continue;
++
+       /* meta:split/collect aren't real instructions, the thing that
+        * we actually care about is *their* srcs
+        */
+@@ -740,12 +743,14 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+          return true;
+    }
+ 
++   bool sy_limit = ctx->sy_index - ctx->first_outstanding_sy_index >= 8;
++
+    /* We mostly just want to try to schedule another texture fetch
+     * before scheduling something that would (sy) sync, so we can
+     * limit this rule to cases where there are remaining texture
+     * fetches
+     */
+-   if (ctx->sy_delay && ctx->remaining_tex) {
++   if (ctx->sy_delay && ctx->remaining_tex && !sy_limit) {
+       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
+          return true;
+    }
+@@ -756,7 +761,7 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+     * and prevents unacceptably large increases in register pressure from too
+     * many outstanding texture instructions.
+     */
+-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
++   if (sy_limit && is_sy_producer(instr))
+       return true;
+ 
+    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
