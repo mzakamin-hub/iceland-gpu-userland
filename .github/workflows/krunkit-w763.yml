@@ -8,15 +8,50 @@ on:
 
 jobs:
   build-edk2:
-    name: Build KRUN_EFI.silent.fd (edk2 krun-gunyah)
-    if: false
+    name: Build KRUN_EFI.silent.fd (edk2 krun-gunyah @ 0x7000_0000)
     runs-on: ubuntu-24.04
     steps:
-      - name: Skipped
-        run: echo "Already built in run 53184793752 (SHA256 78be99966985eb42a89267a848695c997947c06c45656ef6a87abe39b077a838)"
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install EDK2 cross-build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++ make build-essential uuid-dev iasl nasm python3 git
+
+      - name: Clone slp/edk2 and apply Gunyah patches
+        run: |
+          git clone --depth=1 --branch krun-support https://github.com/slp/edk2.git edk2 || git clone https://github.com/slp/edk2.git edk2
+          cd edk2
+          git fetch --depth=1 origin 13e8adac8a83141b51375c799996946082e1eb43 || true
+          git checkout --force --detach 13e8adac8a83141b51375c799996946082e1eb43
+          git apply --index "$GITHUB_WORKSPACE"/virt/patches/edk2/*.patch
+          mkdir -p CryptoPkg/Library/OpensslLib/openssl/include \
+                   MdeModulePkg/Library/BrotliCustomDecompressLib/brotli/c/include \
+                   MdePkg/Library/MipiSysTLib/mipisyst/library/include
+
+      - name: Build ArmVirtKrun RELEASE_GCC5
+        run: |
+          cd edk2
+          export WORKSPACE="$PWD" EDK_TOOLS_PATH="$PWD/BaseTools" GCC5_AARCH64_PREFIX=aarch64-linux-gnu- PYTHON_COMMAND=python3 PYTHONWARNINGS=ignore
+          export PATH="$EDK_TOOLS_PATH/Source/C/bin:$EDK_TOOLS_PATH/BinWrappers/PosixLike:$PATH"
+          JOBS=$(nproc)
+          make -s -j"$JOBS" -C "$EDK_TOOLS_PATH/Source/C" GenFw GenFv GenSec GenFfs LzmaCompress GenCrc32 VfrCompile
+          for f in tools_def build_rule target; do cp "$EDK_TOOLS_PATH/Conf/$f.template" "Conf/$f.txt"; done
+          build -q -n "$JOBS" -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtKrun.dsc -D FIRMWARE_VER=krun-gunyah
+          cp Build/ArmVirtKrun-AARCH64/RELEASE_GCC5/FV/KRUN_EFI.fd "$GITHUB_WORKSPACE/KRUN_EFI.silent.fd"
+          ls -la "$GITHUB_WORKSPACE/KRUN_EFI.silent.fd"
+          sha256sum "$GITHUB_WORKSPACE/KRUN_EFI.silent.fd"
+
+      - name: Upload KRUN_EFI.silent.fd
+        uses: actions/upload-artifact@v4
+        with:
+          name: krun-efi-gunyah
+          path: KRUN_EFI.silent.fd
 
   build-krunkit:
-    name: Build krunkit + libkrun.1.dylib (arm64 macOS, 4 KiB signed)
+    name: Build krunkit + libkrun.1.dylib + gunyah-check (arm64 macOS, 4 KiB signed)
     runs-on: macos-26
     steps:
       - name: Check out repository
@@ -40,9 +75,9 @@ jobs:
           git clone https://github.com/containers/krunkit.git krunkit
           git -C krunkit checkout --force --detach 5e227fa884ee16762695e7581123ce8d502d80a5
 
-      - name: Build libkrun.1.dylib and krunkit (4 KiB pagesize + rpath)
+      - name: Build libkrun.1.dylib, krunkit, and gunyah-check (4 KiB pagesize + rpath)
         run: |
-          mkdir -p out/usr/local/bin out/usr/local/lib lib
+          mkdir -p out/usr/local/bin out/usr/local/lib out/sigs lib
           export MACOSX_DEPLOYMENT_TARGET=26.0
           cargo build --locked --release --target aarch64-apple-darwin \
             --manifest-path libkrun/Cargo.toml -p libkrun --no-default-features --features gunyah
@@ -59,19 +94,25 @@ jobs:
           install_name_tool -add_rpath @executable_path/../lib out/usr/local/bin/krunkit
           install_name_tool -add_rpath /usr/local/lib out/usr/local/bin/krunkit
 
+          cargo build --locked --release --target aarch64-apple-darwin \
+            --manifest-path libkrun/Cargo.toml -p gunyah --example check
+          cp libkrun/target/aarch64-apple-darwin/release/examples/check out/usr/local/bin/gunyah-check
+
           codesign --force --sign - --pagesize 4096 --identifier libkrun out/usr/local/lib/libkrun.1.dylib
           codesign --force --sign - --pagesize 4096 --identifier krunkit --entitlements krunkit/krunkit.entitlements out/usr/local/bin/krunkit
-          chmod 755 out/usr/local/bin/krunkit out/usr/local/lib/libkrun.1.dylib
+          codesign --force --sign - --pagesize 4096 --identifier gunyah-check --entitlements krunkit/krunkit.entitlements out/usr/local/bin/gunyah-check
+          chmod 755 out/usr/local/bin/krunkit out/usr/local/bin/gunyah-check out/usr/local/lib/libkrun.1.dylib
 
           echo "=== otool -L ==="
           otool -L out/usr/local/bin/krunkit
+          otool -L out/usr/local/bin/gunyah-check
           otool -L out/usr/local/lib/libkrun.1.dylib
           echo "=== codesign ==="
-          mkdir -p out/sigs
           codesign -dvvv out/usr/local/bin/krunkit 2>&1 | tee out/sigs/krunkit.txt
+          codesign -dvvv out/usr/local/bin/gunyah-check 2>&1 | tee out/sigs/gunyah-check.txt
           codesign -dvvv out/usr/local/lib/libkrun.1.dylib 2>&1 | tee out/sigs/libkrun.1.dylib.txt
           echo "=== sha256 ==="
-          shasum -a 256 out/usr/local/bin/krunkit out/usr/local/lib/libkrun.1.dylib | tee out/SHA256SUMS.txt
+          shasum -a 256 out/usr/local/bin/krunkit out/usr/local/bin/gunyah-check out/usr/local/lib/libkrun.1.dylib | tee out/SHA256SUMS.txt
 
       - name: Upload krunkit-w763-4k-bundle artifact
         uses: actions/upload-artifact@v4

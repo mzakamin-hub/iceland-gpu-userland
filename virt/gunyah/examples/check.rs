@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use gunyah::{Config, Exit, Gic, Machine, RAM_UNIT};
 
 const RAM: u64 = 0x8000_0000;
-const IMAGE: u64 = 0x4020_0000;
+const IMAGE: u64 = 0x7000_0000;
 const PORT: u64 = 0x0a00_0000;
 const CODE: usize = 0x1_0000;
 const PROBE: usize = 0x1000; // in every 2 MiB

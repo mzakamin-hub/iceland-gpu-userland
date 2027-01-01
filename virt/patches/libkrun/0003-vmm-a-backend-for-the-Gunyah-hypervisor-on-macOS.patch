@@ -129,7 +129,7 @@ index 401925d..3ba28d9 100644
  pub const FIRMWARE_START: u64 = 0;
 +/// Gunyah has only MMIO below 1 GB.
 +#[cfg(feature = "gunyah")]
-+pub const FIRMWARE_START: u64 = 0x4020_0000;
++pub const FIRMWARE_START: u64 = 0x7000_0000;
 diff --git a/src/arch/src/aarch64/mod.rs b/src/arch/src/aarch64/mod.rs
 index 34f8038..dc7f301 100644
 --- a/src/arch/src/aarch64/mod.rs
