@@ -77,9 +77,11 @@
     // Decoupled virtual cursor in Quartz display coordinates (top-left origin)
     CGPoint _virtualCursor;
     BOOL _hasVirtualCursor;
+    BOOL _useSysctlPtr;
     BOOL _axTrusted;
     BOOL _dragLock;
     BOOL _suppressSelfEvents;
+    uint8_t _btnMask;
 
     // Active finger visual indicator
     BOOL _fingerDown;
@@ -116,7 +118,16 @@
         _twoFingerRightClick = YES;
         _tapDrag = YES;
         _glassStyle = kBaldurGlassLiquid;
-        _axTrusted = AXIsProcessTrusted() ? YES : NO;
+        uint64_t vprobe = 0;
+        size_t vsz = sizeof(vprobe);
+        if (sysctlbyname("kern.icehid_vptr", &vprobe, &vsz, NULL, 0) == 0) {
+            _useSysctlPtr = YES;
+            _axTrusted = YES;
+            oskLog("VirtualTrackpad: using kern.icehid_vptr zero-TCC kernel HID mouse");
+        } else {
+            _useSysctlPtr = NO;
+            _axTrusted = AXIsProcessTrusted() ? YES : NO;
+        }
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
         self.allowedTouchTypes = NSTouchTypeMaskDirect;
@@ -133,12 +144,29 @@
 - (BOOL)hasActiveTouches { return _touchMap.count > 0; }
 
 - (void)refreshAccessibilityStatus {
-    BOOL t = AXIsProcessTrusted() ? YES : NO;
+    BOOL t = _useSysctlPtr ? YES : (AXIsProcessTrusted() ? YES : NO);
     if (t != _axTrusted) {
         _axTrusted = t;
-        oskLog("VirtualTrackpad: AXIsProcessTrusted=%d", (int)t);
+        oskLog("VirtualTrackpad: AXIsProcessTrusted=%d (sysctlPtr=%d)", (int)t, (int)_useSysctlPtr);
         [self setNeedsDisplay:YES];
     }
+}
+
+- (void)sendSysctlPtrBtn:(uint8_t)btn dx:(int)dx dy:(int)dy wheel:(int)wh pan:(int)pan {
+    int rdx = dx, rdy = dy, rwh = wh, rpan = pan;
+    do {
+        int sdx = rdx > 127 ? 127 : (rdx < -127 ? -127 : rdx);
+        int sdy = rdy > 127 ? 127 : (rdy < -127 ? -127 : rdy);
+        int swh = rwh > 127 ? 127 : (rwh < -127 ? -127 : rwh);
+        int spn = rpan > 127 ? 127 : (rpan < -127 ? -127 : rpan);
+        uint64_t pkt = ((uint64_t)(btn & 0x7u))
+                     | ((uint64_t)((uint8_t)(int8_t)sdx) << 8)
+                     | ((uint64_t)((uint8_t)(int8_t)sdy) << 16)
+                     | ((uint64_t)((uint8_t)(int8_t)swh) << 24)
+                     | ((uint64_t)((uint8_t)(int8_t)spn) << 32);
+        (void)sysctlbyname("kern.icehid_vptr", NULL, NULL, &pkt, sizeof(pkt));
+        rdx -= sdx; rdy -= sdy; rwh -= swh; rpan -= spn;
+    } while (rdx != 0 || rdy != 0 || rwh != 0 || rpan != 0);
 }
 
 - (void)openAccessibilitySettings {
@@ -219,6 +247,17 @@
                                 &nx, &ny);
     _virtualCursor = CGPointMake(nx, ny);
     BOOL holdLeft = dragging || _dragLock;
+    if (_useSysctlPtr) {
+        uint8_t mask = holdLeft ? 1u : 0u;
+        _btnMask = mask;
+        int idx = (int)llround(dx * _trackingGain * 1.45);
+        int idy = (int)llround(dy * _trackingGain * 1.45);
+        if (idx != 0 || idy != 0) {
+            [self sendSysctlPtrBtn:mask dx:idx dy:idy wheel:0 pan:0];
+        }
+        [self setNeedsDisplay:YES];
+        return;
+    }
 
     CGWarpMouseCursorPosition(_virtualCursor);
     CGEventType type = holdLeft ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
@@ -238,21 +277,26 @@
 - (void)postClickRight:(BOOL)right {
     [self ensureVirtualCursorInitialized];
     [self refreshAccessibilityStatus];
-    CGPoint pt = _virtualCursor;
-    CGWarpMouseCursorPosition(pt);
-
-    CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
-    CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
-    CGMouseButton btn = right ? kCGMouseButtonRight    : kCGMouseButtonLeft;
-    CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, btn);
-    CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, btn);
-    [self postEventWithSelfPassthrough:^(BOOL overPanel) {
-        (void)overPanel;
-        if (dEv) CGEventPost(kCGHIDEventTap, dEv);
-        if (uEv) CGEventPost(kCGHIDEventTap, uEv);
-    }];
-    if (dEv) CFRelease(dEv);
-    if (uEv) CFRelease(uEv);
+    if (_useSysctlPtr) {
+        uint8_t bit = right ? 2u : 1u;
+        [self sendSysctlPtrBtn:(_btnMask | bit) dx:0 dy:0 wheel:0 pan:0];
+        [self sendSysctlPtrBtn:(_btnMask & (uint8_t)~bit) dx:0 dy:0 wheel:0 pan:0];
+    } else {
+        CGPoint pt = _virtualCursor;
+        CGWarpMouseCursorPosition(pt);
+        CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+        CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
+        CGMouseButton btn = right ? kCGMouseButtonRight    : kCGMouseButtonLeft;
+        CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, btn);
+        CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, btn);
+        [self postEventWithSelfPassthrough:^(BOOL overPanel) {
+            (void)overPanel;
+            if (dEv) CGEventPost(kCGHIDEventTap, dEv);
+            if (uEv) CGEventPost(kCGHIDEventTap, uEv);
+        }];
+        if (dEv) CFRelease(dEv);
+        if (uEv) CFRelease(uEv);
+    }
 
     _activeButtonFlash = right ? 3 : 1;
     [self setNeedsDisplay:YES];
@@ -268,6 +312,11 @@
 
 - (void)postLeftDragEdge:(BOOL)down {
     [self ensureVirtualCursorInitialized];
+    if (_useSysctlPtr) {
+        _btnMask = down ? (_btnMask | 1u) : (_btnMask & (uint8_t)~1u);
+        [self sendSysctlPtrBtn:_btnMask dx:0 dy:0 wheel:0 pan:0];
+        return;
+    }
     CGPoint pt = _virtualCursor;
     CGWarpMouseCursorPosition(pt);
     CGEventRef ev = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
@@ -292,6 +341,14 @@
     int32_t sx = (int32_t)llround(dx * sign * _scrollGain * 1.6);
     int32_t sy = (int32_t)llround(dy * sign * _scrollGain * 1.6);
     if (sx == 0 && sy == 0) return;
+    if (_useSysctlPtr) {
+        int wh = (int)llround((double)sy / 6.0);
+        int pn = (int)llround((double)sx / 6.0);
+        if (wh == 0 && sy != 0) wh = sy > 0 ? 1 : -1;
+        if (pn == 0 && sx != 0) pn = sx > 0 ? 1 : -1;
+        [self sendSysctlPtrBtn:_btnMask dx:0 dy:0 wheel:wh pan:pn];
+        return;
+    }
     CGWarpMouseCursorPosition(_virtualCursor);
     CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, sy, sx);
     if (ev) {

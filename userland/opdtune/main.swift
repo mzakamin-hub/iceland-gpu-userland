@@ -58,12 +58,78 @@ enum OPDCalibrationLoader {
         supportDirURL.appendingPathComponent("speaker_calib.json")
     }
 
+    // Built-in generic textbook RBJ Audio EQ Cookbook fallback (48 kHz, zero proprietary OEM coeffs).
+    // Automatically overridden whenever user places ~/Library/Application Support/OPDTune/speaker_calib.json.
+    private static func makePeak(fs: Double, fc: Double, gainDb: Double, q: Double) -> OpdBiquadCoeffs {
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * fc / fs
+        let alpha = sin(w0) / (2.0 * q)
+        let cw = cos(w0)
+        let b0 = 1.0 + alpha * a
+        let b1 = -2.0 * cw
+        let b2 = 1.0 - alpha * a
+        let a0 = 1.0 + alpha / a
+        let a1 = -2.0 * cw
+        let a2 = 1.0 - alpha / a
+        return OpdBiquadCoeffs(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+    }
+
+    private static func makeShelf(fs: Double, fc: Double, gainDb: Double, high: Bool) -> OpdBiquadCoeffs {
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * fc / fs
+        let cw = cos(w0)
+        let sw = sin(w0)
+        let beta = sqrt(a) * sqrt(2.0) * sw * 0.5
+        if high {
+            let b0 = a * ((a + 1.0) + (a - 1.0) * cw + beta)
+            let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cw)
+            let b2 = a * ((a + 1.0) + (a - 1.0) * cw - beta)
+            let a0 = (a + 1.0) - (a - 1.0) * cw + beta
+            let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cw)
+            let a2 = (a + 1.0) - (a - 1.0) * cw - beta
+            return OpdBiquadCoeffs(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+        } else {
+            let b0 = a * ((a + 1.0) - (a - 1.0) * cw + beta)
+            let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cw)
+            let b2 = a * ((a + 1.0) - (a - 1.0) * cw - beta)
+            let a0 = (a + 1.0) + (a - 1.0) * cw + beta
+            let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cw)
+            let a2 = (a + 1.0) + (a - 1.0) * cw - beta
+            return OpdBiquadCoeffs(b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0)
+        }
+    }
+
+    private static func loadBuiltinFallback() -> OPDCalibrationStatus {
+        let fs = 48000.0
+        let media: [OpdBiquadCoeffs] = [
+            makeShelf(fs: fs, fc: 110.0, gainDb: 2.5, high: false),
+            makePeak(fs: fs, fc: 320.0, gainDb: -1.5, q: 1.0),
+            makePeak(fs: fs, fc: 2800.0, gainDb: 1.2, q: 1.2),
+            makeShelf(fs: fs, fc: 9500.0, gainDb: 1.8, high: true),
+        ]
+        let vocal: [OpdBiquadCoeffs] = [
+            makePeak(fs: fs, fc: 250.0, gainDb: -2.0, q: 1.0),
+            makePeak(fs: fs, fc: 1800.0, gainDb: 2.2, q: 1.0),
+            makePeak(fs: fs, fc: 4000.0, gainDb: 1.5, q: 1.2),
+        ]
+        let okM = media.withUnsafeBufferPointer { mp in
+            opd_dsp_set_filter_bank(Int32(OPD_BANK_MEDIA.rawValue), mp.baseAddress, Int32(mp.count), mp.baseAddress, Int32(mp.count))
+        }
+        let okV = vocal.withUnsafeBufferPointer { vp in
+            opd_dsp_set_filter_bank(Int32(OPD_BANK_VOCAL.rawValue), vp.baseAddress, Int32(vp.count), vp.baseAddress, Int32(vp.count))
+        }
+        guard okM && okV else {
+            opd_dsp_clear_filter_banks()
+            return .invalid(reason: "Built-in fallback bank rejected")
+        }
+        return .loaded(mediaStages: media.count * 2, vocalStages: vocal.count * 2, source: "Built-in OPD2514 Voicing")
+    }
+
     @discardableResult
     static func loadIntoDsp() -> OPDCalibrationStatus {
         let url = calibFileURL
         guard FileManager.default.fileExists(atPath: url.path) else {
-            opd_dsp_clear_filter_banks()
-            return .missing(path: url.path)
+            return loadBuiltinFallback()
         }
 
         do {

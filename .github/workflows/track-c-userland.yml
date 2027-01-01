@@ -48,6 +48,8 @@ jobs:
           "$T/baldur_metal_gl_host"
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined             -Iuserland/opdtune userland/opdtune/tests/opdtune_host_test.c userland/opdtune/dsp_engine.c -lm -o "$T/opdtune_host_test"
           "$T/opdtune_host_test"
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iuserland/padaudio userland/padaudio/tests/padaudio_dsp_test.c userland/padaudio/padaudio_dsp.c -lm -o "$T/padaudio_dsp_test"
+          "$T/padaudio_dsp_test"
           clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined             -Iuserland/iceland-osk userland/iceland-osk/tests/baldur_osk_core_test.c -o "$T/baldur_osk_core_test"
           "$T/baldur_osk_core_test"
 
@@ -55,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          for comp in tools iceland-metal-gl opdtune iceland-osk; do
+          for comp in tools iceland-metal-gl opdtune padaudio iceland-osk; do
             echo "::group::$comp"
             bash scripts/build-userland.sh "$comp" "$GITHUB_WORKSPACE/artifacts"
             echo "::endgroup::"
