@@ -1,0 +1,113 @@
+name: TurnipMetal v1.3.0 Wave 7.64 A840 (0x44050a31, Apple7 + Metal3/4 + MetalFX + RT + Mesh)
+
+on:
+  push:
+    branches:
+      - 'test/turnipmetal-*'
+    paths:
+      - '.github/workflows/turnipmetal-w764.yml'
+      - 'scripts/build-turnipmetal-w760-macos.py'
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: 'Xcode to select (empty = newest installed)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tm-w764-${{ github.ref_name }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TM_REPO: https://github.com/yzddmr6/TurnipMetal.git
+  TM_COMMIT: 59a4371f7d77ec0a1c6a22aea0a7f6aa04f89cd7
+
+jobs:
+  build:
+    name: TurnipMetal v1.3.0 A840 (bundle + compiler + test programs)
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: bash scripts/select-xcode.sh
+
+      - name: Install Meson, Ninja, CMake, llvm@21, python deps
+        run: |
+          set -euo pipefail
+          brew install meson ninja cmake glslang bison flex llvm@21 || true
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          which bison flex glslangValidator meson ninja cmake
+          bison --version | head -n 1
+          python3 -m pip install --break-system-packages -q mako pyyaml packaging || python3 -m pip install -q mako pyyaml packaging
+
+      - name: Fetch TurnipMetal v1.3.0 and apply A840 chipID/productName patches
+        run: |
+          set -euo pipefail
+          git init -q tm
+          git -C tm fetch -q --depth 1 "$TM_REPO" "$TM_COMMIT"
+          git -C tm checkout -q FETCH_HEAD
+          [ "$(git -C tm rev-parse HEAD)" = "$TM_COMMIT" ]
+          sed -i '' 's/constexpr uint32_t chipID = 0x44050001;/constexpr uint32_t chipID = 0x44050a31;/' tm/shader_abi.h
+          sed -i '' 's/- (NSString \*)productName { return @"830"; }/- (NSString *)productName { return @"840"; }/' tm/driver/Capabilities.mm
+          grep -q '0x44050a31' tm/shader_abi.h
+          grep -q 'return @"840"' tm/driver/Capabilities.mm
+          git -C tm diff shader_abi.h driver/Capabilities.mm
+
+      - name: Cache Mesa + LLVM 21.1.8 downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tm-cache
+          key: tm-w760-cache-v1
+
+      - name: Build TurnipMetal.bundle + libAdrenoCompiler.dylib + programs
+        env:
+          TM_CACHE: ${{ runner.temp }}/tm-cache
+          JOBS: '4'
+        run: |
+          set -euo pipefail
+          python3 scripts/build-turnipmetal-w760-macos.py tm "$RUNNER_TEMP/tm-out"
+
+      - name: Package TurnipMetal.bundle + programs + signature records
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/tm-out"
+          ART="$GITHUB_WORKSPACE/artifacts/turnipmetal-w764"
+          mkdir -p "$ART/programs" "$ART/sigs"
+          tar -czf "$ART/TurnipMetal.bundle.tar.gz" -C "$OUT" TurnipMetal.bundle
+          cp "$OUT/TurnipMetal.json" "$ART/"
+          cp "$OUT/programs/metal-conformance" "$OUT/programs/metal-bench" "$OUT/programs/metal-rays" "$ART/programs/"
+          for bin in \
+            "$OUT/TurnipMetal.bundle/Contents/MacOS/TurnipMetal" \
+            "$OUT/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib" \
+            "$OUT/programs/metal-conformance" \
+            "$OUT/programs/metal-bench" \
+            "$OUT/programs/metal-rays"; do
+            name=$(basename "$bin")
+            codesign -dvvv "$bin" 2>&1 | tee "$ART/sigs/$name.txt"
+          done
+          shasum -a 256 "$ART/TurnipMetal.bundle.tar.gz" > "$ART/TurnipMetal.bundle.tar.gz.sha256"
+          cat "$ART/TurnipMetal.json"
+
+      - name: Upload TurnipMetal v1.3.0 A840 artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: turnipmetal-w764-a840-bundle
+          path: artifacts/turnipmetal-w764
+          retention-days: 14
+          if-no-files-found: error
