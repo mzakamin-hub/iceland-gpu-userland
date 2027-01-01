@@ -246,43 +246,52 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 // OPPO Pad Mini / iPadOS Liquid Glass Key Layouts
 // -----------------------------------------------------------------------------
 
-// Top Utility Bar (Tablet mode: layout switcher, glass style, trackpad, dock, fn, Cmd, Esc)
+// Top Utility Bar (Tablet mode: layout switcher, Undo/Cut/Copy/Paste/Select All, glass, trackpad, fn, dock)
 static const KeySpec kTopBarMain[] = {
-    {NULL,     "escape",         NULL, 0x29, 0, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
-    {"Full",   NULL,             NULL, 0,    0, 0, 0, kActLayoutFull,     0.95f, kStyleTopBar, 0},
-    {"Tab",    NULL,             NULL, 0,    0, 0, 0, kActLayoutTablet,   0.95f, kStyleTopBar, 0},
-    {"Phone",  NULL,             NULL, 0,    0, 0, 0, kActLayoutPhone,    1.00f, kStyleTopBar, 0},
-    {"Split",  NULL,             NULL, 0,    0, 0, 0, kActLayoutSplit,    0.95f, kStyleTopBar, 0},
-    {NULL,     "sparkles",       NULL, 0,    0, 0, 0, kActGlassCycle,     0.85f, kStyleTopBar, 0},
-    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
-    {"fn",     NULL,             NULL, 0,    0, 0, 0, kActFn,             0.85f, kStyleTopBar, 0},
-    {NULL,     "command",        NULL, 0,    0, 0, 0, kActCmd,            0.85f, kStyleTopBar, 0},
-    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.95f, kStyleAccent, 0},
+    {NULL,     "escape",         NULL, 0x29, 0,       0, 0, 0,                  0.80f, kStyleTopBar, 0},
+    {"Full",   NULL,             NULL, 0,    0,       0, 0, kActLayoutFull,     0.88f, kStyleTopBar, 0},
+    {"Tab",    NULL,             NULL, 0,    0,       0, 0, kActLayoutTablet,   0.82f, kStyleTopBar, 0},
+    {"Phone",  NULL,             NULL, 0,    0,       0, 0, kActLayoutPhone,    0.92f, kStyleTopBar, 0},
+    {"Split",  NULL,             NULL, 0,    0,       0, 0, kActLayoutSplit,    0.88f, kStyleTopBar, 0},
+    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.92f, kStyleTopBar, 0},
+    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.84f, kStyleTopBar, 0},
+    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.92f, kStyleTopBar, 0},
+    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
+    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.82f, kStyleTopBar, 0},
+    {NULL,     "sparkles",       NULL, 0,    0,       0, 0, kActGlassCycle,     0.78f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.82f, kStyleTopBar, 0},
+    {"fn",     NULL,             NULL, 0,    0,       0, 0, kActFn,             0.78f, kStyleTopBar, 0},
+    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.88f, kStyleAccent, 0},
 };
 
-// Phone Compact Top Utility Bar
+// Phone Compact Top Utility Bar (with Undo / Copy / Paste icons)
 static const KeySpec kTopBarPhone[] = {
-    {NULL,     "escape",         NULL, 0x29, 0, 0, 0, 0,                  0.90f, kStyleTopBar, 0},
-    {"Layout", NULL,             NULL, 0,    0, 0, 0, kActLayoutCycle,    1.25f, kStyleTopBar, 0},
-    {"Snap",   NULL,             NULL, 0,    0, 0, 0, kActPhoneSnapCycle, 1.05f, kStyleTopBar, 0},
-    {NULL,     "sparkles",       NULL, 0,    0, 0, 0, kActGlassCycle,     0.90f, kStyleTopBar, 0},
-    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
-    {NULL,     "keyboard.chevron.compact.down",    NULL, 0, 0, 0, 0, kActDismiss,        1.00f, kStyleTopBar, 0},
+    {"Layout", NULL,                  NULL, 0,    0,       0, 0, kActLayoutCycle,    1.20f, kStyleTopBar, 0},
+    {"Snap",   NULL,                  NULL, 0,    0,       0, 0, kActPhoneSnapCycle, 1.00f, kStyleTopBar, 0},
+    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
+    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
+    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
+    {NULL,     "sparkles",            NULL, 0,    0,       0, 0, kActGlassCycle,     0.80f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.82f, kStyleTopBar, 0},
+    {NULL,     "keyboard.chevron.compact.down",    NULL, 0, 0, 0, 0, kActDismiss,        0.88f, kStyleTopBar, 0},
 };
 
-// Full QWERTY Laptop 6-Row Layout (with F1-F12 layer under fn)
+// Full QWERTY Laptop 6-Row Layout (with Undo/Cut/Copy/Paste/Select All & F1-F12 under fn)
 static const KeySpec kFullRow0Main[] = {
-    {"Esc",    NULL,             NULL, 0x29, 0, 0, 0, 0,                  1.15f, kStyleTopBar, 0},
-    {"Full",   NULL,             NULL, 0,    0, 0, 0, kActLayoutFull,     1.10f, kStyleTopBar, 0},
-    {"Tablet", NULL,             NULL, 0,    0, 0, 0, kActLayoutTablet,   1.10f, kStyleTopBar, 0},
-    {"Phone",  NULL,             NULL, 0,    0, 0, 0, kActLayoutPhone,    1.10f, kStyleTopBar, 0},
-    {"Split",  NULL,             NULL, 0,    0, 0, 0, kActLayoutSplit,    1.10f, kStyleTopBar, 0},
-    {"^C",     NULL,             NULL, 0x06, kModCtrl, 0, 0, 0,           0.90f, kStyleTopBar, 0},
-    {"^D",     NULL,             NULL, 0x07, kModCtrl, 0, 0, 0,           0.90f, kStyleTopBar, 0},
-    {"Glass",  NULL,             NULL, 0,    0, 0, 0, kActGlassCycle,     1.05f, kStyleTopBar, 0},
-    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 1.00f, kStyleTopBar, 0},
-    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.00f, kStyleAccent, 0},
-    {NULL,     "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.05f, kStyleTopBar, 0},
+    {"Esc",    NULL,             NULL, 0x29, 0,       0, 0, 0,                  0.95f, kStyleTopBar, 0},
+    {"Full",   NULL,             NULL, 0,    0,       0, 0, kActLayoutFull,     0.95f, kStyleTopBar, 0},
+    {"Tablet", NULL,             NULL, 0,    0,       0, 0, kActLayoutTablet,   1.02f, kStyleTopBar, 0},
+    {"Phone",  NULL,             NULL, 0,    0,       0, 0, kActLayoutPhone,    1.00f, kStyleTopBar, 0},
+    {"Split",  NULL,             NULL, 0,    0,       0, 0, kActLayoutSplit,    0.95f, kStyleTopBar, 0},
+    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
+    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.88f, kStyleTopBar, 0},
+    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
+    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  1.05f, kStyleTopBar, 0},
+    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.88f, kStyleTopBar, 0},
+    {"Glass",  NULL,             NULL, 0,    0,       0, 0, kActGlassCycle,     0.98f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
+    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.92f, kStyleAccent, 0},
+    {NULL,     "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 0.95f, kStyleTopBar, 0},
 };
 static const KeySpec kFullRow0Fn[] = {
     {"Esc", NULL, NULL, 0x29, 0, 0, 0, 0, 1.15f, kStyleTopBar, 0},
@@ -377,16 +386,18 @@ static const KeySpec kFullRow5[] = {
 
 // Split Thumb-Typing Layout (Left Half | Right Half with transparent click-through center gap)
 static const KeySpec kSplitTopL[] = {
-    {NULL,     "escape",  NULL, 0x29, 0, 0, 0, 0,               1.00f, kStyleTopBar, 0},
-    {"Tab",    NULL,      NULL, 0x2B, 0, 0, 0, 0,               1.00f, kStyleTopBar, 0},
-    {"Layout", NULL,      NULL, 0,    0, 0, 0, kActLayoutCycle, 1.35f, kStyleTopBar, 0},
-    {NULL,     "sparkles",NULL, 0,    0, 0, 0, kActGlassCycle,  0.95f, kStyleTopBar, 0},
+    {NULL,     "escape",              NULL, 0x29, 0,       0, 0, 0,               0.90f, kStyleTopBar, 0},
+    {"Layout", NULL,                  NULL, 0,    0,       0, 0, kActLayoutCycle, 1.25f, kStyleTopBar, 0},
+    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
+    {NULL,     "scissors",            NULL, 0x1B, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
+    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
 };
 static const KeySpec kSplitTopR[] = {
-    {NULL, "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 1.00f, kStyleTopBar, 0},
-    {NULL, "arrow.left",  NULL, 0x50, 0, 0, 0, 0, 1.00f, kStyleTopBar, 1},
-    {NULL, "arrow.right", NULL, 0x4F, 0, 0, 0, 0, 1.00f, kStyleTopBar, 1},
-    {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.15f, kStyleTopBar, 0},
+    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,               0.95f, kStyleTopBar, 0},
+    {"âA", NULL,             NULL, 0x04, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
+    {NULL,     "sparkles",            NULL, 0,    0,       0, 0, kActGlassCycle,  0.90f, kStyleTopBar, 0},
+    {NULL, "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.95f, kStyleTopBar, 0},
+    {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.05f, kStyleTopBar, 0},
 };
 static const KeySpec kSplitAbc1L[] = {
     {"q", NULL, "1", 0x14, 0, 0x1E, 0, 0, 1.00f, kStyleStd, 0},
@@ -1136,7 +1147,7 @@ typedef struct {
 
     uint8_t hid = (useFlick && sp->flickHid) ? sp->flickHid : sp->hid;
     uint8_t mods = (useFlick && sp->flickHid) ? sp->flickMods : sp->mods;
-    if (!useFlick && _shiftState > 0) mods |= kModShift;
+    if (!useFlick && _shiftState > 0 && !(sp->style == kStyleTopBar && (sp->mods & kModCmd) && sp->hid != 0x1D)) mods |= kModShift;
     if (_ctrlOn) mods |= kModCtrl;
     if (_altOn)  mods |= kModAlt;
     if (_cmdOn)  mods |= kModCmd;
