@@ -744,7 +744,7 @@ static inline const char *baldur_osk_glass_style_name(BaldurGlassStyle s) {
         case kBaldurGlassClear:  return "Clear";
         case kBaldurGlassDark:   return "Dark";
         case kBaldurGlassLiquid:
-        default:                 return "Liquid";
+        default:                 return "Frosted";
     }
 }
 
@@ -815,8 +815,12 @@ static inline void baldur_osk_compute_panel_frame(BaldurOskLayoutMode layout,
         }
         y = screenY + 64.0;
     } else if (mode == kBaldurOskLayoutSplit) {
-        w = baldur_clampd(maxW, 480.0, 1180.0);
-        h = baldur_clampd(screenH * 0.30, 265.0, 310.0);
+        double defW = baldur_clampd(maxW, 560.0, 1180.0);
+        double defH = baldur_clampd(screenH * 0.30, 265.0, 310.0);
+        w = (userW >= 560.0) ? userW : defW;
+        h = (userH >= 210.0) ? userH : defH;
+        w = baldur_clampd(w, 560.0, maxW);
+        h = baldur_clampd(h, 210.0, 420.0);
         x = screenX + (screenW - w) * 0.5;
         y = screenY + 16.0;
     } else {

@@ -315,6 +315,14 @@ static void testLayoutsGlassAndTrackpad(void) {
     baldur_osk_compute_panel_frame(kBaldurOskLayoutSplit, true, kBaldurPhoneSnapCenter,
                                    0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
     assert(w <= 1180.0 && h >= 265.0 && h <= 310.0);
+    // Resizable Split mode honors userW/userH and clamps safely
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutSplit, false, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 920, 340, &x, &y, &w, &h);
+    assert(fabs(w - 920.0) < 1e-6 && fabs(h - 340.0) < 1e-6);
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutSplit, false, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 3000, 600, &x, &y, &w, &h);
+    assert(fabs(w - 1672.0) < 1e-6 && fabs(h - 420.0) < 1e-6);
+    assert(strcmp(baldur_osk_glass_style_name(kBaldurGlassLiquid), "Frosted") == 0);
 
     // Split halves symmetry and click-through center gap
     double lx, lw, rx, rw;

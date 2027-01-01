@@ -754,7 +754,7 @@ typedef struct {
         [layNames[i] drawAtPoint:NSMakePoint(round(NSMidX(lr) - lsz.width * 0.5), round(NSMidY(lr) - lsz.height * 0.5))
                   withAttributes:la];
     }
-    NSString *gNames[3] = { @"Liquid Glass", @"Clear", @"Dark" };
+    NSString *gNames[3] = { @"Frosted", @"Clear", @"Dark" };
     CGFloat gSegW = (cw - 24.0 - 12.0) / 3.0;
     for (int i = 0; i < 3; ++i) {
         NSRect gr = NSMakeRect(pad + 12.0 + i * (gSegW + 6.0), y + 49.0, gSegW, 23.0);

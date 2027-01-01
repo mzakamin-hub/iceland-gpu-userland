@@ -79,6 +79,7 @@ enum {
     kStyleAccent = 2,
     kStyleTopBar = 3,
     kStyleSpace = 4,
+    kStyleTopAction = 5,
 };
 
 typedef struct {
@@ -253,27 +254,28 @@ static const KeySpec kTopBarMain[] = {
     {"Tab",    NULL,             NULL, 0,    0,       0, 0, kActLayoutTablet,   0.82f, kStyleTopBar, 0},
     {"Phone",  NULL,             NULL, 0,    0,       0, 0, kActLayoutPhone,    0.92f, kStyleTopBar, 0},
     {"Split",  NULL,             NULL, 0,    0,       0, 0, kActLayoutSplit,    0.88f, kStyleTopBar, 0},
-    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.92f, kStyleTopBar, 0},
-    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.84f, kStyleTopBar, 0},
-    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.92f, kStyleTopBar, 0},
-    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
-    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.82f, kStyleTopBar, 0},
+    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.92f, kStyleTopAction, 0},
+    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.84f, kStyleTopAction, 0},
+    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.92f, kStyleTopAction, 0},
+    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  0.98f, kStyleTopAction, 0},
+    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.82f, kStyleTopAction, 0},
     {NULL,     "sparkles",       NULL, 0,    0,       0, 0, kActGlassCycle,     0.78f, kStyleTopBar, 0},
     {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.82f, kStyleTopBar, 0},
     {"fn",     NULL,             NULL, 0,    0,       0, 0, kActFn,             0.78f, kStyleTopBar, 0},
     {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.88f, kStyleAccent, 0},
 };
 
-// Phone Compact Top Utility Bar (with Undo / Copy / Paste icons)
+// Phone Compact Top Utility Bar (with Undo / Copy / Paste / Select All)
 static const KeySpec kTopBarPhone[] = {
-    {"Layout", NULL,                  NULL, 0,    0,       0, 0, kActLayoutCycle,    1.20f, kStyleTopBar, 0},
-    {"Snap",   NULL,                  NULL, 0,    0,       0, 0, kActPhoneSnapCycle, 1.00f, kStyleTopBar, 0},
-    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
-    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
-    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
-    {NULL,     "sparkles",            NULL, 0,    0,       0, 0, kActGlassCycle,     0.80f, kStyleTopBar, 0},
-    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.82f, kStyleTopBar, 0},
-    {NULL,     "keyboard.chevron.compact.down",    NULL, 0, 0, 0, 0, kActDismiss,        0.88f, kStyleTopBar, 0},
+    {"Layout", NULL,                  NULL, 0,    0,       0, 0, kActLayoutCycle,    1.18f, kStyleTopBar, 0},
+    {"Snap",   NULL,                  NULL, 0,    0,       0, 0, kActPhoneSnapCycle, 0.96f, kStyleTopBar, 0},
+    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,                  0.82f, kStyleTopAction, 0},
+    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,                  0.82f, kStyleTopAction, 0},
+    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,                  0.82f, kStyleTopAction, 0},
+    {"âA", NULL,             NULL, 0x04, kModCmd, 0, 0, 0,                  0.82f, kStyleTopAction, 0},
+    {NULL,     "sparkles",            NULL, 0,    0,       0, 0, kActGlassCycle,     0.78f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.80f, kStyleTopBar, 0},
+    {NULL,     "keyboard.chevron.compact.down",    NULL, 0, 0, 0, 0, kActDismiss,        0.84f, kStyleTopBar, 0},
 };
 
 // Full QWERTY Laptop 6-Row Layout (with Undo/Cut/Copy/Paste/Select All & F1-F12 under fn)
@@ -283,11 +285,11 @@ static const KeySpec kFullRow0Main[] = {
     {"Tablet", NULL,             NULL, 0,    0,       0, 0, kActLayoutTablet,   1.02f, kStyleTopBar, 0},
     {"Phone",  NULL,             NULL, 0,    0,       0, 0, kActLayoutPhone,    1.00f, kStyleTopBar, 0},
     {"Split",  NULL,             NULL, 0,    0,       0, 0, kActLayoutSplit,    0.95f, kStyleTopBar, 0},
-    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
-    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.88f, kStyleTopBar, 0},
-    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.98f, kStyleTopBar, 0},
-    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  1.05f, kStyleTopBar, 0},
-    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.88f, kStyleTopBar, 0},
+    {"Undo",   NULL,             NULL, 0x1D, kModCmd, 0, 0, 0,                  0.98f, kStyleTopAction, 0},
+    {"Cut",    NULL,             NULL, 0x1B, kModCmd, 0, 0, 0,                  0.88f, kStyleTopAction, 0},
+    {"Copy",   NULL,             NULL, 0x06, kModCmd, 0, 0, 0,                  0.98f, kStyleTopAction, 0},
+    {"Paste",  NULL,             NULL, 0x19, kModCmd, 0, 0, 0,                  1.05f, kStyleTopAction, 0},
+    {"âA", NULL,        NULL, 0x04, kModCmd, 0, 0, 0,                  0.88f, kStyleTopAction, 0},
     {"Glass",  NULL,             NULL, 0,    0,       0, 0, kActGlassCycle,     0.98f, kStyleTopBar, 0},
     {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
     {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.92f, kStyleAccent, 0},
@@ -388,13 +390,13 @@ static const KeySpec kFullRow5[] = {
 static const KeySpec kSplitTopL[] = {
     {NULL,     "escape",              NULL, 0x29, 0,       0, 0, 0,               0.90f, kStyleTopBar, 0},
     {"Layout", NULL,                  NULL, 0,    0,       0, 0, kActLayoutCycle, 1.25f, kStyleTopBar, 0},
-    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
-    {NULL,     "scissors",            NULL, 0x1B, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
-    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
+    {NULL,     "arrow.uturn.backward",NULL, 0x1D, kModCmd, 0, 0, 0,               0.92f, kStyleTopAction, 0},
+    {NULL,     "scissors",            NULL, 0x1B, kModCmd, 0, 0, 0,               0.92f, kStyleTopAction, 0},
+    {NULL,     "doc.on.doc",          NULL, 0x06, kModCmd, 0, 0, 0,               0.92f, kStyleTopAction, 0},
 };
 static const KeySpec kSplitTopR[] = {
-    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,               0.95f, kStyleTopBar, 0},
-    {"âA", NULL,             NULL, 0x04, kModCmd, 0, 0, 0,               0.92f, kStyleTopBar, 0},
+    {NULL,     "doc.on.clipboard",    NULL, 0x19, kModCmd, 0, 0, 0,               0.95f, kStyleTopAction, 0},
+    {"âA", NULL,             NULL, 0x04, kModCmd, 0, 0, 0,               0.92f, kStyleTopAction, 0},
     {NULL,     "sparkles",            NULL, 0,    0,       0, 0, kActGlassCycle,  0.90f, kStyleTopBar, 0},
     {NULL, "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.95f, kStyleTopBar, 0},
     {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.05f, kStyleTopBar, 0},
@@ -743,6 +745,9 @@ typedef struct {
     NSRect _resizeGripRect;
     NSRect _splitLeftRect;
     NSRect _splitRightRect;
+    NSRect _splitGrabberLeftRect;
+    NSRect _splitGrabberRightRect;
+    NSRect _splitResizeLeftRect;
 
     int _pressedIdx;
     BOOL _flickEngaged;
@@ -751,6 +756,7 @@ typedef struct {
 
     BOOL _draggingWin;
     BOOL _resizingWin;
+    BOOL _resizingFromLeft;
     NSPoint _dragStartScreen;
     NSRect _dragStartFrame;
     id _activeTouchId;
@@ -815,7 +821,7 @@ typedef struct {
         _splitLeftRect  = NSMakeRect(lx, 0, lw, b.size.height);
         _splitRightRect = NSMakeRect(rx, 0, rw, b.size.height);
 
-        CGFloat innerPad = 8.0, padTop = 8.0, padBot = 10.0, gapX = 4.5, gapY = 5.5;
+        CGFloat innerPad = 8.0, padTop = 8.0, padBot = 15.0, gapX = 4.5, gapY = 5.5;
         CGFloat availH = b.size.height - padTop - padBot - gapY * 4.0;
         CGFloat topBarH = round(MAX(22.0, availH * 0.145));
         CGFloat mainRowH = floor((availH - topBarH) / 4.0);
@@ -854,7 +860,10 @@ typedef struct {
             y += rh + gapY;
         }
         _grabberRect = NSZeroRect;
-        _resizeGripRect = NSZeroRect;
+        _splitGrabberLeftRect  = NSMakeRect(lx + lw * 0.5 - 26.0, b.size.height - 9.0, 52.0, 4.0);
+        _splitGrabberRightRect = NSMakeRect(rx + rw * 0.5 - 26.0, b.size.height - 9.0, 52.0, 4.0);
+        _splitResizeLeftRect   = NSMakeRect(lx, b.size.height - 22.0, 22.0, 22.0);
+        _resizeGripRect        = NSMakeRect(rx + rw - 22.0, b.size.height - 22.0, 22.0, 22.0);
         return;
     }
 
@@ -982,7 +991,7 @@ typedef struct {
         BOOL active = [self isKeyActive:sp];
         BOOL flicking = (pressed && _flickEngaged && sp->flickLabel != NULL);
 
-        CGFloat corner = (sp->style == kStyleTopBar) ? 7.0 : 8.5;
+        CGFloat corner = (sp->style == kStyleTopBar || sp->style == kStyleTopAction) ? 8.0 : 9.5;
         NSColor *fg = (sp->style == kStyleAccent || active)
             ? [NSColor whiteColor]
             : [NSColor colorWithWhite:0.99 alpha:0.96];
@@ -1020,7 +1029,7 @@ typedef struct {
         }
 
         if (symName) {
-            CGFloat symPt = (sp->style == kStyleTopBar) ? round(11.5 * scale) : round(14.5 * scale);
+            CGFloat symPt = (sp->style == kStyleTopBar || sp->style == kStyleTopAction) ? round(11.5 * scale) : round(14.5 * scale);
             NSImage *img = baldurSymbolImage([NSString stringWithUTF8String:symName], symPt, NSFontWeightMedium, fg);
             if (img) {
                 NSSize isz = img.size;
@@ -1041,7 +1050,7 @@ typedef struct {
             if (sp->style == kStyleSpace) {
                 txt = (_layer == 0) ? @"ABC" : (_layer == 1 ? @"123" : @"#+=");
             }
-            CGFloat pt = (sp->style == kStyleTopBar)
+            CGFloat pt = (sp->style == kStyleTopBar || sp->style == kStyleTopAction)
                 ? round(10.5 * scale)
                 : ((txt.length > 1) ? round(11.5 * scale) : round(15.5 * scale));
             NSFont *font = [NSFont systemFontOfSize:pt
@@ -1064,13 +1073,40 @@ typedef struct {
         }
     }
 
-    // Bottom iPadOS grabber pill in floating mode + subtle HID connection status dot
-    if (!self.dockedMode && _layoutMode != kBaldurOskLayoutSplit && !NSIsEmptyRect(_grabberRect)) {
+    // Bottom grabber pills & resize grip ticks
+    if (_layoutMode == kBaldurOskLayoutSplit) {
+        [[NSColor colorWithWhite:1.0 alpha:0.42] setFill];
+        if (!NSIsEmptyRect(_splitGrabberLeftRect)) {
+            [[NSBezierPath bezierPathWithRoundedRect:_splitGrabberLeftRect xRadius:2.0 yRadius:2.0] fill];
+        }
+        if (!NSIsEmptyRect(_splitGrabberRightRect)) {
+            [[NSBezierPath bezierPathWithRoundedRect:_splitGrabberRightRect xRadius:2.0 yRadius:2.0] fill];
+        }
+        [[NSColor colorWithWhite:1.0 alpha:0.46] setStroke];
+        for (int i = 0; i < 2; ++i) {
+            CGFloat off = 5.0 + i * 4.5;
+            // Bottom-left outer grip on left split half
+            CGFloat lx0 = _splitLeftRect.origin.x;
+            [NSBezierPath strokeLineFromPoint:NSMakePoint(lx0 + 4.0, b.size.height - off)
+                                      toPoint:NSMakePoint(lx0 + off, b.size.height - 4.0)];
+            // Bottom-right outer grip on right split half
+            CGFloat rx1 = NSMaxX(_splitRightRect);
+            [NSBezierPath strokeLineFromPoint:NSMakePoint(rx1 - off, b.size.height - 4.0)
+                                      toPoint:NSMakePoint(rx1 - 4.0, b.size.height - off)];
+        }
+    } else if (!self.dockedMode && !NSIsEmptyRect(_grabberRect)) {
         NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:_grabberRect xRadius:2.0 yRadius:2.0];
-        [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
+        [[NSColor colorWithWhite:1.0 alpha:0.40] setFill];
         [gp fill];
+        [[NSColor colorWithWhite:1.0 alpha:0.40] setStroke];
+        for (int i = 0; i < 2; ++i) {
+            CGFloat off = 5.0 + i * 4.5;
+            [NSBezierPath strokeLineFromPoint:NSMakePoint(b.size.width - off, b.size.height - 4.0)
+                                      toPoint:NSMakePoint(b.size.width - 4.0, b.size.height - off)];
+        }
     }
-    NSRect dotR = NSMakeRect(10.0, b.size.height - 9.0, 5.0, 5.0);
+    NSRect dotR = NSMakeRect((_layoutMode == kBaldurOskLayoutSplit ? _splitLeftRect.origin.x + 14.0 : 10.0),
+                             b.size.height - 9.0, 5.0, 5.0);
     NSColor *dotC = self.hid.connected
         ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:0.42 alpha:0.85]
         : [NSColor colorWithSRGBRed:0.95 green:0.28 blue:0.24 alpha:0.85];
@@ -1147,7 +1183,7 @@ typedef struct {
 
     uint8_t hid = (useFlick && sp->flickHid) ? sp->flickHid : sp->hid;
     uint8_t mods = (useFlick && sp->flickHid) ? sp->flickMods : sp->mods;
-    if (!useFlick && _shiftState > 0 && !(sp->style == kStyleTopBar && (sp->mods & kModCmd) && sp->hid != 0x1D)) mods |= kModShift;
+    if (!useFlick && _shiftState > 0 && !((sp->style == kStyleTopBar || sp->style == kStyleTopAction) && (sp->mods & kModCmd) && sp->hid != 0x1D)) mods |= kModShift;
     if (_ctrlOn) mods |= kModCtrl;
     if (_altOn)  mods |= kModAlt;
     if (_cmdOn)  mods |= kModCmd;
@@ -1185,16 +1221,22 @@ typedef struct {
                src, p.x, p.y, self.bounds.size.width, self.bounds.size.height);
     }
 
-    // Bottom-right corner drag resize (floating mode)
-    if (!self.dockedMode && NSPointInRect(p, _resizeGripRect)) {
+    BOOL canMoveResize = (!self.dockedMode || _layoutMode == kBaldurOskLayoutSplit);
+    if (canMoveResize && _layoutMode == kBaldurOskLayoutSplit && NSPointInRect(p, _splitResizeLeftRect)) {
         _resizingWin = YES;
+        _resizingFromLeft = YES;
         _dragStartScreen = scrPt;
         _dragStartFrame = self.window.frame;
         return;
     }
-
-    // Bottom grabber bar drag to move floating keyboard
-    if (!self.dockedMode && p.y >= self.bounds.size.height - 16.0) {
+    if (canMoveResize && NSPointInRect(p, _resizeGripRect)) {
+        _resizingWin = YES;
+        _resizingFromLeft = NO;
+        _dragStartScreen = scrPt;
+        _dragStartFrame = self.window.frame;
+        return;
+    }
+    if (canMoveResize && p.y >= self.bounds.size.height - 16.0) {
         _draggingWin = YES;
         _dragStartScreen = scrPt;
         _dragStartFrame = self.window.frame;
@@ -1203,7 +1245,7 @@ typedef struct {
 
     int idx = [self hitTestKey:p];
     if (idx < 0) {
-        if (!self.dockedMode) {
+        if (canMoveResize) {
             _draggingWin = YES;
             _dragStartScreen = scrPt;
             _dragStartFrame = self.window.frame;
@@ -1240,11 +1282,23 @@ typedef struct {
         CGFloat dy = _dragStartScreen.y - scrPt.y;
         NSScreen *scr = [NSScreen mainScreen];
         NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-        CGFloat newW = round(MAX(340.0, MIN(vf.size.width - 16.0, _dragStartFrame.size.width + dx)));
-        CGFloat newH = round(MAX(205.0, MIN(400.0, _dragStartFrame.size.height + dy)));
-        CGFloat newY = NSMaxY(_dragStartFrame) - newH;
-        [self.window setFrame:NSMakeRect(_dragStartFrame.origin.x, newY, newW, newH) display:YES];
-        if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
+        if (_layoutMode == kBaldurOskLayoutSplit) {
+            CGFloat deltaW = _resizingFromLeft ? (-2.0 * dx) : (2.0 * dx);
+            CGFloat newW = round(MAX(560.0, MIN(vf.size.width - 16.0, _dragStartFrame.size.width + deltaW)));
+            CGFloat newH = round(MAX(210.0, MIN(420.0, _dragStartFrame.size.height + dy)));
+            CGFloat midX = NSMidX(_dragStartFrame);
+            CGFloat newX = round(MAX(vf.origin.x + 8.0, MIN(NSMaxX(vf) - newW - 8.0, midX - newW * 0.5)));
+            CGFloat newY = round(MAX(vf.origin.y + 4.0, NSMaxY(_dragStartFrame) - newH));
+            [self.window setFrame:NSMakeRect(newX, newY, newW, newH) display:YES];
+            if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
+            [self setNeedsDisplay:YES];
+        } else {
+            CGFloat newW = round(MAX(340.0, MIN(vf.size.width - 16.0, _dragStartFrame.size.width + dx)));
+            CGFloat newH = round(MAX(205.0, MIN(420.0, _dragStartFrame.size.height + dy)));
+            CGFloat newY = NSMaxY(_dragStartFrame) - newH;
+            [self.window setFrame:NSMakeRect(_dragStartFrame.origin.x, newY, newW, newH) display:YES];
+            if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
+        }
         return;
     }
     if (_draggingWin) {
@@ -1266,7 +1320,7 @@ typedef struct {
                 _flickEngaged = wantFlick;
                 [self setNeedsDisplay:YES];
             }
-        } else if (!self.dockedMode && sp->style == kStyleTopBar && (dx > 12.0 || fabs(dy) > 12.0)) {
+        } else if ((!self.dockedMode || _layoutMode == kBaldurOskLayoutSplit) && (sp->style == kStyleTopBar || sp->style == kStyleTopAction) && (dx > 12.0 || fabs(dy) > 12.0)) {
             _pressedIdx = -1;
             [self stopRepeat];
             _draggingWin = YES;
@@ -1837,6 +1891,7 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
     NSTimeInterval _autoRotCandSince;
     NSTimeInterval _autoRotLastFire;
     CGFloat _floatW, _floatH;
+    CGFloat _splitW, _splitH;
     int _targetScalePct;
     int _targetRefreshHz;
     BOOL _applyingDisplayMode;
@@ -3006,6 +3061,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setDouble:_floatW forKey:@"BaldurOskFloatW"];
     [ud setDouble:_floatH forKey:@"BaldurOskFloatH"];
+    [ud setDouble:_splitW forKey:@"BaldurOskSplitW"];
+    [ud setDouble:_splitH forKey:@"BaldurOskSplitH"];
     [ud setBool:_docked forKey:@"BaldurOskDocked"];
     [ud setInteger:(NSInteger)_layoutMode forKey:@"BaldurOskLayoutMode"];
     [ud setInteger:(NSInteger)_glassStyle forKey:@"BaldurGlassStyle"];
@@ -3016,9 +3073,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
     double dx = 0, dy = 0, dw = 0, dh = 0;
+    CGFloat reqW = (_layoutMode == kBaldurOskLayoutSplit) ? _splitW : _floatW;
+    CGFloat reqH = (_layoutMode == kBaldurOskLayoutSplit) ? _splitH : _floatH;
     baldur_osk_compute_panel_frame(_layoutMode, _docked ? true : false, _phoneSnap,
                                    vf.origin.x, vf.origin.y, vf.size.width, vf.size.height,
-                                   _floatW, _floatH, &dx, &dy, &dw, &dh);
+                                   reqW, reqH, &dx, &dy, &dw, &dh);
     CGFloat x = round(dx), y = round(dy), w = round(dw), h = round(dh);
     BOOL isSplit = (_layoutMode == kBaldurOskLayoutSplit);
     _kbdView.dockedMode = _docked;
@@ -3122,6 +3181,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     _floatH = [ud doubleForKey:@"BaldurOskFloatH"];
     if (_floatW < 340.0) _floatW = 416.0;
     if (_floatH < 205.0) _floatH = 238.0;
+    _splitW = [ud doubleForKey:@"BaldurOskSplitW"];
+    _splitH = [ud doubleForKey:@"BaldurOskSplitH"];
     _docked = [ud boolForKey:@"BaldurOskDocked"];
     _layoutMode = baldur_osk_normalize_layout((int)[ud integerForKey:@"BaldurOskLayoutMode"]);
     _glassStyle = baldur_osk_normalize_glass_style((int)[ud integerForKey:@"BaldurGlassStyle"]);
@@ -3231,7 +3292,20 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     };
     _kbdView.onUserResized = ^(NSSize sz) {
         BaldurOskApp *s = weakSelf;
-        if (!s || s->_docked || s->_layoutMode == kBaldurOskLayoutPhone || s->_layoutMode == kBaldurOskLayoutSplit) return;
+        if (!s) return;
+        if (s->_layoutMode == kBaldurOskLayoutSplit) {
+            s->_splitW = sz.width;
+            s->_splitH = sz.height;
+            if (s->_kbdSplitLeftGlass && s->_kbdSplitRightGlass) {
+                double lx = 0, lw = 0, rx = 0, rw = 0;
+                baldur_osk_split_halves(sz.width, 6.0, &lx, &lw, &rx, &rw);
+                s->_kbdSplitLeftGlass.frame = NSMakeRect(lx, 0, lw, sz.height);
+                s->_kbdSplitRightGlass.frame = NSMakeRect(rx, 0, rw, sz.height);
+            }
+            [s savePrefs];
+            return;
+        }
+        if (s->_docked || s->_layoutMode == kBaldurOskLayoutPhone) return;
         s->_floatW = sz.width;
         s->_floatH = sz.height;
         [s savePrefs];

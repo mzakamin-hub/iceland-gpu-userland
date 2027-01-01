@@ -123,8 +123,8 @@ static inline void baldurConfigureGlassEffectView(NSView *v, CGFloat radius, Bal
     SEL setTintSel = NSSelectorFromString(@"setTintColor:");
     if ([v respondsToSelector:setTintSel]) {
         NSColor *tint = (style == kBaldurGlassClear)
-            ? [NSColor colorWithSRGBRed:0.78 green:0.86 blue:0.98 alpha:0.06]
-            : [NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.24 alpha:0.18];
+            ? [NSColor colorWithSRGBRed:0.92 green:0.96 blue:1.00 alpha:0.06]
+            : [NSColor colorWithSRGBRed:0.86 green:0.91 blue:0.98 alpha:0.14];
         ((void (*)(id, SEL, NSColor *))objc_msgSend)(v, setTintSel, tint);
     }
     v.wantsLayer = YES;
@@ -154,7 +154,7 @@ static inline NSView *baldurMakeGlassBackdropView(NSRect frame, CGFloat radius, 
     if (st == kBaldurGlassClear) {
         v.material = NSVisualEffectMaterialUnderWindowBackground;
     } else if (st == kBaldurGlassLiquid) {
-        v.material = NSVisualEffectMaterialPopover;
+        v.material = NSVisualEffectMaterialFullScreenUI;
     } else {
         v.material = NSVisualEffectMaterialHUDWindow;
     }
@@ -206,7 +206,7 @@ static inline void baldurApplyGlassStyleToContainer(NSView *container, CGFloat r
             NSVisualEffectView *ve = (NSVisualEffectView *)old;
             ve.material = (st == kBaldurGlassClear)
                 ? NSVisualEffectMaterialUnderWindowBackground
-                : ((st == kBaldurGlassLiquid) ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow);
+                : ((st == kBaldurGlassLiquid) ? NSVisualEffectMaterialFullScreenUI : NSVisualEffectMaterialHUDWindow);
             ve.state = active ? NSVisualEffectStateActive : NSVisualEffectStateInactive;
             ve.layer.cornerRadius = radius;
             ve.layer.cornerCurve = kCACornerCurveContinuous;
@@ -241,53 +241,60 @@ static inline void baldurDrawGlassCardEx(NSRect rect, CGFloat radius, BaldurGlas
 
     if (st == kBaldurGlassClear) {
         fill = active
-            ? [NSColor colorWithSRGBRed:0.14 green:0.22 blue:0.36 alpha:0.20]
-            : [NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.22 alpha:0.11];
-        sheenAlpha = 0.30;
-        rimAlpha = active ? 0.54 : 0.42;
-        rimWidth = 0.95;
+            ? [NSColor colorWithSRGBRed:0.14 green:0.24 blue:0.40 alpha:0.18]
+            : [NSColor colorWithSRGBRed:0.16 green:0.20 blue:0.28 alpha:0.10];
+        sheenAlpha = 0.36;
+        rimAlpha = active ? 0.60 : 0.52;
+        rimWidth = 1.0;
     } else if (st == kBaldurGlassLiquid) {
+        // Modern airy frosted glass (visionOS / macOS Tahoe inspired)
         fill = active
-            ? [NSColor colorWithSRGBRed:0.08 green:0.22 blue:0.42 alpha:0.34]
-            : [NSColor colorWithSRGBRed:0.10 green:0.13 blue:0.19 alpha:0.24];
-        sheenAlpha = 0.24;
-        rimAlpha = active ? 0.46 : 0.34;
-        rimWidth = 0.85;
+            ? [NSColor colorWithSRGBRed:0.10 green:0.26 blue:0.48 alpha:0.34]
+            : [NSColor colorWithSRGBRed:0.14 green:0.17 blue:0.23 alpha:0.22];
+        sheenAlpha = 0.38;
+        rimAlpha = active ? 0.62 : 0.50;
+        rimWidth = 0.95;
     } else {
         fill = active
-            ? [NSColor colorWithSRGBRed:0.08 green:0.16 blue:0.28 alpha:0.78]
-            : [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:0.72];
-        sheenAlpha = 0.14;
-        rimAlpha = active ? 0.32 : 0.22;
-        rimWidth = 0.80;
+            ? [NSColor colorWithSRGBRed:0.08 green:0.18 blue:0.32 alpha:0.74]
+            : [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:0.68];
+        sheenAlpha = 0.18;
+        rimAlpha = active ? 0.36 : 0.28;
+        rimWidth = 0.85;
     }
 
     [fill setFill];
     [path fill];
 
-    // Top meniscus specular sheen + soft bottom internal refraction glow
+    // Pearlescent frost veil + top specular meniscus + cool bottom bounce-light
     [NSGraphicsContext saveGraphicsState];
     [path addClip];
+    if (st == kBaldurGlassLiquid) {
+        NSGradient *frostVeil = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.22]
+                      endingColor:[NSColor colorWithSRGBRed:0.84 green:0.91 blue:1.0 alpha:0.08]];
+        [frostVeil drawInRect:inset angle:90.0];
+    }
     NSGradient *topSheen = [[NSGradient alloc]
         initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:sheenAlpha]
                   endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
-    [topSheen drawInRect:NSMakeRect(inset.origin.x, inset.origin.y, inset.size.width, MIN(34.0, inset.size.height * 0.46))
+    [topSheen drawInRect:NSMakeRect(inset.origin.x, inset.origin.y, inset.size.width, MIN(38.0, inset.size.height * 0.44))
                    angle:90.0];
     if (st != kBaldurGlassDark) {
         NSGradient *botGlow = [[NSGradient alloc]
             initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.0]
-                      endingColor:[NSColor colorWithSRGBRed:0.72 green:0.86 blue:1.0 alpha:(st == kBaldurGlassClear ? 0.13 : 0.08)]];
-        CGFloat bh = MIN(18.0, inset.size.height * 0.26);
+                      endingColor:[NSColor colorWithSRGBRed:0.76 green:0.88 blue:1.0 alpha:(st == kBaldurGlassClear ? 0.15 : 0.14)]];
+        CGFloat bh = MIN(24.0, inset.size.height * 0.30);
         [botGlow drawInRect:NSMakeRect(inset.origin.x, NSMaxY(inset) - bh, inset.size.width, bh) angle:90.0];
     }
     [NSGraphicsContext restoreGraphicsState];
 
-    // Subtle inner dark depth stroke (gives thick glass edge refraction)
+    // Soft inner luminous depth rim (thick frosted glass bevel)
     if (st != kBaldurGlassDark && inset.size.width > 6.0 && inset.size.height > 6.0) {
-        NSBezierPath *innerRim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(inset, 1.0, 1.0)
-                                                                 xRadius:MAX(1.0, radius - 1.0)
-                                                                 yRadius:MAX(1.0, radius - 1.0)];
-        [[NSColor colorWithWhite:0.0 alpha:0.12] setStroke];
+        NSBezierPath *innerRim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(inset, 1.1, 1.1)
+                                                                 xRadius:MAX(1.0, radius - 1.1)
+                                                                 yRadius:MAX(1.0, radius - 1.1)];
+        [[NSColor colorWithWhite:1.0 alpha:0.12] setStroke];
         innerRim.lineWidth = 0.6;
         [innerRim stroke];
     }
@@ -319,71 +326,83 @@ static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tint
     [path stroke];
 }
 
-// Draw a Liquid Glass keycap (keyStyle: 0=Std, 1=Func, 2=Accent, 3=TopBar, 4=Space)
+// Draw a modern frosted Liquid Glass keycap (keyStyle: 0=Std, 1=Func, 2=Accent, 3=TopBar, 4=Space, 5=TopAction)
 static inline void baldurDrawLiquidKeycap(NSRect kr, CGFloat corner, BaldurGlassStyle style,
                                           int keyStyle, BOOL active, BOOL pressed) {
     BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)style);
     NSColor *fill = nil;
     NSColor *stroke = nil;
-    CGFloat sheenAlpha = (st == kBaldurGlassClear) ? 0.34 : ((st == kBaldurGlassLiquid) ? 0.24 : 0.14);
+    CGFloat sheenAlpha = (st == kBaldurGlassClear) ? 0.36 : ((st == kBaldurGlassLiquid) ? 0.30 : 0.18);
 
     if (keyStyle == 2) {
         fill = pressed
-            ? [NSColor colorWithSRGBRed:0.28 green:0.68 blue:1.00 alpha:0.96]
-            : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.78 : 0.88)];
-        stroke = [NSColor colorWithWhite:1.0 alpha:0.42];
+            ? [NSColor colorWithSRGBRed:0.30 green:0.70 blue:1.00 alpha:0.95]
+            : [NSColor colorWithSRGBRed:0.10 green:0.56 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.78 : 0.84)];
+        stroke = [NSColor colorWithWhite:1.0 alpha:0.48];
     } else if (active) {
-        fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.68 : 0.78)];
-        stroke = [NSColor colorWithWhite:1.0 alpha:0.46];
+        fill = [NSColor colorWithSRGBRed:0.10 green:0.56 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.70 : 0.84)];
+        stroke = [NSColor colorWithWhite:1.0 alpha:0.52];
+    } else if (keyStyle == 5) {
+        // Frosted top-bar quick action chip (Undo/Cut/Copy/Paste/Select All)
+        if (st == kBaldurGlassClear) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.48] : [NSColor colorWithSRGBRed:0.68 green:0.84 blue:1.0 alpha:0.16];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.36];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.52] : [NSColor colorWithSRGBRed:0.68 green:0.84 blue:1.0 alpha:0.20];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.34];
+        } else {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.38] : [NSColor colorWithSRGBRed:0.36 green:0.52 blue:0.74 alpha:0.28];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+        }
     } else if (keyStyle == 3) {
         if (st == kBaldurGlassClear) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.40] : [NSColor colorWithWhite:1.0 alpha:0.12];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.26];
-        } else if (st == kBaldurGlassLiquid) {
             fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithWhite:1.0 alpha:0.14];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.30];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.46] : [NSColor colorWithWhite:1.0 alpha:0.18];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.30];
         } else {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.34] : [NSColor colorWithWhite:1.0 alpha:0.10];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.34] : [NSColor colorWithWhite:1.0 alpha:0.12];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
         }
     } else if (keyStyle == 1) {
         if (st == kBaldurGlassClear) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.14 alpha:0.22];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.44] : [NSColor colorWithSRGBRed:0.10 green:0.13 blue:0.19 alpha:0.20];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.30];
         } else if (st == kBaldurGlassLiquid) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.40] : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.14 alpha:0.32];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.44] : [NSColor colorWithSRGBRed:0.10 green:0.13 blue:0.19 alpha:0.28];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
         } else {
             fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.34] : [NSColor colorWithWhite:0.08 alpha:0.32];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.14];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
         }
     } else if (keyStyle == 4) {
         if (st == kBaldurGlassClear) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.46] : [NSColor colorWithWhite:1.0 alpha:0.18];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.34];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.48] : [NSColor colorWithWhite:1.0 alpha:0.22];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.38];
         } else if (st == kBaldurGlassLiquid) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.44] : [NSColor colorWithWhite:1.0 alpha:0.20];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.26];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.50] : [NSColor colorWithWhite:1.0 alpha:0.26];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.36];
         } else {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.36] : [NSColor colorWithWhite:1.0 alpha:0.16];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.36] : [NSColor colorWithWhite:1.0 alpha:0.18];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.20];
         }
     } else {
         if (st == kBaldurGlassClear) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.52] : [NSColor colorWithWhite:1.0 alpha:0.21];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.36];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.56] : [NSColor colorWithWhite:1.0 alpha:0.24];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.40];
         } else if (st == kBaldurGlassLiquid) {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.48] : [NSColor colorWithWhite:1.0 alpha:0.24];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.56] : [NSColor colorWithWhite:1.0 alpha:0.30];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.36];
         } else {
-            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithWhite:1.0 alpha:0.20];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithWhite:1.0 alpha:0.22];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
         }
     }
 
-    NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.0, kr.size.width, kr.size.height)
+    NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.1, kr.size.width, kr.size.height)
                                                             xRadius:corner yRadius:corner];
-    [[NSColor colorWithWhite:0.0 alpha:(st == kBaldurGlassClear ? 0.18 : 0.28)] setFill];
+    [[NSColor colorWithWhite:0.0 alpha:(st == kBaldurGlassDark ? 0.28 : 0.14)] setFill];
     [shadowP fill];
 
     NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:kr xRadius:corner yRadius:corner];
@@ -408,9 +427,9 @@ static inline void baldurDrawLiquidKeycap(NSRect kr, CGFloat corner, BaldurGlass
 static inline NSShadow *baldurGlassTextShadow(BaldurGlassStyle style) {
     if (style == kBaldurGlassDark) return nil;
     NSShadow *sh = [[NSShadow alloc] init];
-    sh.shadowOffset = NSMakeSize(0.0, -0.8);
-    sh.shadowBlurRadius = (style == kBaldurGlassClear) ? 2.4 : 1.5;
-    sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:(style == kBaldurGlassClear ? 0.65 : 0.40)];
+    sh.shadowOffset = NSMakeSize(0.0, -0.7);
+    sh.shadowBlurRadius = (style == kBaldurGlassClear) ? 2.4 : 2.0;
+    sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:(style == kBaldurGlassClear ? 0.68 : 0.48)];
     return sh;
 }
 
