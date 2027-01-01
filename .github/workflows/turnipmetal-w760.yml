@@ -48,7 +48,12 @@ jobs:
       - name: Install Meson, Ninja, CMake, llvm@21, python deps
         run: |
           set -euo pipefail
-          brew install meson ninja cmake glslang llvm@21 || true
+          brew install meson ninja cmake glslang bison flex llvm@21 || true
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+          which bison flex glslangValidator meson ninja cmake
+          bison --version | head -n 1
           python3 -m pip install --break-system-packages -q mako pyyaml packaging || python3 -m pip install -q mako pyyaml packaging
 
       - name: Fetch TurnipMetal v1.2.0 and apply 1-line A840 chipID patch (0x44050a31)
