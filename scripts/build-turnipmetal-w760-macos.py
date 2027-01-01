@@ -61,11 +61,12 @@ class Symbols:
         return (var or '') in self.by_fn.get(fn, set())
 
 class MesaBuild:
-    def __init__(self, tree: Path, directory: Path, options, cross_file=None):
+    def __init__(self, tree: Path, directory: Path, options, cross_file=None, native_file=None):
         self.tree, self.directory = tree, directory
         if directory.exists():
             shutil.rmtree(directory)
         run('meson', 'setup', '--wrap-mode=nodownload', directory, tree,
+            *(['--native-file', native_file] if native_file else []),
             *(['--cross-file', cross_file] if cross_file else []), *('-D' + o for o in [*OPTIONS, *options]))
         run('ninja', '-C', directory, '-j' + JOBS, LIBRARY)
         self.commands = {}
@@ -165,7 +166,9 @@ def main():
     broot, tree = OUT / 'backend', OUT / 'backend/mesa'
     prepare_mesa(tree)
     rel, nok = ['buildtype=release', 'b_ndebug=true'], 'freedreno-kmds=wsl'
-    host = MesaBuild(tree, broot / 'build-host-compiler', [nok, 'buildtype=debugoptimized'])
+    native = broot / 'host-native.ini'
+    native.write_text("[binaries]\npkg-config = '/usr/bin/false'\ncmake = '/usr/bin/false'\ncmake = '/usr/bin/false'\n")
+    host = MesaBuild(tree, broot / 'build-host-compiler', [nok, 'buildtype=debugoptimized'], native_file=native)
     host_lib = host.archive(broot / 'host-compiler/libturnip.a', False)
     bs_obj, bs_bin, bs_hdr = broot / 'builtin-shaders.o', broot / 'builtin-shaders', broot / 'builtin_shaders.h'
     host.compile(tree / 'src/freedreno/vulkan/darwin/backend/builtin_shaders.cc', 'tu_shader.cc', bs_obj, '-std=c++20')
