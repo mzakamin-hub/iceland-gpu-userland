@@ -265,6 +265,78 @@ static void testControlCenterScrollAndPan(void) {
     assert(fabs((thumbBotY + thumbBotH) - 480.0) < 1e-6);
 }
 
+
+static void testLayoutsGlassAndTrackpad(void) {
+    // Enum normalization & cycling
+    assert(baldur_osk_normalize_layout(-1) == kBaldurOskLayoutTablet);
+    assert(baldur_osk_normalize_layout(99) == kBaldurOskLayoutTablet);
+    assert(baldur_osk_normalize_layout(1) == kBaldurOskLayoutFullQwerty);
+    assert(baldur_osk_next_layout(kBaldurOskLayoutTablet) == kBaldurOskLayoutFullQwerty);
+    assert(baldur_osk_next_layout(kBaldurOskLayoutFullQwerty) == kBaldurOskLayoutPhone);
+    assert(baldur_osk_next_layout(kBaldurOskLayoutPhone) == kBaldurOskLayoutSplit);
+    assert(baldur_osk_next_layout(kBaldurOskLayoutSplit) == kBaldurOskLayoutTablet);
+    assert(baldur_osk_normalize_glass_style(5) == kBaldurGlassLiquid);
+    assert(baldur_osk_next_glass_style(kBaldurGlassLiquid) == kBaldurGlassClear);
+    assert(baldur_osk_next_glass_style(kBaldurGlassClear) == kBaldurGlassDark);
+    assert(baldur_osk_next_glass_style(kBaldurGlassDark) == kBaldurGlassLiquid);
+    assert(baldur_osk_next_phone_snap(kBaldurPhoneSnapCenter) == kBaldurPhoneSnapLeft);
+    assert(baldur_osk_next_phone_snap(kBaldurPhoneSnapLeft) == kBaldurPhoneSnapRight);
+    assert(baldur_osk_next_phone_snap(kBaldurPhoneSnapRight) == kBaldurPhoneSnapCenter);
+    assert(strcmp(baldur_osk_layout_name(kBaldurOskLayoutFullQwerty), "Full") == 0);
+    assert(strcmp(baldur_osk_layout_name(kBaldurOskLayoutSplit), "Split") == 0);
+    assert(strcmp(baldur_osk_glass_style_name(kBaldurGlassClear), "Clear") == 0);
+
+    // Panel frames on OnePlus Pad 4 landscape (1696x1200 HiDPI)
+    double x, y, w, h;
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutFullQwerty, true, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(fabs(w - 1672.0) < 1e-6 && h >= 300.0 && h <= 440.0);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutFullQwerty, false, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(w >= 760.0 && w <= 1120.0 && h >= 320.0 && h <= 380.0);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutTablet, true, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(fabs(w - 1672.0) < 1e-6 && h >= 250.0 && h <= 360.0);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutPhone, false, kBaldurPhoneSnapLeft,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(w >= 320.0 && w <= 420.0 && fabs(x - 16.0) < 1e-6);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutPhone, false, kBaldurPhoneSnapRight,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(fabs((x + w) - (1696.0 - 16.0)) < 1e-6);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutPhone, false, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(fabs((x + w * 0.5) - 848.0) < 1e-6);
+
+    baldur_osk_compute_panel_frame(kBaldurOskLayoutSplit, true, kBaldurPhoneSnapCenter,
+                                   0, 0, 1696, 1200, 0, 0, &x, &y, &w, &h);
+    assert(w <= 1180.0 && h >= 265.0 && h <= 310.0);
+
+    // Split halves symmetry and click-through center gap
+    double lx, lw, rx, rw;
+    baldur_osk_split_halves(w, 10.0, &lx, &lw, &rx, &rw);
+    assert(fabs(lw - rw) < 1e-6);
+    assert(rx - (lx + lw) >= 120.0);
+    assert(baldur_osk_point_in_split_gap(w * 0.5, lx, lw, rx));
+    assert(!baldur_osk_point_in_split_gap(lx + 10.0, lx, lw, rx));
+    assert(!baldur_osk_point_in_split_gap(rx + 10.0, lx, lw, rx));
+
+    // Trackpad acceleration & clamping
+    double ox, oy;
+    baldur_trackpad_apply_delta(100.0, 200.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1695.0, 1199.0, &ox, &oy);
+    assert(ox > 100.0 && ox < 101.0 && fabs(oy - 200.0) < 1e-6); // precision slow move
+    baldur_trackpad_apply_delta(100.0, 200.0, 20.0, 0.0, 1.0, 0.0, 0.0, 1695.0, 1199.0, &ox, &oy);
+    assert(ox > 130.0); // accelerated fast swipe
+    baldur_trackpad_apply_delta(1690.0, 1195.0, 50.0, 50.0, 2.0, 0.0, 0.0, 1695.0, 1199.0, &ox, &oy);
+    assert(fabs(ox - 1695.0) < 1e-6 && fabs(oy - 1199.0) < 1e-6);
+    baldur_trackpad_apply_delta(5.0, 5.0, -50.0, -50.0, 2.0, 0.0, 0.0, 1695.0, 1199.0, &ox, &oy);
+    assert(fabs(ox - 0.0) < 1e-6 && fabs(oy - 0.0) < 1e-6);
+}
+
 int main(void) {
     testPhysicalKeyboardClassifier();
     testDynamicVolumeKeys();
@@ -272,6 +344,7 @@ int main(void) {
     testCryptoAndLockout();
     testDisplayModeSelectionPreservesRefreshRate();
     testControlCenterScrollAndPan();
+    testLayoutsGlassAndTrackpad();
     printf("baldur_osk_core_test: all checks passed\n");
     return 0;
 }

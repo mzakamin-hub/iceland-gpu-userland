@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// BaldurGlassCommon.h: Shared Liquid Glass drawing primitives, SF Symbol helpers,
-// non-activating / keyable glass panels, and refresh-preserving HiDPI display helpers.
+// BaldurGlassCommon.h: Shared Liquid Glass drawing primitives (macOS 26/27 NSGlassEffectView
+// with NSVisualEffectView fallback), SF Symbol helpers, non-activating / keyable glass panels,
+// and refresh-preserving HiDPI display helpers.
 #pragma once
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <stdarg.h>
@@ -14,6 +16,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include "BaldurOskCore.h"
+
+static NSString *const kBaldurGlassBackdropID = @"baldur.glass.backdrop";
 
 // Assistive-tech high window level (1500) so OSK floats cleanly above SecurityAgent password sheets & Spotlight
 static inline NSWindowLevel baldurOskBaseWindowLevel(void) {
@@ -70,6 +74,12 @@ static inline NSColor *baldurAccentBlue(void) {
     return [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:1.0];
 }
 
+// Convert AppKit bottom-left screen rect to Quartz top-left screen rect
+static inline CGRect baldurQuartzRectFromAppKit(NSRect r) {
+    NSRect primary = NSScreen.screens.count ? NSScreen.screens[0].frame : NSMakeRect(0, 0, 1696, 1200);
+    return CGRectMake(r.origin.x, NSMaxY(primary) - NSMaxY(r), r.size.width, r.size.height);
+}
+
 // Native SF Symbol helper with crisp tinting
 static inline NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontWeight weight, NSColor *tint) {
     if (!name.length) return nil;
@@ -89,7 +99,206 @@ static inline NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontW
     return tinted;
 }
 
-// Draw a Liquid Glass rounded surface (dark translucent tint + top specular sheen + crisp white rim)
+// Check if native macOS 26/27 NSGlassEffectView is available at runtime
+static inline Class baldurNativeGlassClass(void) {
+    static Class cls = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cls = NSClassFromString(@"NSGlassEffectView");
+    });
+    return cls;
+}
+
+static inline void baldurConfigureGlassEffectView(NSView *v, CGFloat radius, BaldurGlassStyle style) {
+    if (!v) return;
+    SEL setRadiusSel = NSSelectorFromString(@"setCornerRadius:");
+    if ([v respondsToSelector:setRadiusSel]) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(v, setRadiusSel, radius);
+    }
+    SEL setStyleSel = NSSelectorFromString(@"setStyle:");
+    if ([v respondsToSelector:setStyleSel]) {
+        NSInteger nsStyle = (style == kBaldurGlassClear) ? 1 : 0; // 0=Regular, 1=Clear
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(v, setStyleSel, nsStyle);
+    }
+    SEL setTintSel = NSSelectorFromString(@"setTintColor:");
+    if ([v respondsToSelector:setTintSel]) {
+        NSColor *tint = (style == kBaldurGlassClear)
+            ? [NSColor colorWithSRGBRed:0.78 green:0.86 blue:0.98 alpha:0.06]
+            : [NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.24 alpha:0.18];
+        ((void (*)(id, SEL, NSColor *))objc_msgSend)(v, setTintSel, tint);
+    }
+    v.wantsLayer = YES;
+    v.layer.cornerRadius = radius;
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.layer.masksToBounds = YES;
+}
+
+// Create a Liquid Glass backdrop view using native NSGlassEffectView (macOS 26/27) when
+// available for Liquid/Clear styles, falling back gracefully to NSVisualEffectView.
+static inline NSView *baldurMakeGlassBackdropView(NSRect frame, CGFloat radius, BaldurGlassStyle style) {
+    BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)style);
+    Class glassCls = (st != kBaldurGlassDark) ? baldurNativeGlassClass() : Nil;
+    if (glassCls != Nil) {
+        NSView *gv = [[glassCls alloc] initWithFrame:frame];
+        if (gv) {
+            gv.identifier = kBaldurGlassBackdropID;
+            gv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            baldurConfigureGlassEffectView(gv, radius, st);
+            return gv;
+        }
+    }
+
+    NSVisualEffectView *v = [[NSVisualEffectView alloc] initWithFrame:frame];
+    v.identifier = kBaldurGlassBackdropID;
+    v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    if (st == kBaldurGlassClear) {
+        v.material = NSVisualEffectMaterialUnderWindowBackground;
+    } else if (st == kBaldurGlassLiquid) {
+        v.material = NSVisualEffectMaterialPopover;
+    } else {
+        v.material = NSVisualEffectMaterialHUDWindow;
+    }
+    v.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    v.state = NSVisualEffectStateInactive; // Active ONLY while visible -> 0% idle CPU
+    v.wantsLayer = YES;
+    v.layer.cornerRadius = radius;
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+    v.layer.masksToBounds = YES;
+    return v;
+}
+
+// Safely toggle active state on an NSVisualEffectView or container holding a backdrop view.
+static inline void baldurSetGlassActive(NSView *view, BOOL active) {
+    if (!view) return;
+    if ([view isKindOfClass:[NSVisualEffectView class]]) {
+        ((NSVisualEffectView *)view).state = active ? NSVisualEffectStateActive : NSVisualEffectStateInactive;
+        return;
+    }
+    for (NSView *sub in view.subviews) {
+        if ([sub.identifier isEqualToString:kBaldurGlassBackdropID]) {
+            if ([sub isKindOfClass:[NSVisualEffectView class]]) {
+                ((NSVisualEffectView *)sub).state = active ? NSVisualEffectStateActive : NSVisualEffectStateInactive;
+            }
+        }
+    }
+}
+
+// Find the backdrop subview inside a container created by baldurMakeGlassPanelEx.
+static inline NSView *baldurFindGlassBackdrop(NSView *container) {
+    if (!container) return nil;
+    for (NSView *sub in container.subviews) {
+        if ([sub.identifier isEqualToString:kBaldurGlassBackdropID]) return sub;
+    }
+    return nil;
+}
+
+// Switch a live container's Liquid Glass style without disturbing foreground subviews.
+static inline void baldurApplyGlassStyleToContainer(NSView *container, CGFloat radius, BaldurGlassStyle style, BOOL active) {
+    if (!container) return;
+    BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)style);
+    NSView *old = baldurFindGlassBackdrop(container);
+    Class wantCls = (st != kBaldurGlassDark && baldurNativeGlassClass() != Nil)
+        ? baldurNativeGlassClass()
+        : [NSVisualEffectView class];
+
+    if (old && [old isKindOfClass:wantCls]) {
+        if ([old isKindOfClass:[NSVisualEffectView class]]) {
+            NSVisualEffectView *ve = (NSVisualEffectView *)old;
+            ve.material = (st == kBaldurGlassClear)
+                ? NSVisualEffectMaterialUnderWindowBackground
+                : ((st == kBaldurGlassLiquid) ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow);
+            ve.state = active ? NSVisualEffectStateActive : NSVisualEffectStateInactive;
+            ve.layer.cornerRadius = radius;
+            ve.layer.cornerCurve = kCACornerCurveContinuous;
+        } else {
+            baldurConfigureGlassEffectView(old, radius, st);
+        }
+        return;
+    }
+
+    NSView *replacement = baldurMakeGlassBackdropView(container.bounds, radius, st);
+    baldurSetGlassActive(replacement, active);
+    if (old) {
+        [container addSubview:replacement positioned:NSWindowBelow relativeTo:old];
+        [old removeFromSuperview];
+    } else if (container.subviews.count > 0) {
+        [container addSubview:replacement positioned:NSWindowBelow relativeTo:container.subviews.firstObject];
+    } else {
+        [container addSubview:replacement];
+    }
+}
+
+// Enhanced Liquid Glass rounded card with multi-layer refractive sheen & specular rim.
+static inline void baldurDrawGlassCardEx(NSRect rect, CGFloat radius, BaldurGlassStyle style, BOOL active) {
+    BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)style);
+    NSRect inset = NSInsetRect(rect, 0.5, 0.5);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:radius yRadius:radius];
+
+    NSColor *fill = nil;
+    CGFloat sheenAlpha = 0.22;
+    CGFloat rimAlpha = 0.34;
+    CGFloat rimWidth = 0.85;
+
+    if (st == kBaldurGlassClear) {
+        fill = active
+            ? [NSColor colorWithSRGBRed:0.14 green:0.22 blue:0.36 alpha:0.20]
+            : [NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.22 alpha:0.11];
+        sheenAlpha = 0.30;
+        rimAlpha = active ? 0.54 : 0.42;
+        rimWidth = 0.95;
+    } else if (st == kBaldurGlassLiquid) {
+        fill = active
+            ? [NSColor colorWithSRGBRed:0.08 green:0.22 blue:0.42 alpha:0.34]
+            : [NSColor colorWithSRGBRed:0.10 green:0.13 blue:0.19 alpha:0.24];
+        sheenAlpha = 0.24;
+        rimAlpha = active ? 0.46 : 0.34;
+        rimWidth = 0.85;
+    } else {
+        fill = active
+            ? [NSColor colorWithSRGBRed:0.08 green:0.16 blue:0.28 alpha:0.78]
+            : [NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:0.72];
+        sheenAlpha = 0.14;
+        rimAlpha = active ? 0.32 : 0.22;
+        rimWidth = 0.80;
+    }
+
+    [fill setFill];
+    [path fill];
+
+    // Top meniscus specular sheen + soft bottom internal refraction glow
+    [NSGraphicsContext saveGraphicsState];
+    [path addClip];
+    NSGradient *topSheen = [[NSGradient alloc]
+        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:sheenAlpha]
+                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
+    [topSheen drawInRect:NSMakeRect(inset.origin.x, inset.origin.y, inset.size.width, MIN(34.0, inset.size.height * 0.46))
+                   angle:90.0];
+    if (st != kBaldurGlassDark) {
+        NSGradient *botGlow = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.0]
+                      endingColor:[NSColor colorWithSRGBRed:0.72 green:0.86 blue:1.0 alpha:(st == kBaldurGlassClear ? 0.13 : 0.08)]];
+        CGFloat bh = MIN(18.0, inset.size.height * 0.26);
+        [botGlow drawInRect:NSMakeRect(inset.origin.x, NSMaxY(inset) - bh, inset.size.width, bh) angle:90.0];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+
+    // Subtle inner dark depth stroke (gives thick glass edge refraction)
+    if (st != kBaldurGlassDark && inset.size.width > 6.0 && inset.size.height > 6.0) {
+        NSBezierPath *innerRim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(inset, 1.0, 1.0)
+                                                                 xRadius:MAX(1.0, radius - 1.0)
+                                                                 yRadius:MAX(1.0, radius - 1.0)];
+        [[NSColor colorWithWhite:0.0 alpha:0.12] setStroke];
+        innerRim.lineWidth = 0.6;
+        [innerRim stroke];
+    }
+
+    // Crisp luminous outer rim
+    [[NSColor colorWithWhite:1.0 alpha:rimAlpha] setStroke];
+    path.lineWidth = rimWidth;
+    [path stroke];
+}
+
+// Legacy wrapper (used by BaldurLockScreen.h and existing callers)
 static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tintAlpha, CGFloat borderAlpha) {
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 0.5, 0.5)
                                                          xRadius:radius yRadius:radius];
@@ -99,7 +308,7 @@ static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tint
     [NSGraphicsContext saveGraphicsState];
     [path addClip];
     NSGradient *sheen = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.13]
+        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.16]
                   endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
     [sheen drawInRect:NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, MIN(28.0, rect.size.height * 0.48))
                 angle:90.0];
@@ -108,6 +317,101 @@ static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tint
     [[NSColor colorWithWhite:1.0 alpha:borderAlpha] setStroke];
     path.lineWidth = 0.85;
     [path stroke];
+}
+
+// Draw a Liquid Glass keycap (keyStyle: 0=Std, 1=Func, 2=Accent, 3=TopBar, 4=Space)
+static inline void baldurDrawLiquidKeycap(NSRect kr, CGFloat corner, BaldurGlassStyle style,
+                                          int keyStyle, BOOL active, BOOL pressed) {
+    BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)style);
+    NSColor *fill = nil;
+    NSColor *stroke = nil;
+    CGFloat sheenAlpha = (st == kBaldurGlassClear) ? 0.34 : ((st == kBaldurGlassLiquid) ? 0.24 : 0.14);
+
+    if (keyStyle == 2) {
+        fill = pressed
+            ? [NSColor colorWithSRGBRed:0.28 green:0.68 blue:1.00 alpha:0.96]
+            : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.78 : 0.88)];
+        stroke = [NSColor colorWithWhite:1.0 alpha:0.42];
+    } else if (active) {
+        fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:(st == kBaldurGlassClear ? 0.68 : 0.78)];
+        stroke = [NSColor colorWithWhite:1.0 alpha:0.46];
+    } else if (keyStyle == 3) {
+        if (st == kBaldurGlassClear) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.40] : [NSColor colorWithWhite:1.0 alpha:0.12];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.26];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithWhite:1.0 alpha:0.14];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+        } else {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.34] : [NSColor colorWithWhite:1.0 alpha:0.10];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
+        }
+    } else if (keyStyle == 1) {
+        if (st == kBaldurGlassClear) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.14 alpha:0.22];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.40] : [NSColor colorWithSRGBRed:0.06 green:0.09 blue:0.14 alpha:0.32];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+        } else {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.34] : [NSColor colorWithWhite:0.08 alpha:0.32];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.14];
+        }
+    } else if (keyStyle == 4) {
+        if (st == kBaldurGlassClear) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.46] : [NSColor colorWithWhite:1.0 alpha:0.18];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.34];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.44] : [NSColor colorWithWhite:1.0 alpha:0.20];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.26];
+        } else {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.36] : [NSColor colorWithWhite:1.0 alpha:0.16];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
+        }
+    } else {
+        if (st == kBaldurGlassClear) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.52] : [NSColor colorWithWhite:1.0 alpha:0.21];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.36];
+        } else if (st == kBaldurGlassLiquid) {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.48] : [NSColor colorWithWhite:1.0 alpha:0.24];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+        } else {
+            fill = pressed ? [NSColor colorWithWhite:1.0 alpha:0.42] : [NSColor colorWithWhite:1.0 alpha:0.20];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
+        }
+    }
+
+    NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.0, kr.size.width, kr.size.height)
+                                                            xRadius:corner yRadius:corner];
+    [[NSColor colorWithWhite:0.0 alpha:(st == kBaldurGlassClear ? 0.18 : 0.28)] setFill];
+    [shadowP fill];
+
+    NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:kr xRadius:corner yRadius:corner];
+    [fill setFill];
+    [kp fill];
+
+    [NSGraphicsContext saveGraphicsState];
+    [kp addClip];
+    NSGradient *sheen = [[NSGradient alloc]
+        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:(pressed ? sheenAlpha + 0.16 : sheenAlpha)]
+                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
+    [sheen drawInRect:NSMakeRect(kr.origin.x, kr.origin.y, kr.size.width, MIN(16.0, kr.size.height * 0.45))
+                angle:90.0];
+    [NSGraphicsContext restoreGraphicsState];
+
+    [stroke setStroke];
+    kp.lineWidth = pressed ? 1.0 : 0.65;
+    [kp stroke];
+}
+
+// Subtle text shadow for crisp legibility over Clear/Liquid glass
+static inline NSShadow *baldurGlassTextShadow(BaldurGlassStyle style) {
+    if (style == kBaldurGlassDark) return nil;
+    NSShadow *sh = [[NSShadow alloc] init];
+    sh.shadowOffset = NSMakeSize(0.0, -0.8);
+    sh.shadowBlurRadius = (style == kBaldurGlassClear) ? 2.4 : 1.5;
+    sh.shadowColor = [NSColor colorWithWhite:0.0 alpha:(style == kBaldurGlassClear ? 0.65 : 0.40)];
+    return sh;
 }
 
 // Strictly Non-Activating Panel (NEVER steals key focus from password sheets / text fields!)
@@ -138,7 +442,45 @@ static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tint
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-// Create a Liquid Glass NSPanel with behind-window blur (set state = Inactive when ordered out!)
+// Modern Liquid Glass panel factory supporting NSGlassEffectView + NSVisualEffectView fallback
+static inline NSPanel *baldurMakeGlassPanelEx(NSRect frame, CGFloat radius, BOOL keyable,
+                                              BaldurGlassStyle style, NSView **containerOut) {
+    Class cls = keyable ? [BaldurKeyableGlassPanel class] : [BaldurNonActivatingPanel class];
+    NSWindowStyleMask mask = NSWindowStyleMaskBorderless | (keyable ? 0 : NSWindowStyleMaskNonactivatingPanel);
+    NSPanel *p = [[cls alloc] initWithContentRect:frame
+                                        styleMask:mask
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    p.floatingPanel = YES;
+    p.becomesKeyOnlyIfNeeded = !keyable;
+    p.hidesOnDeactivate = NO;
+    p.movableByWindowBackground = NO;
+    p.opaque = NO;
+    p.backgroundColor = [NSColor clearColor];
+    p.hasShadow = YES;
+    p.canBecomeVisibleWithoutLogin = YES;
+    p.level = baldurOskBaseWindowLevel();
+    p.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    p.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                         | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = [NSColor clearColor].CGColor;
+    root.layer.cornerRadius = radius;
+    root.layer.cornerCurve = kCACornerCurveContinuous;
+    root.layer.masksToBounds = YES;
+
+    NSView *backdrop = baldurMakeGlassBackdropView(root.bounds, radius, style);
+    [root addSubview:backdrop];
+
+    p.contentView = root;
+    if (containerOut) *containerOut = root;
+    return p;
+}
+
+// Legacy panel factory (kept for BaldurLockScreen.h compatibility)
 static inline NSPanel *baldurMakeGlassPanel(NSRect frame, CGFloat radius, BOOL keyable, NSVisualEffectView **glassOut) {
     Class cls = keyable ? [BaldurKeyableGlassPanel class] : [BaldurNonActivatingPanel class];
     NSWindowStyleMask mask = NSWindowStyleMaskBorderless | (keyable ? 0 : NSWindowStyleMaskNonactivatingPanel);
@@ -223,7 +565,7 @@ static inline NSArray<NSNumber *> *baldurSupportedRefreshRates(void) {
 }
 
 static inline BOOL baldurApplyDisplayScaleAndRate(int pct, double preferredHz) {
-    if (pct < 100 || pct > 250) return NO;
+    if (pct < 100 || pct > 300) return NO;
     CGDirectDisplayID d = baldurBuiltinDisplay();
     if (!d) return NO;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);

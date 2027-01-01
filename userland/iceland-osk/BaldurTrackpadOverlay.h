@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// BaldurTrackpadOverlay.h: Optional Liquid Glass Virtual Trackpad panel for baldur-osk.
-// Zero idle CPU when in Direct Touch mode (panel is NOT instantiated until Virtual Trackpad
-// mode is explicitly enabled from the Liquid Glass Control Center, and is torn down on exit).
+// BaldurTrackpadOverlay.h: Liquid Glass Virtual Trackpad panel for baldur-osk.
+// Supports Direct Touch (NSTouch), NT36536 digitizer mouse events, and MTP 2-finger scrollWheel
+// with a decoupled virtual cursor so touchscreen taps never yank the pointer back onto the pad.
+// Zero idle CPU when in Direct Touch mode (panel is destroyed on exit).
 #pragma once
 
 #import "BaldurGlassCommon.h"
@@ -20,9 +21,12 @@
 @property (nonatomic, assign) BOOL tapToClick;
 @property (nonatomic, assign) BOOL twoFingerRightClick;
 @property (nonatomic, assign) BOOL tapDrag;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @property (nonatomic, copy) void (^onCloseRequested)(void);
+@property (nonatomic, copy) void (^onUserResized)(NSSize newSize);
 - (void)handlePadTouches:(NSEvent *)event phase:(NSTouchPhase)phase;
 - (BOOL)hasActiveTouches;
+- (void)refreshAccessibilityStatus;
 @end
 
 @implementation BaldurTrackpadTouchGR
@@ -58,12 +62,31 @@
     NSMutableDictionary<id, NSValue *> *_touchMap;
     NSRect _headerRect;
     NSRect _closeBtnRect;
+    NSRect _axWarnRect;
+    NSRect _padRect;
     NSRect _leftBtnRect;
+    NSRect _dragBtnRect;
     NSRect _rightBtnRect;
+    NSRect _resizeGripRect;
+
     BOOL _draggingWin;
+    BOOL _resizingWin;
     NSPoint _winDragStartScreen;
     NSRect _winDragStartFrame;
 
+    // Decoupled virtual cursor in Quartz display coordinates (top-left origin)
+    CGPoint _virtualCursor;
+    BOOL _hasVirtualCursor;
+    BOOL _axTrusted;
+    BOOL _dragLock;
+    BOOL _suppressSelfEvents;
+
+    // Active finger visual indicator
+    BOOL _fingerDown;
+    NSPoint _fingerViewPt;
+    int _activeButtonFlash; // 0=none, 1=left, 2=drag, 3=right
+
+    // Touch gesture state
     int _maxTouchCount;
     BOOL _moved;
     BOOL _draggingLeftBtn;
@@ -72,6 +95,14 @@
     NSPoint _gestureStartCentroid;
     NSPoint _lastCentroid;
     NSTimeInterval _lastDirectTouchTime;
+
+    // Mouse-fallback gesture state (for NT36536 digitizer mouse events)
+    BOOL _mousePadActive;
+    BOOL _mouseMoved;
+    BOOL _mouseDraggingLeft;
+    NSTimeInterval _mouseStartTime;
+    NSPoint _mouseStartPt;
+    NSPoint _mouseLastPt;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -84,6 +115,8 @@
         _tapToClick = YES;
         _twoFingerRightClick = YES;
         _tapDrag = YES;
+        _glassStyle = kBaldurGlassLiquid;
+        _axTrusted = AXIsProcessTrusted() ? YES : NO;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
         self.allowedTouchTypes = NSTouchTypeMaskDirect;
@@ -96,39 +129,209 @@
 - (BOOL)isOpaque { return NO; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return YES; }
 - (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)hasActiveTouches { return _touchMap.count > 0; }
+
+- (void)refreshAccessibilityStatus {
+    BOOL t = AXIsProcessTrusted() ? YES : NO;
+    if (t != _axTrusted) {
+        _axTrusted = t;
+        oskLog("VirtualTrackpad: AXIsProcessTrusted=%d", (int)t);
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)openAccessibilitySettings {
+    oskLog("VirtualTrackpad: opening Privacy_Accessibility settings");
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+    if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
 
 - (void)layoutZones {
     NSRect b = self.bounds;
-    _headerRect = NSMakeRect(0, 0, b.size.width, 32.0);
-    _closeBtnRect = NSMakeRect(b.size.width - 30.0, 5.0, 22.0, 22.0);
-    CGFloat btnH = 34.0;
-    CGFloat halfW = (b.size.width - 24.0) * 0.5;
-    _leftBtnRect = NSMakeRect(10.0, b.size.height - btnH - 8.0, halfW, btnH);
-    _rightBtnRect = NSMakeRect(14.0 + halfW, b.size.height - btnH - 8.0, halfW, btnH);
+    _headerRect = NSMakeRect(0, 0, b.size.width, 34.0);
+    _closeBtnRect = NSMakeRect(b.size.width - 30.0, 6.0, 22.0, 22.0);
+    CGFloat padTop = _axTrusted ? 38.0 : 64.0;
+    _axWarnRect = _axTrusted ? NSZeroRect : NSMakeRect(10.0, 34.0, b.size.width - 20.0, 24.0);
+
+    CGFloat btnH = 36.0;
+    CGFloat btnY = b.size.height - btnH - 10.0;
+    _padRect = NSMakeRect(10.0, padTop, MAX(80.0, b.size.width - 20.0), MAX(60.0, btnY - padTop - 8.0));
+
+    CGFloat gap = 6.0;
+    CGFloat availW = b.size.width - 20.0 - gap * 2.0;
+    CGFloat dragW = MAX(68.0, round(availW * 0.28));
+    CGFloat clickW = floor((availW - dragW) * 0.5);
+    _leftBtnRect  = NSMakeRect(10.0, btnY, clickW, btnH);
+    _dragBtnRect  = NSMakeRect(10.0 + clickW + gap, btnY, dragW, btnH);
+    _rightBtnRect = NSMakeRect(10.0 + clickW + gap + dragW + gap, btnY, availW - clickW - dragW, btnH);
+    _resizeGripRect = NSMakeRect(b.size.width - 20.0, b.size.height - 20.0, 20.0, 20.0);
+}
+
+- (void)ensureVirtualCursorInitialized {
+    CGDirectDisplayID d = baldurBuiltinDisplay();
+    CGRect bounds = CGDisplayBounds(d);
+    if (CGRectIsEmpty(bounds)) bounds = CGRectMake(0, 0, 1696, 1200);
+    CGRect panelQ = self.window ? baldurQuartzRectFromAppKit(self.window.frame) : CGRectZero;
+
+    if (!_hasVirtualCursor) {
+        CGEventRef ev = CGEventCreate(NULL);
+        CGPoint cur = ev ? CGEventGetLocation(ev) : CGPointZero;
+        if (ev) CFRelease(ev);
+        if (!CGRectIsEmpty(panelQ) && CGRectContainsPoint(panelQ, cur)) {
+            _virtualCursor = CGPointMake(round(CGRectGetMidX(bounds)), round(CGRectGetMidY(bounds) * 0.65));
+        } else {
+            _virtualCursor = CGPointMake(MAX(bounds.origin.x, MIN(CGRectGetMaxX(bounds) - 1.0, cur.x)),
+                                         MAX(bounds.origin.y, MIN(CGRectGetMaxY(bounds) - 1.0, cur.y)));
+        }
+        _hasVirtualCursor = YES;
+        oskLog("VirtualTrackpad: init cursor (%.0f,%.0f) bounds=%.0fx%.0f ax=%d",
+               _virtualCursor.x, _virtualCursor.y, bounds.size.width, bounds.size.height, (int)_axTrusted);
+    }
+}
+
+- (void)postEventWithSelfPassthrough:(void (^)(BOOL overPanel))block {
+    if (!block) return;
+    CGRect panelQ = self.window ? baldurQuartzRectFromAppKit(self.window.frame) : CGRectZero;
+    BOOL overPanel = (!CGRectIsEmpty(panelQ) && CGRectContainsPoint(panelQ, _virtualCursor));
+    if (overPanel && self.window) {
+        _suppressSelfEvents = YES;
+        self.window.ignoresMouseEvents = YES;
+    }
+    block(overPanel);
+    if (overPanel && self.window) {
+        self.window.ignoresMouseEvents = NO;
+        _suppressSelfEvents = NO;
+    }
+}
+
+- (void)moveCursorByDX:(CGFloat)dx dy:(CGFloat)dy dragging:(BOOL)dragging {
+    [self ensureVirtualCursorInitialized];
+    CGDirectDisplayID d = baldurBuiltinDisplay();
+    CGRect bounds = CGDisplayBounds(d);
+    if (CGRectIsEmpty(bounds)) bounds = CGRectMake(0, 0, 1696, 1200);
+
+    double nx = _virtualCursor.x, ny = _virtualCursor.y;
+    baldur_trackpad_apply_delta(_virtualCursor.x, _virtualCursor.y,
+                                dx, dy, _trackingGain * 1.45,
+                                bounds.origin.x, bounds.origin.y,
+                                CGRectGetMaxX(bounds) - 1.0, CGRectGetMaxY(bounds) - 1.0,
+                                &nx, &ny);
+    _virtualCursor = CGPointMake(nx, ny);
+    BOOL holdLeft = dragging || _dragLock;
+
+    CGWarpMouseCursorPosition(_virtualCursor);
+    CGEventType type = holdLeft ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, _virtualCursor, kCGMouseButtonLeft);
+    if (ev) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, (int64_t)llround(dx));
+        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, (int64_t)llround(dy));
+        [self postEventWithSelfPassthrough:^(BOOL overPanel) {
+            (void)overPanel;
+            CGEventPost(kCGHIDEventTap, ev);
+        }];
+        CFRelease(ev);
+    }
+    [self setNeedsDisplay:YES];
+}
+
+- (void)postClickRight:(BOOL)right {
+    [self ensureVirtualCursorInitialized];
+    [self refreshAccessibilityStatus];
+    CGPoint pt = _virtualCursor;
+    CGWarpMouseCursorPosition(pt);
+
+    CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+    CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
+    CGMouseButton btn = right ? kCGMouseButtonRight    : kCGMouseButtonLeft;
+    CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, btn);
+    CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, btn);
+    [self postEventWithSelfPassthrough:^(BOOL overPanel) {
+        (void)overPanel;
+        if (dEv) CGEventPost(kCGHIDEventTap, dEv);
+        if (uEv) CGEventPost(kCGHIDEventTap, uEv);
+    }];
+    if (dEv) CFRelease(dEv);
+    if (uEv) CFRelease(uEv);
+
+    _activeButtonFlash = right ? 3 : 1;
+    [self setNeedsDisplay:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurTrackpadSurfaceView *s = weakSelf;
+        if (!s) return;
+        s->_activeButtonFlash = 0;
+        [s setNeedsDisplay:YES];
+    });
+}
+
+- (void)postLeftDragEdge:(BOOL)down {
+    [self ensureVirtualCursorInitialized];
+    CGPoint pt = _virtualCursor;
+    CGWarpMouseCursorPosition(pt);
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+    if (ev) {
+        [self postEventWithSelfPassthrough:^(BOOL overPanel) {
+            (void)overPanel;
+            CGEventPost(kCGHIDEventTap, ev);
+        }];
+        CFRelease(ev);
+    }
+}
+
+- (void)toggleDragLock {
+    _dragLock = !_dragLock;
+    [self postLeftDragEdge:_dragLock];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)postScrollDX:(CGFloat)dx dy:(CGFloat)dy {
+    [self ensureVirtualCursorInitialized];
+    CGFloat sign = _naturalScroll ? 1.0 : -1.0;
+    int32_t sx = (int32_t)llround(dx * sign * _scrollGain * 1.6);
+    int32_t sy = (int32_t)llround(dy * sign * _scrollGain * 1.6);
+    if (sx == 0 && sy == 0) return;
+    CGWarpMouseCursorPosition(_virtualCursor);
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, sy, sx);
+    if (ev) {
+        [self postEventWithSelfPassthrough:^(BOOL overPanel) {
+            (void)overPanel;
+            CGEventPost(kCGHIDEventTap, ev);
+        }];
+        CFRelease(ev);
+    }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     [self layoutZones];
     NSRect b = self.bounds;
-    baldurDrawGlassCard(b, 20.0, 0.72, 0.24);
+    BaldurGlassStyle st = baldur_osk_normalize_glass_style((int)_glassStyle);
+    NSShadow *tsh = baldurGlassTextShadow(st);
 
-    // Header pill & title
+    baldurDrawGlassCardEx(b, 22.0, st, NO);
+
+    // Header pill & title + live virtual cursor readout
     NSBezierPath *grab = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(b.size.width * 0.5 - 24.0, 7.0, 48.0, 3.5)
                                                          xRadius:1.75 yRadius:1.75];
-    [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
+    [[NSColor colorWithWhite:1.0 alpha:0.42] setFill];
     [grab fill];
 
-    NSDictionary *ta = @{
+    NSMutableDictionary *ta = [@{
         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.86],
-    };
-    [@"Virtual Trackpad · 1-Finger Move · 2-Finger Scroll" drawAtPoint:NSMakePoint(14.0, 14.0) withAttributes:ta];
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.92],
+    } mutableCopy];
+    if (tsh) ta[NSShadowAttributeName] = tsh;
+
+    NSString *hdrTitle = _hasVirtualCursor
+        ? [NSString stringWithFormat:@"Trackpad · %.0f, %.0f", _virtualCursor.x, _virtualCursor.y]
+        : @"Virtual Trackpad";
+    [hdrTitle drawAtPoint:NSMakePoint(14.0, 15.0) withAttributes:ta];
 
     // Close button
     NSBezierPath *cb = [NSBezierPath bezierPathWithOvalInRect:_closeBtnRect];
-    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+    [[NSColor colorWithWhite:1.0 alpha:0.20] setFill];
     [cb fill];
     NSImage *xImg = baldurSymbolImage(@"xmark", 10.0, NSFontWeightBold, [NSColor whiteColor]);
     if (xImg) {
@@ -138,94 +341,93 @@
                 fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
 
-    // Center touch area subtle inner border
-    NSRect padR = NSMakeRect(10.0, 36.0, b.size.width - 20.0, b.size.height - 86.0);
-    NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:padR xRadius:14.0 yRadius:14.0];
-    [[NSColor colorWithWhite:1.0 alpha:0.06] setFill];
+    // Accessibility TCC warning banner (clickable)
+    if (!_axTrusted && !NSIsEmptyRect(_axWarnRect)) {
+        NSBezierPath *wp = [NSBezierPath bezierPathWithRoundedRect:_axWarnRect xRadius:8.0 yRadius:8.0];
+        [[NSColor colorWithSRGBRed:0.95 green:0.58 blue:0.12 alpha:0.32] setFill];
+        [wp fill];
+        [[NSColor colorWithSRGBRed:1.0 green:0.74 blue:0.28 alpha:0.65] setStroke];
+        wp.lineWidth = 0.8;
+        [wp stroke];
+        NSDictionary *wa = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:1.0 green:0.90 blue:0.66 alpha:0.98],
+        };
+        NSString *msg = @"Accessibility needed for clicks — tap to open Settings";
+        NSSize msz = [msg sizeWithAttributes:wa];
+        [msg drawAtPoint:NSMakePoint(NSMidX(_axWarnRect) - msz.width * 0.5,
+                                     NSMidY(_axWarnRect) - msz.height * 0.5)
+          withAttributes:wa];
+    }
+
+    // Center Liquid Glass touch surface
+    NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:_padRect xRadius:16.0 yRadius:16.0];
+    [[NSColor colorWithWhite:1.0 alpha:(st == kBaldurGlassClear ? 0.08 : 0.09)] setFill];
     [pp fill];
-    [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
-    pp.lineWidth = 0.75;
+    [[NSColor colorWithWhite:1.0 alpha:(st == kBaldurGlassClear ? 0.30 : 0.20)] setStroke];
+    pp.lineWidth = 0.8;
     [pp stroke];
 
-    // Subtle pointer icon watermark in center
-    NSImage *wm = baldurSymbolImage(@"hand.point.up.left.fill", 24.0, NSFontWeightLight, [NSColor colorWithWhite:1.0 alpha:0.14]);
+    // Subtle dot grid inside pad surface
+    [[NSColor colorWithWhite:1.0 alpha:0.08] setFill];
+    for (CGFloat gx = _padRect.origin.x + 24.0; gx < NSMaxX(_padRect) - 16.0; gx += 30.0) {
+        for (CGFloat gy = _padRect.origin.y + 20.0; gy < NSMaxY(_padRect) - 16.0; gy += 30.0) {
+            NSRectFill(NSMakeRect(gx, gy, 1.5, 1.5));
+        }
+    }
+
+    // Watermark pointer hint
+    NSImage *wm = baldurSymbolImage(@"hand.point.up.left.fill", 24.0, NSFontWeightLight,
+                                    [NSColor colorWithWhite:1.0 alpha:0.18]);
     if (wm) {
-        [wm drawInRect:NSMakeRect(NSMidX(padR) - wm.size.width * 0.5,
-                                  NSMidY(padR) - wm.size.height * 0.5,
+        [wm drawInRect:NSMakeRect(NSMidX(_padRect) - wm.size.width * 0.5,
+                                  NSMidY(_padRect) - wm.size.height * 0.5 - 6.0,
                                   wm.size.width, wm.size.height)
               fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
+    NSDictionary *ha = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.36],
+    };
+    NSString *hint = _dragLock ? @"Drag Lock Active · Slide to Drag" : @"Drag to Move · Tap to Click · 2-Finger Scroll";
+    NSSize hsz = [hint sizeWithAttributes:ha];
+    [hint drawAtPoint:NSMakePoint(NSMidX(_padRect) - hsz.width * 0.5, NSMaxY(_padRect) - hsz.height - 8.0)
+       withAttributes:ha];
 
-    // Bottom Left / Right Click glass buttons
-    NSRect btnRects[2] = { _leftBtnRect, _rightBtnRect };
-    NSString *btnLabels[2] = { @"Left Click", @"Right Click" };
-    for (int i = 0; i < 2; ++i) {
-        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:btnRects[i] xRadius:10.0 yRadius:10.0];
-        [[NSColor colorWithWhite:1.0 alpha:0.12] setFill];
-        [bp fill];
-        [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
-        bp.lineWidth = 0.65;
-        [bp stroke];
-        NSDictionary *ba = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90],
-        };
+    // Live finger touch ripple indicator
+    if (_fingerDown && NSPointInRect(_fingerViewPt, _padRect)) {
+        NSRect outer = NSMakeRect(_fingerViewPt.x - 16.0, _fingerViewPt.y - 16.0, 32.0, 32.0);
+        NSBezierPath *op = [NSBezierPath bezierPathWithOvalInRect:outer];
+        [[baldurAccentBlue() colorWithAlphaComponent:0.26] setFill];
+        [op fill];
+        [[NSColor colorWithWhite:1.0 alpha:0.62] setStroke];
+        op.lineWidth = 1.0;
+        [op stroke];
+    }
+
+    // Bottom Liquid Glass click buttons (Left | Drag Lock | Right)
+    NSRect btnRects[3] = { _leftBtnRect, _dragBtnRect, _rightBtnRect };
+    NSString *btnLabels[3] = { @"Left Click", (_dragLock ? @"Dragging" : @"Drag Lock"), @"Right Click" };
+    BOOL btnActive[3] = { (_activeButtonFlash == 1), _dragLock, (_activeButtonFlash == 3) };
+    for (int i = 0; i < 3; ++i) {
+        baldurDrawLiquidKeycap(btnRects[i], 11.0, st, (i == 1 && _dragLock) ? 2 : 4, btnActive[i], btnActive[i]);
+        NSMutableDictionary *ba = [@{
+            NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.95],
+        } mutableCopy];
+        if (tsh) ba[NSShadowAttributeName] = tsh;
         NSSize tsz = [btnLabels[i] sizeWithAttributes:ba];
         [btnLabels[i] drawAtPoint:NSMakePoint(NSMidX(btnRects[i]) - tsz.width * 0.5,
                                               NSMidY(btnRects[i]) - tsz.height * 0.5)
                    withAttributes:ba];
     }
-}
 
-- (CGPoint)currentQuartzCursor {
-    CGEventRef ev = CGEventCreate(NULL);
-    CGPoint pt = ev ? CGEventGetLocation(ev) : CGPointZero;
-    if (ev) CFRelease(ev);
-    return pt;
-}
-
-- (void)moveCursorByDX:(CGFloat)dx dy:(CGFloat)dy dragging:(BOOL)dragging {
-    CGPoint cur = [self currentQuartzCursor];
-    CGDirectDisplayID d = baldurBuiltinDisplay();
-    CGRect bounds = CGDisplayBounds(d);
-    CGPoint next = CGPointMake(MAX(bounds.origin.x, MIN(CGRectGetMaxX(bounds) - 1.0, cur.x + dx)),
-                               MAX(bounds.origin.y, MIN(CGRectGetMaxY(bounds) - 1.0, cur.y + dy)));
-    CGEventType type = dragging ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, next, kCGMouseButtonLeft);
-    if (ev) {
-        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, (int64_t)llround(dx));
-        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, (int64_t)llround(dy));
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
-    }
-}
-
-- (void)postClickRight:(BOOL)right {
-    CGPoint pt = [self currentQuartzCursor];
-    CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
-    CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
-    CGMouseButton btn = right ? kCGMouseButtonRight    : kCGMouseButtonLeft;
-    CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, btn);
-    CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, btn);
-    if (dEv) { CGEventPost(kCGHIDEventTap, dEv); CFRelease(dEv); }
-    if (uEv) { CGEventPost(kCGHIDEventTap, uEv); CFRelease(uEv); }
-}
-
-- (void)postLeftDragEdge:(BOOL)down {
-    CGPoint pt = [self currentQuartzCursor];
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
-    if (ev) { CGEventPost(kCGHIDEventTap, ev); CFRelease(ev); }
-}
-
-- (void)postScrollDX:(CGFloat)dx dy:(CGFloat)dy {
-    CGFloat sign = _naturalScroll ? 1.0 : -1.0;
-    int32_t sx = (int32_t)llround(dx * sign * _scrollGain * 1.4);
-    int32_t sy = (int32_t)llround(dy * sign * _scrollGain * 1.4);
-    if (sx == 0 && sy == 0) return;
-    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, sy, sx);
-    if (ev) {
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
+    // Bottom-right resize grip ticks
+    [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+    for (int i = 0; i < 2; ++i) {
+        CGFloat off = 4.0 + i * 4.5;
+        [NSBezierPath strokeLineFromPoint:NSMakePoint(b.size.width - off, b.size.height - 3.0)
+                                  toPoint:NSMakePoint(b.size.width - 3.0, b.size.height - off)];
     }
 }
 
@@ -241,6 +443,7 @@
 }
 
 - (void)handlePadTouches:(NSEvent *)event phase:(NSTouchPhase)phase {
+    if (_suppressSelfEvents) return;
     [self layoutZones];
     _lastDirectTouchTime = [NSDate timeIntervalSinceReferenceDate];
     NSSet<NSTouch *> *touches = [event touchesMatchingPhase:phase inView:self];
@@ -255,6 +458,17 @@
                     if (self.onCloseRequested) self.onCloseRequested();
                     return;
                 }
+                if (!_axTrusted && NSPointInRect(p, _axWarnRect)) {
+                    [self openAccessibilitySettings];
+                    return;
+                }
+                if (NSPointInRect(p, _resizeGripRect)) {
+                    _resizingWin = YES;
+                    _winDragStartScreen = [self.window convertPointToScreen:[self convertPoint:p toView:nil]];
+                    _winDragStartFrame = self.window.frame;
+                    _touchMap[t.identity] = [NSValue valueWithPoint:p];
+                    return;
+                }
                 if (NSPointInRect(p, _headerRect)) {
                     _draggingWin = YES;
                     _winDragStartScreen = [self.window convertPointToScreen:[self convertPoint:p toView:nil]];
@@ -262,14 +476,9 @@
                     _touchMap[t.identity] = [NSValue valueWithPoint:p];
                     return;
                 }
-                if (NSPointInRect(p, _leftBtnRect)) {
-                    [self postClickRight:NO];
-                    return;
-                }
-                if (NSPointInRect(p, _rightBtnRect)) {
-                    [self postClickRight:YES];
-                    return;
-                }
+                if (NSPointInRect(p, _leftBtnRect)) { [self postClickRight:NO]; return; }
+                if (NSPointInRect(p, _dragBtnRect)) { [self toggleDragLock]; return; }
+                if (NSPointInRect(p, _rightBtnRect)) { [self postClickRight:YES]; return; }
             }
             _touchMap[t.identity] = [NSValue valueWithPoint:p];
         }
@@ -280,13 +489,18 @@
             _gestureStartTime = _lastDirectTouchTime;
             _gestureStartCentroid = [self centroidOfActiveTouches];
             _lastCentroid = _gestureStartCentroid;
-            if (_tapDrag && cnt == 1 && (_lastDirectTouchTime - _lastTapUpTime) < 0.28) {
+            _fingerDown = YES;
+            _fingerViewPt = _gestureStartCentroid;
+            [self ensureVirtualCursorInitialized];
+            if (_tapDrag && cnt == 1 && !_dragLock && (_lastDirectTouchTime - _lastTapUpTime) < 0.28) {
                 _draggingLeftBtn = YES;
                 [self postLeftDragEdge:YES];
             }
+            [self setNeedsDisplay:YES];
         } else {
             if (cnt > _maxTouchCount) _maxTouchCount = cnt;
             _lastCentroid = [self centroidOfActiveTouches];
+            _fingerViewPt = _lastCentroid;
         }
     } else if (phase == NSTouchPhaseMoved) {
         for (NSTouch *t in touches) {
@@ -294,13 +508,23 @@
                 _touchMap[t.identity] = [NSValue valueWithPoint:[t locationInView:self]];
             }
         }
-        if (_draggingWin) {
+        if (_resizingWin || _draggingWin) {
             NSTouch *t = [touches anyObject];
             if (t) {
                 NSPoint p = [t locationInView:self];
                 NSPoint scr = [self.window convertPointToScreen:[self convertPoint:p toView:nil]];
-                [self.window setFrameOrigin:NSMakePoint(_winDragStartFrame.origin.x + (scr.x - _winDragStartScreen.x),
-                                                        _winDragStartFrame.origin.y + (scr.y - _winDragStartScreen.y))];
+                CGFloat dx = scr.x - _winDragStartScreen.x;
+                CGFloat dy = scr.y - _winDragStartScreen.y;
+                if (_resizingWin) {
+                    CGFloat newW = round(MAX(260.0, MIN(640.0, _winDragStartFrame.size.width + dx)));
+                    CGFloat newH = round(MAX(190.0, MIN(480.0, _winDragStartFrame.size.height - dy)));
+                    CGFloat newY = NSMaxY(_winDragStartFrame) - newH;
+                    [self.window setFrame:NSMakeRect(_winDragStartFrame.origin.x, newY, newW, newH) display:YES];
+                    if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
+                } else {
+                    [self.window setFrameOrigin:NSMakePoint(_winDragStartFrame.origin.x + dx,
+                                                            _winDragStartFrame.origin.y + dy)];
+                }
             }
             return;
         }
@@ -308,19 +532,23 @@
         CGFloat dx = c.x - _lastCentroid.x;
         CGFloat dy = c.y - _lastCentroid.y;
         _lastCentroid = c;
+        _fingerViewPt = c;
         if (hypot(c.x - _gestureStartCentroid.x, c.y - _gestureStartCentroid.y) > 4.5) _moved = YES;
         if (_touchMap.count == 1) {
-            [self moveCursorByDX:dx * _trackingGain * 1.65 dy:dy * _trackingGain * 1.65 dragging:_draggingLeftBtn];
+            [self moveCursorByDX:dx dy:dy dragging:_draggingLeftBtn];
         } else if (_touchMap.count >= 2) {
             [self postScrollDX:dx * 1.8 dy:dy * 1.8];
         }
     } else if (phase == NSTouchPhaseEnded || phase == NSTouchPhaseCancelled) {
         for (NSTouch *t in touches) [_touchMap removeObjectForKey:t.identity];
         if (_touchMap.count == 0) {
+            _fingerDown = NO;
+            if (_resizingWin) { _resizingWin = NO; return; }
             if (_draggingWin) { _draggingWin = NO; return; }
             if (_draggingLeftBtn) {
                 [self postLeftDragEdge:NO];
                 _draggingLeftBtn = NO;
+                [self setNeedsDisplay:YES];
                 return;
             }
             NSTimeInterval dur = _lastDirectTouchTime - _gestureStartTime;
@@ -333,14 +561,17 @@
                 }
             }
             _maxTouchCount = 0;
+            [self setNeedsDisplay:YES];
         } else {
             _lastCentroid = [self centroidOfActiveTouches];
+            _fingerViewPt = _lastCentroid;
         }
     }
 }
 
-// Mouse fallback for header drag / close button
+// Full mouse/digitizer tracking fallback (handles NT36536 touch events routed as leftMouse*)
 - (void)mouseDown:(NSEvent *)event {
+    if (_suppressSelfEvents) return;
     if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
     [self layoutZones];
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
@@ -348,30 +579,105 @@
         if (self.onCloseRequested) self.onCloseRequested();
         return;
     }
+    if (!_axTrusted && NSPointInRect(p, _axWarnRect)) {
+        [self openAccessibilitySettings];
+        return;
+    }
+    if (NSPointInRect(p, _resizeGripRect)) {
+        _resizingWin = YES;
+        _winDragStartScreen = [NSEvent mouseLocation];
+        _winDragStartFrame = self.window.frame;
+        return;
+    }
     if (NSPointInRect(p, _headerRect)) {
         _draggingWin = YES;
         _winDragStartScreen = [NSEvent mouseLocation];
         _winDragStartFrame = self.window.frame;
-    } else if (NSPointInRect(p, _leftBtnRect)) {
-        [self postClickRight:NO];
-    } else if (NSPointInRect(p, _rightBtnRect)) {
-        [self postClickRight:YES];
+        return;
     }
+    if (NSPointInRect(p, _leftBtnRect)) { [self postClickRight:NO]; return; }
+    if (NSPointInRect(p, _dragBtnRect)) { [self toggleDragLock]; return; }
+    if (NSPointInRect(p, _rightBtnRect)) { [self postClickRight:YES]; return; }
+
+    _mousePadActive = YES;
+    _mouseMoved = NO;
+    _mouseStartTime = [NSDate timeIntervalSinceReferenceDate];
+    _mouseStartPt = p;
+    _mouseLastPt = p;
+    _fingerDown = YES;
+    _fingerViewPt = p;
+    [self ensureVirtualCursorInitialized];
+    if (_tapDrag && !_dragLock && (_mouseStartTime - _lastTapUpTime) < 0.28) {
+        _mouseDraggingLeft = YES;
+        [self postLeftDragEdge:YES];
+    }
+    [self setNeedsDisplay:YES];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
+    if (_suppressSelfEvents) return;
     if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
+    if (_resizingWin) {
+        NSPoint scr = [NSEvent mouseLocation];
+        CGFloat newW = round(MAX(260.0, MIN(640.0, _winDragStartFrame.size.width + (scr.x - _winDragStartScreen.x))));
+        CGFloat newH = round(MAX(190.0, MIN(480.0, _winDragStartFrame.size.height - (scr.y - _winDragStartScreen.y))));
+        CGFloat newY = NSMaxY(_winDragStartFrame) - newH;
+        [self.window setFrame:NSMakeRect(_winDragStartFrame.origin.x, newY, newW, newH) display:YES];
+        if (self.onUserResized) self.onUserResized(NSMakeSize(newW, newH));
+        return;
+    }
     if (_draggingWin) {
         NSPoint scr = [NSEvent mouseLocation];
         [self.window setFrameOrigin:NSMakePoint(_winDragStartFrame.origin.x + (scr.x - _winDragStartScreen.x),
                                                 _winDragStartFrame.origin.y + (scr.y - _winDragStartScreen.y))];
+        return;
+    }
+    if (_mousePadActive) {
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        CGFloat dx = p.x - _mouseLastPt.x;
+        CGFloat dy = p.y - _mouseLastPt.y;
+        _mouseLastPt = p;
+        _fingerViewPt = p;
+        if (hypot(p.x - _mouseStartPt.x, p.y - _mouseStartPt.y) > 4.5) _mouseMoved = YES;
+        [self moveCursorByDX:dx dy:dy dragging:_mouseDraggingLeft];
     }
 }
 
 - (void)mouseUp:(NSEvent *)event {
     (void)event;
+    if (_suppressSelfEvents) return;
     if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
-    _draggingWin = NO;
+    if (_resizingWin) { _resizingWin = NO; return; }
+    if (_draggingWin) { _draggingWin = NO; return; }
+    if (_mousePadActive) {
+        _mousePadActive = NO;
+        _fingerDown = NO;
+        if (_mouseDraggingLeft) {
+            [self postLeftDragEdge:NO];
+            _mouseDraggingLeft = NO;
+        } else {
+            NSTimeInterval dur = [NSDate timeIntervalSinceReferenceDate] - _mouseStartTime;
+            if (!_mouseMoved && dur < 0.30 && _tapToClick) {
+                [self postClickRight:NO];
+                _lastTapUpTime = [NSDate timeIntervalSinceReferenceDate];
+            }
+        }
+        [self setNeedsDisplay:YES];
+    }
+}
+
+// Forward 2-finger MTP scrollWheel events to the decoupled virtual cursor
+- (void)scrollWheel:(NSEvent *)event {
+    if (_suppressSelfEvents) return;
+    CGFloat dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 12.0;
+    CGFloat dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12.0;
+    [self postScrollDX:dx dy:dy];
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    if (_suppressSelfEvents) return;
+    if (_twoFingerRightClick) [self postClickRight:YES];
 }
 @end
 
@@ -383,6 +689,7 @@
 @property (nonatomic, assign) BOOL tapToClick;
 @property (nonatomic, assign) BOOL twoFingerRightClick;
 @property (nonatomic, assign) BOOL tapDrag;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @property (nonatomic, copy) void (^onClosed)(void);
 - (void)show;
 - (void)hide;
@@ -392,8 +699,9 @@
 
 @implementation BaldurTrackpadOverlayController {
     NSPanel *_panel;
-    NSVisualEffectView *_glass;
+    NSView *_glass;
     BaldurTrackpadSurfaceView *_padView;
+    NSSize _userSize;
 }
 
 - (instancetype)init {
@@ -405,6 +713,8 @@
         _tapToClick = YES;
         _twoFingerRightClick = YES;
         _tapDrag = YES;
+        _glassStyle = kBaldurGlassLiquid;
+        _userSize = NSMakeSize(380.0, 270.0);
     }
     return self;
 }
@@ -419,14 +729,18 @@
     _padView.tapToClick = _tapToClick;
     _padView.twoFingerRightClick = _twoFingerRightClick;
     _padView.tapDrag = _tapDrag;
+    _padView.glassStyle = _glassStyle;
+    baldurApplyGlassStyleToContainer(_glass, 22.0, _glassStyle, self.visible);
+    [_padView refreshAccessibilityStatus];
+    [_padView setNeedsDisplay:YES];
 }
 
 - (void)reposition {
     if (!_panel) return;
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = MIN(360.0, vf.size.width - 28.0);
-    CGFloat h = MIN(250.0, vf.size.height * 0.34);
+    CGFloat w = MAX(260.0, MIN(vf.size.width - 28.0, _userSize.width));
+    CGFloat h = MAX(190.0, MIN(vf.size.height * 0.42, _userSize.height));
     CGFloat x = round(NSMaxX(vf) - w - 18.0);
     CGFloat y = round(vf.origin.y + 84.0);
     [_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
@@ -434,8 +748,8 @@
 
 - (void)show {
     if (!_panel) {
-        NSVisualEffectView *g = nil;
-        _panel = baldurMakeGlassPanel(NSMakeRect(0, 0, 340, 236), 20.0, NO, &g);
+        NSView *g = nil;
+        _panel = baldurMakeGlassPanelEx(NSMakeRect(0, 0, _userSize.width, _userSize.height), 22.0, NO, _glassStyle, &g);
         _glass = g;
         _padView = [[BaldurTrackpadSurfaceView alloc] initWithFrame:g.bounds];
         _padView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -446,20 +760,27 @@
             [s hide];
             if (s.onClosed) s.onClosed();
         };
+        _padView.onUserResized = ^(NSSize sz) {
+            BaldurTrackpadOverlayController *s = weakSelf;
+            if (s) s->_userSize = sz;
+        };
         [g addSubview:_padView];
     }
     [self syncSettings];
     [self reposition];
-    _glass.state = NSVisualEffectStateActive;
+    baldurSetGlassActive(_glass, YES);
     [_panel orderFrontRegardless];
+    [_padView refreshAccessibilityStatus];
+    [_padView setNeedsDisplay:YES];
 }
 
 - (void)hide {
     if (!_panel) return;
-    _glass.state = NSVisualEffectStateInactive;
+    baldurSetGlassActive(_glass, NO);
     [_panel orderOut:nil];
     _padView = nil;
     _glass = nil;
     _panel = nil; // Destroyed cleanly when not in Virtual Trackpad mode -> 0% idle CPU
 }
 @end
+EOF

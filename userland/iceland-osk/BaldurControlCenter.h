@@ -18,6 +18,8 @@
 @property (nonatomic, assign) BOOL trackpadMode;
 @property (nonatomic, assign) BOOL oskVisible;
 @property (nonatomic, assign) BOOL oskDocked;
+@property (nonatomic, assign) BaldurOskLayoutMode oskLayoutMode;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @property (nonatomic, assign) BOOL autoPopupEnabled;
 @property (nonatomic, assign) BOOL hideOskOnExternalKbd;
 @property (nonatomic, assign) BOOL externalKbdConnected;
@@ -58,6 +60,8 @@
 - (void)ccSelectDirectTouch:(BOOL)directTouch;
 - (void)ccToggleKeyboardManual;
 - (void)ccToggleKeyboardDockMode;
+- (void)ccSelectOskLayoutMode:(BaldurOskLayoutMode)mode;
+- (void)ccSelectGlassStyle:(BaldurGlassStyle)style;
 - (void)ccToggleAutoPopup;
 - (void)ccToggleHideOskOnExternalKbd;
 - (void)ccToggleUnlockEnabled;
@@ -127,6 +131,8 @@ typedef enum {
     kCCActToggleOsk,
     kCCActToggleDock,
     kCCActToggleAutoPopup,
+    kCCActOskLayout,
+    kCCActGlassStyle,
     kCCActUnlockRow,
     kCCActUnlockLockNow,
     kCCActUnlockSetup,
@@ -161,7 +167,7 @@ typedef struct {
 @property (nonatomic, strong) BaldurControlCenterState *state;
 @property (nonatomic, weak) id<BaldurControlCenterDelegate> delegate;
 @property (nonatomic, weak) BaldurCCScrollContainerView *scrollContainer;
-- (void)rebuildCardBackdrops:(NSMutableArray<NSVisualEffectView *> *)cards inHost:(NSView *)host;
+- (void)rebuildCardBackdrops:(NSMutableArray<NSView *> *)cards inHost:(NSView *)host;
 - (void)handleTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase inContainer:(BaldurCCScrollContainerView *)container;
 - (BOOL)hasActiveTouch;
 + (CGFloat)preferredWidth;
@@ -342,10 +348,10 @@ typedef struct {
 @end
 
 @implementation BaldurCCInteractiveView {
-    BaldurCCHitZone _zones[48];
+    BaldurCCHitZone _zones[64];
     int _zoneCount;
-    NSRect _cardRects[14];
-    CGFloat _cardRadii[14];
+    NSRect _cardRects[18];
+    CGFloat _cardRadii[18];
     int _cardCount;
     NSRect _trackSliderBar;
     NSRect _scrollSliderBar;
@@ -362,7 +368,7 @@ typedef struct {
 }
 
 + (CGFloat)preferredWidth { return 344.0; }
-+ (CGFloat)preferredHeight { return 624.0; }
++ (CGFloat)preferredHeight { return 708.0; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -385,7 +391,7 @@ typedef struct {
 }
 
 - (void)addCard:(NSRect)r radius:(CGFloat)rad {
-    if (_cardCount < 14) {
+    if (_cardCount < 18) {
         _cardRects[_cardCount] = r;
         _cardRadii[_cardCount] = rad;
         _cardCount++;
@@ -393,7 +399,7 @@ typedef struct {
 }
 
 - (void)addZone:(NSRect)r action:(BaldurCCActionId)act param:(int)param {
-    if (_zoneCount < 48) {
+    if (_zoneCount < 64) {
         _zones[_zoneCount++] = (BaldurCCHitZone){ r, act, param };
     }
 }
@@ -427,7 +433,26 @@ typedef struct {
     [self addZone:rOsk     action:kCCActToggleOsk param:0];
     y += 46.0 + gap;
 
-    // 3. Row 3: Touch Unlock full-width pill (y=110..156)
+    // 2b. Keyboard Layout (Full | Tablet | Phone | Split) + Glass Style (Liquid | Clear | Dark)
+    NSRect rLayoutCard = NSMakeRect(pad, y, cw, 78.0);
+    [self addCard:rLayoutCard radius:18.0];
+    CGFloat lSegW = (cw - 24.0 - 18.0) / 4.0;
+    const int layOrder[4] = {
+        kBaldurOskLayoutFullQwerty, kBaldurOskLayoutTablet,
+        kBaldurOskLayoutPhone, kBaldurOskLayoutSplit
+    };
+    for (int i = 0; i < 4; ++i) {
+        [self addZone:NSMakeRect(pad + 12.0 + i * (lSegW + 6.0), y + 21.0, lSegW, 24.0)
+               action:kCCActOskLayout param:layOrder[i]];
+    }
+    CGFloat gSegW = (cw - 24.0 - 12.0) / 3.0;
+    for (int i = 0; i < 3; ++i) {
+        [self addZone:NSMakeRect(pad + 12.0 + i * (gSegW + 6.0), y + 49.0, gSegW, 23.0)
+               action:kCCActGlassStyle param:i];
+    }
+    y += 78.0 + gap;
+
+    // 3. Row 3: Touch Unlock full-width pill
     NSRect rUnlock = NSMakeRect(pad, y, cw, 46.0);
     [self addCard:rUnlock radius:20.0];
     NSRect rUnlSetup = NSMakeRect(NSMaxX(rUnlock) - 36.0, y + 9.0, 28.0, 28.0);
@@ -513,19 +538,17 @@ typedef struct {
     [self addZone:rReboot  action:kCCActRestartAndroid param:0];
 }
 
-- (void)rebuildCardBackdrops:(NSMutableArray<NSVisualEffectView *> *)cards inHost:(NSView *)host {
+- (void)rebuildCardBackdrops:(NSMutableArray<NSView *> *)cards inHost:(NSView *)host {
     [self computeLayout];
-    for (NSVisualEffectView *v in cards) [v removeFromSuperview];
+    BaldurGlassStyle gst = _state ? baldur_osk_normalize_glass_style((int)_state.glassStyle) : kBaldurGlassLiquid;
+    for (NSView *v in cards) {
+        baldurSetGlassActive(v, NO);
+        [v removeFromSuperview];
+    }
     [cards removeAllObjects];
     for (int i = 0; i < _cardCount; ++i) {
-        NSVisualEffectView *v = [[NSVisualEffectView alloc] initWithFrame:_cardRects[i]];
-        v.material = NSVisualEffectMaterialHUDWindow;
-        v.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        v.state = NSVisualEffectStateActive;
-        v.wantsLayer = YES;
-        v.layer.cornerRadius = _cardRadii[i];
-        v.layer.cornerCurve = kCACornerCurveContinuous;
-        v.layer.masksToBounds = YES;
+        NSView *v = baldurMakeGlassBackdropView(_cardRects[i], _cardRadii[i], gst);
+        baldurSetGlassActive(v, YES);
         [host addSubview:v positioned:NSWindowBelow relativeTo:self];
         [cards addObject:v];
     }
@@ -548,7 +571,7 @@ typedef struct {
 }
 
 - (void)drawModeTile:(NSRect)r active:(BOOL)active symbol:(NSString *)sym title:(NSString *)title sub:(NSString *)sub {
-    baldurDrawGlassCard(r, 20.0, active ? 0.54 : 0.42, active ? 0.30 : 0.20);
+    baldurDrawGlassCardEx(r, 20.0, _state ? _state.glassStyle : kBaldurGlassLiquid, active);
     [self drawCircleIcon:NSMakePoint(r.origin.x + 23.0, NSMidY(r)) radius:14.5 active:active symbol:sym pt:13.0];
     NSDictionary *ta = @{
         NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
@@ -563,7 +586,7 @@ typedef struct {
 }
 
 - (void)drawCompactTogglePill:(NSRect)r radius:(CGFloat)rad active:(BOOL)active symbol:(NSString *)sym title:(NSString *)title {
-    baldurDrawGlassCard(r, rad, active ? 0.50 : 0.38, active ? 0.28 : 0.18);
+    baldurDrawGlassCardEx(r, rad, _state ? _state.glassStyle : kBaldurGlassLiquid, active);
     [self drawCircleIcon:NSMakePoint(r.origin.x + 19.0, NSMidY(r)) radius:11.0 active:active symbol:sym pt:10.5];
     NSDictionary *ta = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
@@ -659,7 +682,7 @@ typedef struct {
 
     // Row 2: Virtual Keyboard
     NSRect rOsk = NSMakeRect(pad, y, cw, 46.0);
-    baldurDrawGlassCard(rOsk, 20.0, st.oskVisible ? 0.54 : 0.42, st.oskVisible ? 0.30 : 0.20);
+    baldurDrawGlassCardEx(rOsk, 20.0, st.glassStyle, st.oskVisible);
     [self drawCircleIcon:NSMakePoint(rOsk.origin.x + 23.0, NSMidY(rOsk)) radius:14.5
                   active:st.oskVisible symbol:@"keyboard" pt:13.0];
     NSDictionary *tAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
@@ -695,9 +718,66 @@ typedef struct {
     }
     y += 46.0 + gap;
 
+    // Row 2b: Keyboard Layout & Glass Style card
+    NSRect rLayoutCard = NSMakeRect(pad, y, cw, 78.0);
+    baldurDrawGlassCardEx(rLayoutCard, 18.0, st.glassStyle, NO);
+    NSDictionary *lhAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
+                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.78] };
+    NSDictionary *lrAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium],
+                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.58] };
+    [[NSString stringWithFormat:@"Keyboard Layout · %s", baldur_osk_layout_name(st.oskLayoutMode)]
+        drawAtPoint:NSMakePoint(pad + 14.0, y + 5.0) withAttributes:lhAttr];
+    NSString *gsRight = [NSString stringWithFormat:@"Glass · %s", baldur_osk_glass_style_name(st.glassStyle)];
+    NSSize gsSz = [gsRight sizeWithAttributes:lrAttr];
+    [gsRight drawAtPoint:NSMakePoint(pad + cw - 14.0 - gsSz.width, y + 5.0) withAttributes:lrAttr];
+
+    const int layOrder[4] = {
+        kBaldurOskLayoutFullQwerty, kBaldurOskLayoutTablet,
+        kBaldurOskLayoutPhone, kBaldurOskLayoutSplit
+    };
+    NSString *layNames[4] = { @"Full", @"Tablet", @"Phone", @"Split" };
+    CGFloat lSegW = (cw - 24.0 - 18.0) / 4.0;
+    for (int i = 0; i < 4; ++i) {
+        NSRect lr = NSMakeRect(pad + 12.0 + i * (lSegW + 6.0), y + 21.0, lSegW, 24.0);
+        BOOL sel = ((int)st.oskLayoutMode == layOrder[i]);
+        NSBezierPath *lp = [NSBezierPath bezierPathWithRoundedRect:lr xRadius:9.0 yRadius:9.0];
+        [(sel ? [baldurAccentBlue() colorWithAlphaComponent:0.86] : [NSColor colorWithWhite:1.0 alpha:0.12]) setFill];
+        [lp fill];
+        if (sel) {
+            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+            lp.lineWidth = 0.7;
+            [lp stroke];
+        }
+        NSDictionary *la = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:(sel ? NSFontWeightSemibold : NSFontWeightMedium)],
+                              NSForegroundColorAttributeName: [NSColor whiteColor] };
+        NSSize lsz = [layNames[i] sizeWithAttributes:la];
+        [layNames[i] drawAtPoint:NSMakePoint(round(NSMidX(lr) - lsz.width * 0.5), round(NSMidY(lr) - lsz.height * 0.5))
+                  withAttributes:la];
+    }
+    NSString *gNames[3] = { @"Liquid Glass", @"Clear", @"Dark" };
+    CGFloat gSegW = (cw - 24.0 - 12.0) / 3.0;
+    for (int i = 0; i < 3; ++i) {
+        NSRect gr = NSMakeRect(pad + 12.0 + i * (gSegW + 6.0), y + 49.0, gSegW, 23.0);
+        BOOL sel = ((int)st.glassStyle == i);
+        NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:gr xRadius:9.0 yRadius:9.0];
+        [(sel ? [baldurAccentBlue() colorWithAlphaComponent:0.86] : [NSColor colorWithWhite:1.0 alpha:0.12]) setFill];
+        [gp fill];
+        if (sel) {
+            [[NSColor colorWithWhite:1.0 alpha:0.35] setStroke];
+            gp.lineWidth = 0.7;
+            [gp stroke];
+        }
+        NSDictionary *ga = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:(sel ? NSFontWeightSemibold : NSFontWeightMedium)],
+                              NSForegroundColorAttributeName: [NSColor whiteColor] };
+        NSSize gsz = [gNames[i] sizeWithAttributes:ga];
+        [gNames[i] drawAtPoint:NSMakePoint(round(NSMidX(gr) - gsz.width * 0.5), round(NSMidY(gr) - gsz.height * 0.5))
+                withAttributes:ga];
+    }
+    y += 78.0 + gap;
+
     // Row 3: Touch Unlock
     NSRect rUnl = NSMakeRect(pad, y, cw, 46.0);
-    baldurDrawGlassCard(rUnl, 20.0, st.unlockEnabled ? 0.54 : 0.42, st.unlockEnabled ? 0.30 : 0.20);
+    baldurDrawGlassCardEx(rUnl, 20.0, st.glassStyle, st.unlockEnabled);
     [self drawCircleIcon:NSMakePoint(rUnl.origin.x + 23.0, NSMidY(rUnl)) radius:14.5
                   active:st.unlockEnabled symbol:@"lock.shield.fill" pt:13.0];
     [@"Touch Unlock" drawAtPoint:NSMakePoint(rUnl.origin.x + 44.0, y + 8.0) withAttributes:tAttr];
@@ -726,7 +806,7 @@ typedef struct {
 
     // Row 4: Tracking Speed + Scroll Speed sliders card
     NSRect rSliders = NSMakeRect(pad, y, cw, 78.0);
-    baldurDrawGlassCard(rSliders, 18.0, 0.46, 0.20);
+    baldurDrawGlassCardEx(rSliders, 18.0, st.glassStyle, NO);
     double trkFrac = (st.trackingSpeed - 0.40) / 1.80;
     double scrFrac = (st.scrollSpeed - 0.30) / 1.70;
     NSString *scrLabel = (st.scrollSpeed < 0.75) ? @"Fine" : (st.scrollSpeed > 1.35 ? @"Fast" : @"Medium");
@@ -755,7 +835,7 @@ typedef struct {
 
     // Row 7: Rotation 0/90/180/270 + Dynamic Volume Keys + Fade Anim + External Kbd Auto-Hide
     NSRect rRot = NSMakeRect(pad, y, cw, 124.0);
-    baldurDrawGlassCard(rRot, 18.0, 0.46, 0.20);
+    baldurDrawGlassCardEx(rRot, 18.0, st.glassStyle, NO);
     NSDictionary *hAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90] };
     NSDictionary *rAttr = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
@@ -797,7 +877,7 @@ typedef struct {
 
     // Row 8: Display Refresh Rate + HiDPI Scale
     NSRect rDisp = NSMakeRect(pad, y, cw, 76.0);
-    baldurDrawGlassCard(rDisp, 18.0, 0.46, 0.20);
+    baldurDrawGlassCardEx(rDisp, 18.0, st.glassStyle, NO);
     NSString *dispTitle = [NSString stringWithFormat:@"Refresh Rate · %d Hz", st.currentRefreshHz];
     [dispTitle drawAtPoint:NSMakePoint(pad + 14.0, y + 5.0) withAttributes:hAttr];
     NSString *scaleRight = [NSString stringWithFormat:@"HiDPI %d%%", st.currentScalePct];
@@ -840,8 +920,8 @@ typedef struct {
     // Row 9: Lock Now | Restart to Android
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
-    baldurDrawGlassCard(rLockNow, 18.0, 0.44, 0.20);
-    baldurDrawGlassCard(rReboot,  18.0, 0.44, 0.20);
+    baldurDrawGlassCardEx(rLockNow, 18.0, st.glassStyle, NO);
+    baldurDrawGlassCardEx(rReboot,  18.0, st.glassStyle, NO);
     NSArray<NSString *> *bSyms = @[ @"lock.fill", @"arrow.triangle.2.circlepath.circle" ];
     NSArray<NSString *> *bLbls = @[ @"Lock Screen", @"Restart" ];
     NSRect bRects[2] = { rLockNow, rReboot };
@@ -897,6 +977,8 @@ typedef struct {
         case kCCActToggleOsk:       [self.delegate ccToggleKeyboardManual]; break;
         case kCCActToggleDock:      [self.delegate ccToggleKeyboardDockMode]; break;
         case kCCActToggleAutoPopup: [self.delegate ccToggleAutoPopup]; break;
+        case kCCActOskLayout:       [self.delegate ccSelectOskLayoutMode:(BaldurOskLayoutMode)z.param]; break;
+        case kCCActGlassStyle:      [self.delegate ccSelectGlassStyle:(BaldurGlassStyle)z.param]; break;
         case kCCActUnlockRow:
             if (_state.unlockConfigured) [self.delegate ccToggleUnlockEnabled];
             else [self.delegate ccOpenUnlockSetup];
@@ -1107,7 +1189,8 @@ typedef struct {
     BaldurKeyableGlassPanel *_panel;
     BaldurCCScrollContainerView *_scrollContainer;
     BaldurCCInteractiveView *_ccView;
-    NSMutableArray<NSVisualEffectView *> *_cardBackdrops;
+    NSMutableArray<NSView *> *_cardBackdrops;
+    BaldurGlassStyle _lastGlassStyle;
     id _globalClickMonitor;
     id _localEventMonitor;
     NSTimeInterval _lastHideTime;
@@ -1117,7 +1200,12 @@ typedef struct {
 
 - (void)refreshState:(BaldurControlCenterState *)state {
     if (!_ccView) return;
+    BOOL glassChanged = (state && state.glassStyle != _lastGlassStyle);
     _ccView.state = state;
+    if (glassChanged) {
+        _lastGlassStyle = state.glassStyle;
+        [_ccView rebuildCardBackdrops:_cardBackdrops inHost:_scrollContainer.docHost];
+    }
     [_ccView setNeedsDisplay:YES];
 }
 
@@ -1159,6 +1247,7 @@ typedef struct {
                               | NSWindowCollectionBehaviorTransient;
 
     _cardBackdrops = [NSMutableArray array];
+    _lastGlassStyle = state ? state.glassStyle : kBaldurGlassLiquid;
     _scrollContainer = [[BaldurCCScrollContainerView alloc] initWithViewportFrame:NSMakeRect(0, 0, w, panelH)
                                                                     contentHeight:contentH];
     _ccView = [[BaldurCCInteractiveView alloc] initWithFrame:NSMakeRect(0, 0, w, contentH)];
@@ -1219,8 +1308,8 @@ typedef struct {
     if (_globalClickMonitor) { [NSEvent removeMonitor:_globalClickMonitor]; _globalClickMonitor = nil; }
     if (_localEventMonitor)  { [NSEvent removeMonitor:_localEventMonitor];  _localEventMonitor = nil; }
     [_scrollContainer stopMomentum];
-    for (NSVisualEffectView *v in _cardBackdrops) {
-        v.state = NSVisualEffectStateInactive;
+    for (NSView *v in _cardBackdrops) {
+        baldurSetGlassActive(v, NO);
     }
     [_cardBackdrops removeAllObjects];
     [_panel orderOut:nil];

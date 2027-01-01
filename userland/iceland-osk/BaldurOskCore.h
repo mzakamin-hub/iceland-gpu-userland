@@ -679,6 +679,194 @@ static inline bool baldur_cc_scrollbar_thumb(double scrollY, double contentH, do
     return true;
 }
 
+
+// -----------------------------------------------------------------------------
+// 9. Keyboard Layout Modes, Liquid Glass Styles & Virtual Trackpad Helpers
+// -----------------------------------------------------------------------------
+typedef enum {
+    kBaldurOskLayoutTablet     = 0,
+    kBaldurOskLayoutFullQwerty = 1,
+    kBaldurOskLayoutPhone      = 2,
+    kBaldurOskLayoutSplit      = 3,
+} BaldurOskLayoutMode;
+
+typedef enum {
+    kBaldurGlassLiquid = 0,
+    kBaldurGlassClear  = 1,
+    kBaldurGlassDark   = 2,
+} BaldurGlassStyle;
+
+typedef enum {
+    kBaldurPhoneSnapCenter = 0,
+    kBaldurPhoneSnapLeft   = 1,
+    kBaldurPhoneSnapRight  = 2,
+} BaldurPhoneSnap;
+
+static inline BaldurOskLayoutMode baldur_osk_normalize_layout(int v) {
+    if (v < 0 || v > 3) return kBaldurOskLayoutTablet;
+    return (BaldurOskLayoutMode)v;
+}
+
+static inline BaldurGlassStyle baldur_osk_normalize_glass_style(int v) {
+    if (v < 0 || v > 2) return kBaldurGlassLiquid;
+    return (BaldurGlassStyle)v;
+}
+
+static inline BaldurPhoneSnap baldur_osk_normalize_phone_snap(int v) {
+    if (v < 0 || v > 2) return kBaldurPhoneSnapCenter;
+    return (BaldurPhoneSnap)v;
+}
+
+static inline BaldurOskLayoutMode baldur_osk_next_layout(BaldurOskLayoutMode m) {
+    return (BaldurOskLayoutMode)(((int)baldur_osk_normalize_layout((int)m) + 1) % 4);
+}
+
+static inline BaldurGlassStyle baldur_osk_next_glass_style(BaldurGlassStyle s) {
+    return (BaldurGlassStyle)(((int)baldur_osk_normalize_glass_style((int)s) + 1) % 3);
+}
+
+static inline BaldurPhoneSnap baldur_osk_next_phone_snap(BaldurPhoneSnap s) {
+    return (BaldurPhoneSnap)(((int)baldur_osk_normalize_phone_snap((int)s) + 1) % 3);
+}
+
+static inline const char *baldur_osk_layout_name(BaldurOskLayoutMode m) {
+    switch (baldur_osk_normalize_layout((int)m)) {
+        case kBaldurOskLayoutFullQwerty: return "Full";
+        case kBaldurOskLayoutPhone:      return "Phone";
+        case kBaldurOskLayoutSplit:      return "Split";
+        case kBaldurOskLayoutTablet:
+        default:                         return "Tablet";
+    }
+}
+
+static inline const char *baldur_osk_glass_style_name(BaldurGlassStyle s) {
+    switch (baldur_osk_normalize_glass_style((int)s)) {
+        case kBaldurGlassClear:  return "Clear";
+        case kBaldurGlassDark:   return "Dark";
+        case kBaldurGlassLiquid:
+        default:                 return "Liquid";
+    }
+}
+
+static inline double baldur_clampd(double v, double lo, double hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+// Compute left/right glass half bounds in Split mode with a transparent center gap.
+static inline void baldur_osk_split_halves(double totalW, double padX,
+                                           double *leftX, double *leftW,
+                                           double *rightX, double *rightW) {
+    double inner = totalW - 2.0 * padX;
+    if (inner < 200.0) inner = 200.0;
+    double gap = baldur_clampd(inner * 0.28, 120.0, 380.0);
+    if (gap > inner * 0.42) gap = inner * 0.42;
+    double halfW = (inner - gap) * 0.5;
+    if (leftX)  *leftX  = padX;
+    if (leftW)  *leftW  = halfW;
+    if (rightX) *rightX = padX + halfW + gap;
+    if (rightW) *rightW = halfW;
+}
+
+static inline bool baldur_osk_point_in_split_gap(double x, double leftX, double leftW, double rightX) {
+    return (x > (leftX + leftW)) && (x < rightX);
+}
+
+// Compute OSK panel frame in AppKit bottom-left screen coordinates.
+static inline void baldur_osk_compute_panel_frame(BaldurOskLayoutMode layout,
+                                                  bool docked,
+                                                  BaldurPhoneSnap phoneSnap,
+                                                  double screenX, double screenY,
+                                                  double screenW, double screenH,
+                                                  double userW, double userH,
+                                                  double *outX, double *outY,
+                                                  double *outW, double *outH) {
+    BaldurOskLayoutMode mode = baldur_osk_normalize_layout((int)layout);
+    BaldurPhoneSnap snap = baldur_osk_normalize_phone_snap((int)phoneSnap);
+    double maxW = (screenW > 240.0) ? (screenW - 24.0) : screenW;
+    double w = 640.0, h = 250.0, x = screenX, y = screenY + 12.0;
+
+    if (mode == kBaldurOskLayoutFullQwerty) {
+        if (docked) {
+            w = baldur_clampd(maxW, 480.0, maxW);
+            h = baldur_clampd(screenH * 0.39, 300.0, 440.0);
+            x = screenX + (screenW - w) * 0.5;
+            y = screenY + 12.0;
+        } else {
+            double defW = baldur_clampd(screenW * 0.82, 760.0, 1120.0);
+            double defH = baldur_clampd(screenH * 0.34, 320.0, 380.0);
+            w = (userW >= 620.0) ? userW : defW;
+            h = (userH >= 280.0) ? userH : defH;
+            w = baldur_clampd(w, 600.0, maxW);
+            h = baldur_clampd(h, 280.0, 440.0);
+            x = screenX + (screenW - w) * 0.5;
+            y = screenY + 56.0;
+        }
+    } else if (mode == kBaldurOskLayoutPhone) {
+        w = baldur_clampd(400.0, 320.0, maxW);
+        h = baldur_clampd(screenH * 0.28, 255.0, 290.0);
+        if (snap == kBaldurPhoneSnapLeft) {
+            x = screenX + 16.0;
+        } else if (snap == kBaldurPhoneSnapRight) {
+            x = screenX + screenW - w - 16.0;
+        } else {
+            x = screenX + (screenW - w) * 0.5;
+        }
+        y = screenY + 64.0;
+    } else if (mode == kBaldurOskLayoutSplit) {
+        w = baldur_clampd(maxW, 480.0, 1180.0);
+        h = baldur_clampd(screenH * 0.30, 265.0, 310.0);
+        x = screenX + (screenW - w) * 0.5;
+        y = screenY + 16.0;
+    } else {
+        // Tablet (iPadOS 5-row)
+        if (docked) {
+            w = baldur_clampd(maxW, 420.0, maxW);
+            h = baldur_clampd(screenH * 0.34, 250.0, 360.0);
+            x = screenX + (screenW - w) * 0.5;
+            y = screenY + 12.0;
+        } else {
+            double defW = baldur_clampd(screenW * 0.68, 580.0, 860.0);
+            double defH = baldur_clampd(screenH * 0.28, 250.0, 310.0);
+            w = (userW >= 340.0) ? userW : defW;
+            h = (userH >= 205.0) ? userH : defH;
+            w = baldur_clampd(w, 340.0, maxW);
+            h = baldur_clampd(h, 205.0, 380.0);
+            x = screenX + screenW - w - 18.0;
+            y = screenY + 78.0;
+        }
+    }
+
+    if (x < screenX + 4.0) x = screenX + 4.0;
+    if (x + w > screenX + screenW - 4.0) x = screenX + screenW - w - 4.0;
+    if (y < screenY + 4.0) y = screenY + 4.0;
+
+    if (outX) *outX = x;
+    if (outY) *outY = y;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+}
+
+// Virtual Trackpad cursor delta with gentle acceleration and display-bounds clamping.
+// Uses pure algebraic math so host tests need no -lm dependency.
+static inline void baldur_trackpad_apply_delta(double curX, double curY,
+                                               double dx, double dy,
+                                               double gain,
+                                               double minX, double minY,
+                                               double maxX, double maxY,
+                                               double *outX, double *outY) {
+    double g = baldur_clampd(gain, 0.35, 2.60);
+    double speed = fabs(dx) + fabs(dy);
+    double accel = (speed <= 1.5) ? 0.85 : baldur_clampd(0.85 + (speed - 1.5) * 0.08, 0.85, 2.15);
+    double nx = curX + dx * g * accel;
+    double ny = curY + dy * g * accel;
+    double hiX = (maxX > minX) ? maxX : minX;
+    double hiY = (maxY > minY) ? maxY : minY;
+    if (outX) *outX = baldur_clampd(nx, minX, hiX);
+    if (outY) *outY = baldur_clampd(ny, minY, hiY);
+}
+
 #ifdef __cplusplus
 }
 #endif

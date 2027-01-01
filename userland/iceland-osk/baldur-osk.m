@@ -61,6 +61,15 @@ enum {
     kActLayer123,
     kActLayerSym,
     kActGlobe,
+    kActCapsLock,
+    kActLayoutTablet,
+    kActLayoutFull,
+    kActLayoutPhone,
+    kActLayoutSplit,
+    kActLayoutCycle,
+    kActGlassCycle,
+    kActPhoneSnapCycle,
+    kActTrackpadToggle,
     kActDismiss,
 };
 
@@ -237,18 +246,250 @@ static void onDeviceRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 // OPPO Pad Mini / iPadOS Liquid Glass Key Layouts
 // -----------------------------------------------------------------------------
 
-// Top Utility Bar (Normal: Cmd, Dock/Float, fn, ^C, ^D, ^L, ^R, Esc, Home, End)
+// Top Utility Bar (Tablet mode: layout switcher, glass style, trackpad, dock, fn, Cmd, Esc)
 static const KeySpec kTopBarMain[] = {
-    {NULL,   "command",          NULL, 0,    0,        0, 0, kActCmd,        1.00f, kStyleTopBar, 0},
-    {NULL,   "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.05f, kStyleAccent, 0},
-    {"fn",   NULL,               NULL, 0,    0,        0, 0, kActFn,         0.95f, kStyleTopBar, 0},
-    {"^C",   NULL,               NULL, 0x06, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^D",   NULL,               NULL, 0x07, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^L",   NULL,               NULL, 0x0F, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"^R",   NULL,               NULL, 0x15, kModCtrl, 0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {NULL,   "escape",           NULL, 0x29, 0,        0, 0, 0,              0.95f, kStyleTopBar, 0},
-    {"Home", NULL,               NULL, 0x4A, 0,        0, 0, 0,              1.18f, kStyleTopBar, 0},
-    {"End",  NULL,               NULL, 0x4D, 0,        0, 0, 0,              1.02f, kStyleTopBar, 0},
+    {NULL,     "escape",         NULL, 0x29, 0, 0, 0, 0,                  0.85f, kStyleTopBar, 0},
+    {"Full",   NULL,             NULL, 0,    0, 0, 0, kActLayoutFull,     0.95f, kStyleTopBar, 0},
+    {"Tab",    NULL,             NULL, 0,    0, 0, 0, kActLayoutTablet,   0.95f, kStyleTopBar, 0},
+    {"Phone",  NULL,             NULL, 0,    0, 0, 0, kActLayoutPhone,    1.00f, kStyleTopBar, 0},
+    {"Split",  NULL,             NULL, 0,    0, 0, 0, kActLayoutSplit,    0.95f, kStyleTopBar, 0},
+    {NULL,     "sparkles",       NULL, 0,    0, 0, 0, kActGlassCycle,     0.85f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
+    {"fn",     NULL,             NULL, 0,    0, 0, 0, kActFn,             0.85f, kStyleTopBar, 0},
+    {NULL,     "command",        NULL, 0,    0, 0, 0, kActCmd,            0.85f, kStyleTopBar, 0},
+    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 0.95f, kStyleAccent, 0},
+};
+
+// Phone Compact Top Utility Bar
+static const KeySpec kTopBarPhone[] = {
+    {NULL,     "escape",         NULL, 0x29, 0, 0, 0, 0,                  0.90f, kStyleTopBar, 0},
+    {"Layout", NULL,             NULL, 0,    0, 0, 0, kActLayoutCycle,    1.25f, kStyleTopBar, 0},
+    {"Snap",   NULL,             NULL, 0,    0, 0, 0, kActPhoneSnapCycle, 1.05f, kStyleTopBar, 0},
+    {NULL,     "sparkles",       NULL, 0,    0, 0, 0, kActGlassCycle,     0.90f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 0.90f, kStyleTopBar, 0},
+    {NULL,     "keyboard.chevron.compact.down",    NULL, 0, 0, 0, 0, kActDismiss,        1.00f, kStyleTopBar, 0},
+};
+
+// Full QWERTY Laptop 6-Row Layout (with F1-F12 layer under fn)
+static const KeySpec kFullRow0Main[] = {
+    {"Esc",    NULL,             NULL, 0x29, 0, 0, 0, 0,                  1.15f, kStyleTopBar, 0},
+    {"Full",   NULL,             NULL, 0,    0, 0, 0, kActLayoutFull,     1.10f, kStyleTopBar, 0},
+    {"Tablet", NULL,             NULL, 0,    0, 0, 0, kActLayoutTablet,   1.10f, kStyleTopBar, 0},
+    {"Phone",  NULL,             NULL, 0,    0, 0, 0, kActLayoutPhone,    1.10f, kStyleTopBar, 0},
+    {"Split",  NULL,             NULL, 0,    0, 0, 0, kActLayoutSplit,    1.10f, kStyleTopBar, 0},
+    {"^C",     NULL,             NULL, 0x06, kModCtrl, 0, 0, 0,           0.90f, kStyleTopBar, 0},
+    {"^D",     NULL,             NULL, 0x07, kModCtrl, 0, 0, 0,           0.90f, kStyleTopBar, 0},
+    {"Glass",  NULL,             NULL, 0,    0, 0, 0, kActGlassCycle,     1.05f, kStyleTopBar, 0},
+    {NULL,     "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 1.00f, kStyleTopBar, 0},
+    {NULL,     "rectangle.bottomthird.inset.filled", NULL, 0, 0, 0, 0, kActDockToggle, 1.00f, kStyleAccent, 0},
+    {NULL,     "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.05f, kStyleTopBar, 0},
+};
+static const KeySpec kFullRow0Fn[] = {
+    {"Esc", NULL, NULL, 0x29, 0, 0, 0, 0, 1.15f, kStyleTopBar, 0},
+    {"F1",  NULL, NULL, 0x3A, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F2",  NULL, NULL, 0x3B, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F3",  NULL, NULL, 0x3C, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F4",  NULL, NULL, 0x3D, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F5",  NULL, NULL, 0x3E, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F6",  NULL, NULL, 0x3F, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F7",  NULL, NULL, 0x40, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F8",  NULL, NULL, 0x41, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F9",  NULL, NULL, 0x42, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F10", NULL, NULL, 0x43, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F11", NULL, NULL, 0x44, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"F12", NULL, NULL, 0x45, 0, 0, 0, 0, 1.00f, kStyleTopBar, 0},
+    {"Del", NULL, NULL, 0x4C, 0, 0, 0, 0, 1.15f, kStyleTopBar, 1},
+};
+static const KeySpec kFullRow1[] = {
+    {"`", NULL, "~", 0x35, 0, 0x35, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"1", NULL, "!", 0x1E, 0, 0x1E, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"2", NULL, "@", 0x1F, 0, 0x1F, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"3", NULL, "#", 0x20, 0, 0x20, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"4", NULL, "$", 0x21, 0, 0x21, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"5", NULL, "%", 0x22, 0, 0x22, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"6", NULL, "^", 0x23, 0, 0x23, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"7", NULL, "&", 0x24, 0, 0x24, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"8", NULL, "*", 0x25, 0, 0x25, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"9", NULL, "(", 0x26, 0, 0x26, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"0", NULL, ")", 0x27, 0, 0x27, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"-", NULL, "_", 0x2D, 0, 0x2D, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"=", NULL, "+", 0x2E, 0, 0x2E, kModShift, 0, 1.00f, kStyleStd, 0},
+    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.55f, kStyleFunc, 1},
+};
+static const KeySpec kFullRow2[] = {
+    {"Tab", NULL, NULL, 0x2B, 0, 0, 0, 0, 1.45f, kStyleFunc, 0},
+    {"q", NULL, NULL, 0x14, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"w", NULL, NULL, 0x1A, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"e", NULL, NULL, 0x08, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"r", NULL, NULL, 0x15, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"t", NULL, NULL, 0x17, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"y", NULL, NULL, 0x1C, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"u", NULL, NULL, 0x18, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"i", NULL, NULL, 0x0C, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"o", NULL, NULL, 0x12, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"p", NULL, NULL, 0x13, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"[", NULL, "{",  0x2F, 0, 0x2F, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"]", NULL, "}",  0x30, 0, 0x30, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"\\", NULL, "|", 0x31, 0, 0x31, kModShift, 0, 1.10f, kStyleStd, 0},
+};
+static const KeySpec kFullRow3[] = {
+    {NULL, "capslock", NULL, 0, 0, 0, 0, kActCapsLock, 1.75f, kStyleFunc, 0},
+    {"a", NULL, NULL, 0x04, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"s", NULL, NULL, 0x16, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"d", NULL, NULL, 0x07, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"f", NULL, NULL, 0x09, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"g", NULL, NULL, 0x0A, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"h", NULL, NULL, 0x0B, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"j", NULL, NULL, 0x0D, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"k", NULL, NULL, 0x0E, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"l", NULL, NULL, 0x0F, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {";", NULL, ":",  0x33, 0, 0x33, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"'", NULL, "\"", 0x34, 0, 0x34, kModShift, 0, 1.00f, kStyleStd, 0},
+    {NULL, "return.left", NULL, 0x28, 0, 0, 0, 0, 1.80f, kStyleAccent, 0},
+};
+static const KeySpec kFullRow4[] = {
+    {NULL, "shift", NULL, 0, 0, 0, 0, kActShift, 2.25f, kStyleFunc, 0},
+    {"z", NULL, NULL, 0x1D, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"x", NULL, NULL, 0x1B, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"c", NULL, NULL, 0x06, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"v", NULL, NULL, 0x19, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"b", NULL, NULL, 0x05, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"n", NULL, NULL, 0x11, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"m", NULL, NULL, 0x10, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {",", NULL, "<",  0x36, 0, 0x36, kModShift, 0, 1.00f, kStyleStd, 0},
+    {".", NULL, ">",  0x37, 0, 0x37, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"/", NULL, "?",  0x38, 0, 0x38, kModShift, 0, 1.00f, kStyleStd, 0},
+    {NULL, "shift", NULL, 0, 0, 0, 0, kActShift, 2.30f, kStyleFunc, 0},
+};
+static const KeySpec kFullRow5[] = {
+    {"fn",   NULL,          NULL, 0,    0, 0, 0, kActFn,   1.00f, kStyleFunc,  0},
+    {"Ctrl", NULL,          NULL, 0,    0, 0, 0, kActCtrl, 1.05f, kStyleFunc,  0},
+    {NULL,   "option",      NULL, 0,    0, 0, 0, kActAlt,  1.05f, kStyleFunc,  0},
+    {NULL,   "command",     NULL, 0,    0, 0, 0, kActCmd,  1.25f, kStyleFunc,  0},
+    {" ",    NULL,          NULL, 0x2C, 0, 0, 0, 0,        5.15f, kStyleSpace, 0},
+    {NULL,   "command",     NULL, 0,    0, 0, 0, kActCmd,  1.20f, kStyleFunc,  0},
+    {NULL,   "option",      NULL, 0,    0, 0, 0, kActAlt,  1.00f, kStyleFunc,  0},
+    {NULL,   "arrow.left",  NULL, 0x50, 0, 0, 0, 0,        0.95f, kStyleFunc,  1},
+    {NULL,   "arrow.up",    NULL, 0x52, 0, 0, 0, 0,        0.95f, kStyleFunc,  1},
+    {NULL,   "arrow.down",  NULL, 0x51, 0, 0, 0, 0,        0.95f, kStyleFunc,  1},
+    {NULL,   "arrow.right", NULL, 0x4F, 0, 0, 0, 0,        0.95f, kStyleFunc,  1},
+};
+
+// Split Thumb-Typing Layout (Left Half | Right Half with transparent click-through center gap)
+static const KeySpec kSplitTopL[] = {
+    {NULL,     "escape",  NULL, 0x29, 0, 0, 0, 0,               1.00f, kStyleTopBar, 0},
+    {"Tab",    NULL,      NULL, 0x2B, 0, 0, 0, 0,               1.00f, kStyleTopBar, 0},
+    {"Layout", NULL,      NULL, 0,    0, 0, 0, kActLayoutCycle, 1.35f, kStyleTopBar, 0},
+    {NULL,     "sparkles",NULL, 0,    0, 0, 0, kActGlassCycle,  0.95f, kStyleTopBar, 0},
+};
+static const KeySpec kSplitTopR[] = {
+    {NULL, "rectangle.and.hand.point.up.left", NULL, 0, 0, 0, 0, kActTrackpadToggle, 1.00f, kStyleTopBar, 0},
+    {NULL, "arrow.left",  NULL, 0x50, 0, 0, 0, 0, 1.00f, kStyleTopBar, 1},
+    {NULL, "arrow.right", NULL, 0x4F, 0, 0, 0, 0, 1.00f, kStyleTopBar, 1},
+    {NULL, "keyboard.chevron.compact.down", NULL, 0, 0, 0, 0, kActDismiss, 1.15f, kStyleTopBar, 0},
+};
+static const KeySpec kSplitAbc1L[] = {
+    {"q", NULL, "1", 0x14, 0, 0x1E, 0, 0, 1.00f, kStyleStd, 0},
+    {"w", NULL, "2", 0x1A, 0, 0x1F, 0, 0, 1.00f, kStyleStd, 0},
+    {"e", NULL, "3", 0x08, 0, 0x20, 0, 0, 1.00f, kStyleStd, 0},
+    {"r", NULL, "4", 0x15, 0, 0x21, 0, 0, 1.00f, kStyleStd, 0},
+    {"t", NULL, "5", 0x17, 0, 0x22, 0, 0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitAbc1R[] = {
+    {"y", NULL, "6", 0x1C, 0, 0x23, 0, 0, 1.00f, kStyleStd, 0},
+    {"u", NULL, "7", 0x18, 0, 0x24, 0, 0, 1.00f, kStyleStd, 0},
+    {"i", NULL, "8", 0x0C, 0, 0x25, 0, 0, 1.00f, kStyleStd, 0},
+    {"o", NULL, "9", 0x12, 0, 0x26, 0, 0, 1.00f, kStyleStd, 0},
+    {"p", NULL, "0", 0x13, 0, 0x27, 0, 0, 1.00f, kStyleStd, 0},
+    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.15f, kStyleFunc, 1},
+};
+static const KeySpec kSplitAbc2L[] = {
+    {"a", NULL, "@", 0x04, 0, 0x1F, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"s", NULL, "#", 0x16, 0, 0x20, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"d", NULL, "$", 0x07, 0, 0x21, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"f", NULL, "&", 0x09, 0, 0x24, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"g", NULL, "*", 0x0A, 0, 0x25, kModShift, 0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitAbc2R[] = {
+    {"h", NULL, "(", 0x0B, 0, 0x26, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"j", NULL, ")", 0x0D, 0, 0x27, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"k", NULL, "'", 0x0E, 0, 0x34, 0,         0, 1.00f, kStyleStd, 0},
+    {"l", NULL, "\"",0x0F, 0, 0x34, kModShift, 0, 1.00f, kStyleStd, 0},
+    {NULL, "return.left", NULL, 0x28, 0, 0, 0, 0, 1.55f, kStyleAccent, 0},
+};
+static const KeySpec kSplitAbc3L[] = {
+    {NULL, "shift", NULL, 0, 0, 0, 0, kActShift, 1.25f, kStyleFunc, 0},
+    {"z", NULL, "%", 0x1D, 0, 0x22, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"x", NULL, "-", 0x1B, 0, 0x2D, 0,         0, 1.00f, kStyleStd, 0},
+    {"c", NULL, "+", 0x06, 0, 0x2E, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"v", NULL, "=", 0x19, 0, 0x2E, 0,         0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitAbc3R[] = {
+    {"b", NULL, "/", 0x05, 0, 0x38, 0,         0, 1.00f, kStyleStd, 0},
+    {"n", NULL, "!", 0x11, 0, 0x1E, kModShift, 0, 1.00f, kStyleStd, 0},
+    {"m", NULL, "?", 0x10, 0, 0x38, kModShift, 0, 1.00f, kStyleStd, 0},
+    {",", NULL, ";", 0x36, 0, 0x33, 0,         0, 0.95f, kStyleStd, 0},
+    {".", NULL, ":", 0x37, 0, 0x33, kModShift, 0, 0.95f, kStyleStd, 0},
+    {NULL, "shift", NULL, 0, 0, 0, 0, kActShift, 1.20f, kStyleFunc, 0},
+};
+static const KeySpec kSplitAbc4L[] = {
+    {"123", NULL, NULL, 0, 0, 0, 0, kActLayer123, 1.20f, kStyleFunc, 0},
+    {NULL, "globe", NULL, 0, 0, 0, 0, kActGlobe, 0.95f, kStyleFunc, 0},
+    {" ", NULL, NULL, 0x2C, 0, 0, 0, 0, 2.75f, kStyleSpace, 0},
+};
+static const KeySpec kSplitAbc4R[] = {
+    {" ", NULL, NULL, 0x2C, 0, 0, 0, 0, 2.75f, kStyleSpace, 0},
+    {"Ctrl", NULL, NULL, 0, 0, 0, 0, kActCtrl, 1.05f, kStyleFunc, 0},
+    {NULL, "command", NULL, 0, 0, 0, 0, kActCmd, 1.05f, kStyleFunc, 0},
+};
+static const KeySpec kSplitNum1L[] = {
+    {"1", NULL, NULL, 0x1E, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"2", NULL, NULL, 0x1F, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"3", NULL, NULL, 0x20, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"4", NULL, NULL, 0x21, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"5", NULL, NULL, 0x22, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitNum1R[] = {
+    {"6", NULL, NULL, 0x23, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"7", NULL, NULL, 0x24, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"8", NULL, NULL, 0x25, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"9", NULL, NULL, 0x26, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"0", NULL, NULL, 0x27, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {NULL, "delete.left", NULL, 0x2A, 0, 0, 0, 0, 1.15f, kStyleFunc, 1},
+};
+static const KeySpec kSplitNum2L[] = {
+    {"@", NULL, NULL, 0x1F, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"#", NULL, NULL, 0x20, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"$", NULL, NULL, 0x21, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"&", NULL, NULL, 0x24, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"*", NULL, NULL, 0x25, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitNum2R[] = {
+    {"(", NULL, NULL, 0x26, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {")", NULL, NULL, 0x27, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"-", NULL, NULL, 0x2D, 0,         0, 0, 0, 1.00f, kStyleStd, 0},
+    {"=", NULL, NULL, 0x2E, 0,         0, 0, 0, 1.00f, kStyleStd, 0},
+    {NULL, "return.left", NULL, 0x28, 0, 0, 0, 0, 1.55f, kStyleAccent, 0},
+};
+static const KeySpec kSplitNum3L[] = {
+    {"#+=", NULL, NULL, 0, 0, 0, 0, kActLayerSym, 1.25f, kStyleFunc, 0},
+    {"[", NULL, NULL, 0x2F, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"]", NULL, NULL, 0x30, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"{", NULL, NULL, 0x2F, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"}", NULL, NULL, 0x30, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+};
+static const KeySpec kSplitNum3R[] = {
+    {"/", NULL, NULL, 0x38, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"\\", NULL, NULL, 0x31, 0, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"?", NULL, NULL, 0x38, kModShift, 0, 0, 0, 1.00f, kStyleStd, 0},
+    {"!", NULL, NULL, 0x1E, kModShift, 0, 0, 0, 0.95f, kStyleStd, 0},
+    {";", NULL, NULL, 0x33, 0, 0, 0, 0, 0.95f, kStyleStd, 0},
+    {":", NULL, NULL, 0x33, kModShift, 0, 0, 0, 1.10f, kStyleStd, 0},
+};
+static const KeySpec kSplitNum4L[] = {
+    {"ABC", NULL, NULL, 0, 0, 0, 0, kActLayerABC, 1.20f, kStyleFunc, 0},
+    {NULL, "globe", NULL, 0, 0, 0, 0, kActGlobe, 0.95f, kStyleFunc, 0},
+    {" ", NULL, NULL, 0x2C, 0, 0, 0, 0, 2.75f, kStyleSpace, 0},
 };
 
 // Top Utility Bar when "fn" is active (Cmd, Dock/Float, fn, Tab, Ctrl, Opt, Up, Down, PgUp, PgDn)
@@ -435,8 +676,16 @@ typedef struct {
 @interface BaldurGlassKeyView : NSView
 @property (nonatomic, strong) BaldurHidKbd *hid;
 @property (nonatomic, assign) BOOL dockedMode;
+@property (nonatomic, assign) BaldurOskLayoutMode layoutMode;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
+@property (nonatomic, assign) BaldurPhoneSnap phoneSnap;
+@property (nonatomic, assign) BOOL trackpadActive;
 @property (nonatomic, copy) void (^onHideRequested)(void);
 @property (nonatomic, copy) void (^onToggleDockMode)(void);
+@property (nonatomic, copy) void (^onSelectLayoutMode)(BaldurOskLayoutMode mode);
+@property (nonatomic, copy) void (^onCycleGlassStyle)(void);
+@property (nonatomic, copy) void (^onCyclePhoneSnap)(void);
+@property (nonatomic, copy) void (^onToggleTrackpad)(void);
 @property (nonatomic, copy) void (^onUserResized)(NSSize newSize);
 - (void)handleDirectTouchEvent:(NSEvent *)event phase:(NSTouchPhase)phase;
 - (BOOL)hasActiveDirectContact;
@@ -477,10 +726,12 @@ typedef struct {
     BOOL _ctrlOn, _altOn, _cmdOn, _fnOn;
     NSTimeInterval _lastShiftTap;
 
-    DrawnKey _keys[64];
+    DrawnKey _keys[128];
     int _keyCount;
     NSRect _grabberRect;
     NSRect _resizeGripRect;
+    NSRect _splitLeftRect;
+    NSRect _splitRightRect;
 
     int _pressedIdx;
     BOOL _flickEngaged;
@@ -515,34 +766,147 @@ typedef struct {
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)hasActiveDirectContact { return _activeTouchId != nil; }
 
+- (NSView *)hitTest:(NSPoint)point {
+    if (_layoutMode == kBaldurOskLayoutSplit) {
+        NSPoint p = [self convertPoint:point fromView:self.superview];
+        double lx = 0, lw = 0, rx = 0, rw = 0;
+        baldur_osk_split_halves(self.bounds.size.width, 6.0, &lx, &lw, &rx, &rw);
+        if (baldur_osk_point_in_split_gap(p.x, lx, lw, rx)) return nil;
+    }
+    return [super hitTest:point];
+}
+
+- (void)appendRowKeys:(const KeySpec *)keys count:(int)count x:(CGFloat)x y:(CGFloat)y width:(CGFloat)w height:(CGFloat)h gapX:(CGFloat)gapX {
+    if (count <= 0 || w <= 10.0) return;
+    float totalW = 0.0f;
+    for (int i = 0; i < count; ++i) totalW += keys[i].weight;
+    CGFloat usableW = w - gapX * (count - 1);
+    CGFloat cx = x;
+    for (int i = 0; i < count && _keyCount < 128; ++i) {
+        CGFloat kw = usableW * (keys[i].weight / totalW);
+        _keys[_keyCount].rect = NSMakeRect(cx, y, kw, h);
+        _keys[_keyCount].spec = keys[i];
+        _keyCount++;
+        cx += kw + gapX;
+    }
+}
+
 - (void)buildLayout {
     _keyCount = 0;
+    _splitLeftRect = NSZeroRect;
+    _splitRightRect = NSZeroRect;
     NSRect b = self.bounds;
-    CGFloat padX = self.dockedMode ? 10.0 : 8.0;
+    BaldurOskLayoutMode mode = baldur_osk_normalize_layout((int)_layoutMode);
+
+    if (mode == kBaldurOskLayoutSplit) {
+        double lx = 0, lw = 0, rx = 0, rw = 0;
+        baldur_osk_split_halves(b.size.width, 6.0, &lx, &lw, &rx, &rw);
+        _splitLeftRect  = NSMakeRect(lx, 0, lw, b.size.height);
+        _splitRightRect = NSMakeRect(rx, 0, rw, b.size.height);
+
+        CGFloat innerPad = 8.0, padTop = 8.0, padBot = 10.0, gapX = 4.5, gapY = 5.5;
+        CGFloat availH = b.size.height - padTop - padBot - gapY * 4.0;
+        CGFloat topBarH = round(MAX(22.0, availH * 0.145));
+        CGFloat mainRowH = floor((availH - topBarH) / 4.0);
+
+        RowSpec L[5], R[5];
+        L[0] = (RowSpec){ kSplitTopL, (int)(sizeof(kSplitTopL)/sizeof(KeySpec)), 0.0f };
+        R[0] = (RowSpec){ kSplitTopR, (int)(sizeof(kSplitTopR)/sizeof(KeySpec)), 0.0f };
+        if (_layer == 0) {
+            L[1] = (RowSpec){ kSplitAbc1L, (int)(sizeof(kSplitAbc1L)/sizeof(KeySpec)), 0.0f };
+            R[1] = (RowSpec){ kSplitAbc1R, (int)(sizeof(kSplitAbc1R)/sizeof(KeySpec)), 0.0f };
+            L[2] = (RowSpec){ kSplitAbc2L, (int)(sizeof(kSplitAbc2L)/sizeof(KeySpec)), 6.0f };
+            R[2] = (RowSpec){ kSplitAbc2R, (int)(sizeof(kSplitAbc2R)/sizeof(KeySpec)), 0.0f };
+            L[3] = (RowSpec){ kSplitAbc3L, (int)(sizeof(kSplitAbc3L)/sizeof(KeySpec)), 0.0f };
+            R[3] = (RowSpec){ kSplitAbc3R, (int)(sizeof(kSplitAbc3R)/sizeof(KeySpec)), 0.0f };
+            L[4] = (RowSpec){ kSplitAbc4L, (int)(sizeof(kSplitAbc4L)/sizeof(KeySpec)), 0.0f };
+            R[4] = (RowSpec){ kSplitAbc4R, (int)(sizeof(kSplitAbc4R)/sizeof(KeySpec)), 0.0f };
+        } else {
+            L[1] = (RowSpec){ kSplitNum1L, (int)(sizeof(kSplitNum1L)/sizeof(KeySpec)), 0.0f };
+            R[1] = (RowSpec){ kSplitNum1R, (int)(sizeof(kSplitNum1R)/sizeof(KeySpec)), 0.0f };
+            L[2] = (RowSpec){ kSplitNum2L, (int)(sizeof(kSplitNum2L)/sizeof(KeySpec)), 0.0f };
+            R[2] = (RowSpec){ kSplitNum2R, (int)(sizeof(kSplitNum2R)/sizeof(KeySpec)), 0.0f };
+            L[3] = (RowSpec){ kSplitNum3L, (int)(sizeof(kSplitNum3L)/sizeof(KeySpec)), 0.0f };
+            R[3] = (RowSpec){ kSplitNum3R, (int)(sizeof(kSplitNum3R)/sizeof(KeySpec)), 0.0f };
+            L[4] = (RowSpec){ kSplitNum4L, (int)(sizeof(kSplitNum4L)/sizeof(KeySpec)), 0.0f };
+            R[4] = (RowSpec){ kSplitAbc4R, (int)(sizeof(kSplitAbc4R)/sizeof(KeySpec)), 0.0f };
+        }
+        CGFloat y = padTop;
+        for (int r = 0; r < 5; ++r) {
+            CGFloat rh = (r == 0) ? topBarH : mainRowH;
+            [self appendRowKeys:L[r].keys count:L[r].count
+                              x:lx + innerPad + L[r].sideInset y:y
+                          width:lw - 2.0 * innerPad - L[r].sideInset height:rh gapX:gapX];
+            [self appendRowKeys:R[r].keys count:R[r].count
+                              x:rx + innerPad + R[r].sideInset y:y
+                          width:rw - 2.0 * innerPad - R[r].sideInset height:rh gapX:gapX];
+            y += rh + gapY;
+        }
+        _grabberRect = NSZeroRect;
+        _resizeGripRect = NSZeroRect;
+        return;
+    }
+
+    if (mode == kBaldurOskLayoutFullQwerty) {
+        CGFloat padX = self.dockedMode ? 10.0 : 8.0;
+        CGFloat padTop = 7.0;
+        CGFloat grabH = self.dockedMode ? 6.0 : 12.0;
+        CGFloat gapX = self.dockedMode ? 5.5 : 4.5;
+        CGFloat gapY = self.dockedMode ? 5.5 : 4.5;
+        RowSpec rows[6];
+        rows[0] = _fnOn
+            ? (RowSpec){ kFullRow0Fn, (int)(sizeof(kFullRow0Fn)/sizeof(KeySpec)), 0.0f }
+            : (RowSpec){ kFullRow0Main, (int)(sizeof(kFullRow0Main)/sizeof(KeySpec)), 0.0f };
+        rows[1] = (RowSpec){ kFullRow1, (int)(sizeof(kFullRow1)/sizeof(KeySpec)), 0.0f };
+        rows[2] = (RowSpec){ kFullRow2, (int)(sizeof(kFullRow2)/sizeof(KeySpec)), 0.0f };
+        rows[3] = (RowSpec){ kFullRow3, (int)(sizeof(kFullRow3)/sizeof(KeySpec)), 0.0f };
+        rows[4] = (RowSpec){ kFullRow4, (int)(sizeof(kFullRow4)/sizeof(KeySpec)), 0.0f };
+        rows[5] = (RowSpec){ kFullRow5, (int)(sizeof(kFullRow5)/sizeof(KeySpec)), 0.0f };
+
+        CGFloat availH = b.size.height - padTop - grabH - gapY * 5.0;
+        CGFloat topBarH = round(MAX(22.0, availH * 0.12));
+        CGFloat mainRowH = floor((availH - topBarH) / 5.0);
+        CGFloat y = padTop;
+        for (int r = 0; r < 6; ++r) {
+            CGFloat rh = (r == 0) ? topBarH : mainRowH;
+            [self appendRowKeys:rows[r].keys count:rows[r].count
+                              x:padX y:y width:b.size.width - 2.0 * padX height:rh gapX:gapX];
+            y += rh + gapY;
+        }
+        _grabberRect = NSMakeRect(b.size.width * 0.5 - 32.0, b.size.height - 9.0, 64.0, 4.0);
+        _resizeGripRect = NSMakeRect(b.size.width - 18.0, b.size.height - 18.0, 18.0, 18.0);
+        return;
+    }
+
+    // Tablet or Phone mode (5 rows)
+    BOOL isPhone = (mode == kBaldurOskLayoutPhone);
+    CGFloat padX = isPhone ? 6.0 : (self.dockedMode ? 10.0 : 8.0);
     CGFloat padTop = 7.0;
-    CGFloat grabH = self.dockedMode ? 4.0 : 12.0;
-    CGFloat gapX = self.dockedMode ? 6.0 : 4.5;
-    CGFloat gapY = self.dockedMode ? 6.5 : 5.0;
+    CGFloat grabH = (self.dockedMode && !isPhone) ? 4.0 : 12.0;
+    CGFloat gapX = isPhone ? 3.5 : (self.dockedMode ? 6.0 : 4.5);
+    CGFloat gapY = isPhone ? 4.5 : (self.dockedMode ? 6.5 : 5.0);
 
     RowSpec rows[5];
-    if (_fnOn) {
+    if (isPhone) {
+        rows[0] = (RowSpec){ kTopBarPhone, (int)(sizeof(kTopBarPhone)/sizeof(KeySpec)), 0.0f };
+    } else if (_fnOn) {
         rows[0] = (RowSpec){ kTopBarFn, (int)(sizeof(kTopBarFn)/sizeof(KeySpec)), 0.0f };
     } else {
         rows[0] = (RowSpec){ kTopBarMain, (int)(sizeof(kTopBarMain)/sizeof(KeySpec)), 0.0f };
     }
     if (_layer == 0) {
         rows[1] = (RowSpec){ kAbcRow1, (int)(sizeof(kAbcRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kAbcRow2, (int)(sizeof(kAbcRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
+        rows[2] = (RowSpec){ kAbcRow2, (int)(sizeof(kAbcRow2)/sizeof(KeySpec)), (!isPhone && self.dockedMode) ? 12.0f : 4.0f };
         rows[3] = (RowSpec){ kAbcRow3, (int)(sizeof(kAbcRow3)/sizeof(KeySpec)), 0.0f };
         rows[4] = (RowSpec){ kAbcRow4, (int)(sizeof(kAbcRow4)/sizeof(KeySpec)), 0.0f };
     } else if (_layer == 1) {
         rows[1] = (RowSpec){ kNumRow1, (int)(sizeof(kNumRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kNumRow2, (int)(sizeof(kNumRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
+        rows[2] = (RowSpec){ kNumRow2, (int)(sizeof(kNumRow2)/sizeof(KeySpec)), (!isPhone && self.dockedMode) ? 12.0f : 4.0f };
         rows[3] = (RowSpec){ kNumRow3, (int)(sizeof(kNumRow3)/sizeof(KeySpec)), 0.0f };
         rows[4] = (RowSpec){ kNumRow4, (int)(sizeof(kNumRow4)/sizeof(KeySpec)), 0.0f };
     } else {
         rows[1] = (RowSpec){ kSymRow1, (int)(sizeof(kSymRow1)/sizeof(KeySpec)), 0.0f };
-        rows[2] = (RowSpec){ kSymRow2, (int)(sizeof(kSymRow2)/sizeof(KeySpec)), self.dockedMode ? 12.0f : 5.0f };
+        rows[2] = (RowSpec){ kSymRow2, (int)(sizeof(kSymRow2)/sizeof(KeySpec)), (!isPhone && self.dockedMode) ? 12.0f : 4.0f };
         rows[3] = (RowSpec){ kSymRow3, (int)(sizeof(kSymRow3)/sizeof(KeySpec)), 0.0f };
         rows[4] = (RowSpec){ kNumRow4, (int)(sizeof(kNumRow4)/sizeof(KeySpec)), 0.0f };
     }
@@ -554,35 +918,31 @@ typedef struct {
 
     for (int r = 0; r < 5; ++r) {
         CGFloat rowH = (r == 0) ? topBarH : mainRowH;
-        float totalW = 0.0f;
-        for (int i = 0; i < rows[r].count; ++i) totalW += rows[r].keys[i].weight;
         CGFloat innerX = padX + rows[r].sideInset;
         CGFloat innerW = b.size.width - 2.0 * padX - rows[r].sideInset;
-        CGFloat usableW = innerW - gapX * (rows[r].count - 1);
-        CGFloat x = innerX;
-        for (int i = 0; i < rows[r].count && _keyCount < 64; ++i) {
-            CGFloat kw = usableW * (rows[r].keys[i].weight / totalW);
-            _keys[_keyCount].rect = NSMakeRect(x, y, kw, rowH);
-            _keys[_keyCount].spec = rows[r].keys[i];
-            _keyCount++;
-            x += kw + gapX;
-        }
+        [self appendRowKeys:rows[r].keys count:rows[r].count
+                          x:innerX y:y width:innerW height:rowH gapX:gapX];
         y += rowH + gapY;
     }
 
-    // Bottom drag grabber capsule (floating mode) + subtle bottom-right resize grip
     _grabberRect = NSMakeRect(b.size.width * 0.5 - 32.0, b.size.height - 9.0, 64.0, 4.0);
     _resizeGripRect = NSMakeRect(b.size.width - 18.0, b.size.height - 18.0, 18.0, 18.0);
 }
 
 - (BOOL)isKeyActive:(const KeySpec *)sp {
     switch (sp->action) {
-        case kActShift: return _shiftState > 0;
-        case kActCtrl:  return _ctrlOn;
-        case kActAlt:   return _altOn;
-        case kActCmd:   return _cmdOn;
-        case kActFn:    return _fnOn;
-        default:        return NO;
+        case kActShift:          return _shiftState > 0;
+        case kActCapsLock:       return _shiftState == 2;
+        case kActCtrl:           return _ctrlOn;
+        case kActAlt:            return _altOn;
+        case kActCmd:            return _cmdOn;
+        case kActFn:             return _fnOn;
+        case kActLayoutTablet:   return _layoutMode == kBaldurOskLayoutTablet;
+        case kActLayoutFull:     return _layoutMode == kBaldurOskLayoutFullQwerty;
+        case kActLayoutPhone:    return _layoutMode == kBaldurOskLayoutPhone;
+        case kActLayoutSplit:    return _layoutMode == kBaldurOskLayoutSplit;
+        case kActTrackpadToggle: return _trackpadActive;
+        default:                 return NO;
     }
 }
 
@@ -591,24 +951,18 @@ typedef struct {
     [self buildLayout];
     NSRect b = self.bounds;
 
-    // Rich dark glass card backing + subtle Liquid Glass top specular sheen + crisp inner hairline border
-    NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
-                                                          xRadius:18.0 yRadius:18.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.86] setFill];
-    [outer fill];
-    NSGradient *sheen = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.13]
-                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
-    [NSGraphicsContext saveGraphicsState];
-    [outer addClip];
-    [sheen drawInRect:NSMakeRect(0, 0, b.size.width, 32.0) angle:90.0];
-    [NSGraphicsContext restoreGraphicsState];
+    BaldurGlassStyle gst = baldur_osk_normalize_glass_style((int)_glassStyle);
+    NSShadow *tsh = baldurGlassTextShadow(gst);
 
-    [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
-    outer.lineWidth = 1.0;
-    [outer stroke];
+    if (_layoutMode == kBaldurOskLayoutSplit) {
+        if (!NSIsEmptyRect(_splitLeftRect))  baldurDrawGlassCardEx(_splitLeftRect,  22.0, gst, NO);
+        if (!NSIsEmptyRect(_splitRightRect)) baldurDrawGlassCardEx(_splitRightRect, 22.0, gst, NO);
+    } else {
+        baldurDrawGlassCardEx(b, 20.0, gst, NO);
+    }
 
-    CGFloat scale = MAX(0.75, MIN(1.35, b.size.height / 238.0));
+    CGFloat scale = MAX(0.75, MIN(1.30, b.size.height / ((_layoutMode == kBaldurOskLayoutFullQwerty) ? 310.0 : 238.0)));
+    if (_layoutMode == kBaldurOskLayoutPhone) scale = MIN(scale, 0.96);
 
     for (int i = 0; i < _keyCount; ++i) {
         NSRect kr = _keys[i].rect;
@@ -617,60 +971,12 @@ typedef struct {
         BOOL active = [self isKeyActive:sp];
         BOOL flicking = (pressed && _flickEngaged && sp->flickLabel != NULL);
 
-        CGFloat corner = (sp->style == kStyleTopBar) ? 6.5 : 7.5;
-        NSColor *fill = nil;
-        NSColor *stroke = nil;
-        NSColor *fg = [NSColor colorWithWhite:0.98 alpha:0.96];
+        CGFloat corner = (sp->style == kStyleTopBar) ? 7.0 : 8.5;
+        NSColor *fg = (sp->style == kStyleAccent || active)
+            ? [NSColor whiteColor]
+            : [NSColor colorWithWhite:0.99 alpha:0.96];
 
-        if (sp->style == kStyleAccent) {
-            // Bright iOS/iPadOS blue Return & Floating/Docked mode button
-            fill = pressed
-                ? [NSColor colorWithSRGBRed:0.26 green:0.65 blue:1.00 alpha:0.98]
-                : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:0.92];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
-            fg = [NSColor whiteColor];
-        } else if (active) {
-            fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
-            fg = [NSColor whiteColor];
-        } else if (sp->style == kStyleTopBar) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
-                : [NSColor colorWithWhite:1.0 alpha:0.10];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
-            fg = [NSColor colorWithWhite:0.96 alpha:0.92];
-        } else if (sp->style == kStyleFunc) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
-                : [NSColor colorWithWhite:0.08 alpha:0.26];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
-            fg = [NSColor colorWithWhite:0.96 alpha:0.94];
-        } else if (sp->style == kStyleSpace) {
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.36]
-                : [NSColor colorWithWhite:1.0 alpha:0.16];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
-            fg = [NSColor colorWithWhite:0.95 alpha:0.86];
-        } else {
-            // Standard glass keycap
-            fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.42]
-                : [NSColor colorWithWhite:1.0 alpha:0.20];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
-        }
-
-        // Subtle bottom keycap bevel shadow
-        NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.0, kr.size.width, kr.size.height)
-                                                                xRadius:corner yRadius:corner];
-        [[NSColor colorWithWhite:0.0 alpha:0.28] setFill];
-        [shadowP fill];
-
-        NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:kr xRadius:corner yRadius:corner];
-        [fill setFill];
-        [kp fill];
-        [stroke setStroke];
-        kp.lineWidth = 0.6;
-        [kp stroke];
+        baldurDrawLiquidKeycap(kr, corner, gst, sp->style, active, pressed);
 
         // Draw top-left secondary flick hint (e.g. 1..0, @#$&*()'"+-/!?)
         if (sp->flickLabel) {
@@ -729,7 +1035,16 @@ typedef struct {
                 : ((txt.length > 1) ? round(11.5 * scale) : round(15.5 * scale));
             NSFont *font = [NSFont systemFontOfSize:pt
                                              weight:(sp->style == kStyleStd ? NSFontWeightRegular : NSFontWeightMedium)];
-            NSDictionary *attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg };
+            if (sp->action == kActPhoneSnapCycle) {
+                txt = (_phoneSnap == kBaldurPhoneSnapLeft) ? @"◀ Snap"
+                    : ((_phoneSnap == kBaldurPhoneSnapRight) ? @"Snap ▶" : @"● Center");
+            } else if (sp->action == kActGlassCycle) {
+                txt = [NSString stringWithUTF8String:baldur_osk_glass_style_name(gst)];
+            } else if (sp->action == kActLayoutCycle) {
+                txt = [NSString stringWithUTF8String:baldur_osk_layout_name(_layoutMode)];
+            }
+            NSMutableDictionary *attrs = [@{ NSFontAttributeName: font, NSForegroundColorAttributeName: fg } mutableCopy];
+            if (tsh) attrs[NSShadowAttributeName] = tsh;
             NSSize tsz = [txt sizeWithAttributes:attrs];
             CGFloat yOff = (sp->flickLabel != NULL) ? 3.5 * scale : 0.0;
             [txt drawAtPoint:NSMakePoint(kr.origin.x + (kr.size.width - tsz.width) * 0.5,
@@ -739,7 +1054,7 @@ typedef struct {
     }
 
     // Bottom iPadOS grabber pill in floating mode + subtle HID connection status dot
-    if (!self.dockedMode) {
+    if (!self.dockedMode && _layoutMode != kBaldurOskLayoutSplit && !NSIsEmptyRect(_grabberRect)) {
         NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:_grabberRect xRadius:2.0 yRadius:2.0];
         [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
         [gp fill];
@@ -776,6 +1091,34 @@ typedef struct {
             case kActLayerABC: _layer = 0; [self setNeedsDisplay:YES]; return;
             case kActLayer123: _layer = 1; [self setNeedsDisplay:YES]; return;
             case kActLayerSym: _layer = 2; [self setNeedsDisplay:YES]; return;
+            case kActCapsLock:
+                _shiftState = (_shiftState == 2) ? 0 : 2;
+                [self setNeedsDisplay:YES];
+                return;
+            case kActLayoutTablet:
+                if (self.onSelectLayoutMode) self.onSelectLayoutMode(kBaldurOskLayoutTablet);
+                return;
+            case kActLayoutFull:
+                if (self.onSelectLayoutMode) self.onSelectLayoutMode(kBaldurOskLayoutFullQwerty);
+                return;
+            case kActLayoutPhone:
+                if (self.onSelectLayoutMode) self.onSelectLayoutMode(kBaldurOskLayoutPhone);
+                return;
+            case kActLayoutSplit:
+                if (self.onSelectLayoutMode) self.onSelectLayoutMode(kBaldurOskLayoutSplit);
+                return;
+            case kActLayoutCycle:
+                if (self.onSelectLayoutMode) self.onSelectLayoutMode(baldur_osk_next_layout(_layoutMode));
+                return;
+            case kActGlassCycle:
+                if (self.onCycleGlassStyle) self.onCycleGlassStyle();
+                return;
+            case kActPhoneSnapCycle:
+                if (self.onCyclePhoneSnap) self.onCyclePhoneSnap();
+                return;
+            case kActTrackpadToggle:
+                if (self.onToggleTrackpad) self.onToggleTrackpad();
+                return;
             case kActDockToggle:
                 if (self.onToggleDockMode) self.onToggleDockMode();
                 return;
@@ -1004,6 +1347,7 @@ typedef struct {
 // Liquid Glass Floating Pill Button (Summon Keyboard)
 // -----------------------------------------------------------------------------
 @interface BaldurGlassPillView : NSView
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @property (nonatomic, copy) void (^onTap)(void);
 @end
 
@@ -1025,11 +1369,7 @@ typedef struct {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSRect r = NSInsetRect(self.bounds, 1.0, 1.0);
-    NSBezierPath *p = [NSBezierPath bezierPathWithOvalInRect:r];
-    [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
-    p.lineWidth = 1.0;
-    [p stroke];
+    baldurDrawGlassCardEx(self.bounds, self.bounds.size.height * 0.5, _glassStyle, NO);
 
     NSImage *img = baldurSymbolImage(@"keyboard", 18.0, NSFontWeightMedium, [NSColor colorWithWhite:0.98 alpha:0.95]);
     if (img) {
@@ -1320,6 +1660,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 @interface BaldurVolOsdView : NSView
 @property (nonatomic, assign) int levelPct;
 @property (nonatomic, copy) NSString *subtitle;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @end
 
 @implementation BaldurVolOsdView
@@ -1327,7 +1668,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    baldurDrawGlassCard(b, 22.0, 0.72, 0.24);
+    baldurDrawGlassCardEx(b, 22.0, _glassStyle, NO);
 
     NSString *sym = (_levelPct <= 0) ? @"speaker.slash.fill" : (_levelPct < 40 ? @"speaker.wave.1.fill" : @"speaker.wave.3.fill");
     NSImage *icon = baldurSymbolImage(sym, 19.0, NSFontWeightMedium, [NSColor whiteColor]);
@@ -1363,6 +1704,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 @property (nonatomic, copy) NSString *symbolName;
 @property (nonatomic, copy) NSString *titleText;
 @property (nonatomic, copy) NSString *subtitleText;
+@property (nonatomic, assign) BaldurGlassStyle glassStyle;
 @end
 
 @implementation BaldurRotHudView
@@ -1370,7 +1712,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    baldurDrawGlassCard(b, b.size.height * 0.5, 0.56, 0.28);
+    baldurDrawGlassCardEx(b, b.size.height * 0.5, _glassStyle, NO);
 
     // Crisp 40x40 white circular badge with iOS blue SF Symbol
     CGFloat badgeD = 40.0;
@@ -1430,21 +1772,24 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
     BaldurTrackpadOverlayController *_trackpadOverlay;
 
     NSPanel *_kbdPanel;
-    NSVisualEffectView *_kbdGlass;
+    NSView *_kbdGlass;
+    NSView *_kbdSplitLeftGlass;
+    NSView *_kbdSplitRightGlass;
     BaldurGlassKeyView *_kbdView;
     NSPanel *_pillPanel;
-    NSVisualEffectView *_pillGlass;
+    NSView *_pillGlass;
+    BaldurGlassPillView *_pillView;
 
     dispatch_queue_t _axQueue;
     volatile int32_t _axBusy;
 
     NSPanel *_volPanel;
-    NSVisualEffectView *_volGlass;
+    NSView *_volGlass;
     BaldurVolOsdView *_volView;
     NSTimer *_volHideTimer;
 
     NSPanel *_rotHudPanel;
-    NSVisualEffectView *_rotHudGlass;
+    NSView *_rotHudGlass;
     BaldurRotHudView *_rotHudView;
     NSTimer *_rotHudTimer;
 
@@ -1453,6 +1798,9 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
 
     BOOL _visible;
     BOOL _docked;
+    BaldurOskLayoutMode _layoutMode;
+    BaldurGlassStyle _glassStyle;
+    BaldurPhoneSnap _phoneSnap;
     BOOL _trackpadMode;
     BOOL _rotLocked;
     BOOL _autoPopupEnabled;
@@ -1531,6 +1879,8 @@ static int64_t baldurSystemScreenLockGraceSeconds(void) {
     st.trackpadMode = _trackpadMode;
     st.oskVisible = _visible;
     st.oskDocked = _docked;
+    st.oskLayoutMode = _layoutMode;
+    st.glassStyle = _glassStyle;
     st.autoPopupEnabled = _autoPopupEnabled;
     st.hideOskOnExternalKbd = _hideOskOnExternalKbd;
     st.externalKbdConnected = _extKbdMonitor.externalKeyboardConnected;
@@ -1755,8 +2105,8 @@ static int baldurOrientToDeg(int orient) {
 - (void)showRotationHud:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol {
     if (getuid() == 0 || _lockScreen.locked) return;
     if (!_rotHudPanel) {
-        NSVisualEffectView *rg = nil;
-        _rotHudPanel = baldurMakeGlassPanel(NSMakeRect(0, 0, 330, 62), 31.0, NO, &rg);
+        NSView *rg = nil;
+        _rotHudPanel = baldurMakeGlassPanelEx(NSMakeRect(0, 0, 330, 62), 31.0, NO, _glassStyle, &rg);
         _rotHudGlass = rg;
         _rotHudPanel.level = NSPopUpMenuWindowLevel + 2;
         _rotHudView = [[BaldurRotHudView alloc] initWithFrame:rg.bounds];
@@ -1764,6 +2114,8 @@ static int baldurOrientToDeg(int orient) {
         [rg addSubview:_rotHudView];
     }
     _rotHudView.symbolName = symbol;
+    _rotHudView.glassStyle = _glassStyle;
+    baldurApplyGlassStyleToContainer(_rotHudGlass, 31.0, _glassStyle, YES);
     _rotHudView.titleText = title;
     _rotHudView.subtitleText = subtitle;
     [_rotHudView setNeedsDisplay:YES];
@@ -1775,7 +2127,7 @@ static int baldurOrientToDeg(int orient) {
     [_rotHudPanel setFrame:NSMakeRect(round(vf.origin.x + (vf.size.width - w) * 0.5),
                                       round(vf.origin.y + 42.0), w, h)
                    display:YES];
-    _rotHudGlass.state = NSVisualEffectStateActive;
+    baldurSetGlassActive(_rotHudGlass, YES);
     _rotHudPanel.alphaValue = 0.0;
     [_rotHudPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -1794,7 +2146,7 @@ static int baldurOrientToDeg(int orient) {
             s->_rotHudPanel.animator.alphaValue = 0.0;
         } completionHandler:^{
             if (s->_rotHudPanel.alphaValue < 0.05) {
-                s->_rotHudGlass.state = NSVisualEffectStateInactive;
+                baldurSetGlassActive(s->_rotHudGlass, NO);
                 [s->_rotHudPanel orderOut:nil];
             }
         }];
@@ -1955,6 +2307,7 @@ static int baldurOrientToDeg(int orient) {
     _trackpadOverlay.tapToClick = _tapToClick;
     _trackpadOverlay.twoFingerRightClick = _twoFingerRightClick;
     _trackpadOverlay.tapDrag = _tapDrag;
+    _trackpadOverlay.glassStyle = _glassStyle;
     [_trackpadOverlay syncSettings];
 }
 
@@ -1964,8 +2317,11 @@ static int baldurOrientToDeg(int orient) {
 - (void)ccSelectDirectTouch:(BOOL)directTouch {
     _trackpadMode = !directTouch;
     [[NSUserDefaults standardUserDefaults] setBool:_trackpadMode forKey:@"BaldurTrackpadMode"];
+    _trackpadOverlay.glassStyle = _glassStyle;
     if (_trackpadMode) [_trackpadOverlay show];
     else [_trackpadOverlay hide];
+    _kbdView.trackpadActive = _trackpadMode;
+    [_kbdView setNeedsDisplay:YES];
     [self updateStatusBarIcon];
     [self refreshControlCenter];
     [self showRotationHud:(_trackpadMode ? @"Switched to Virtual Trackpad" : @"Switched to Direct Touch")
@@ -1987,6 +2343,76 @@ static int baldurOrientToDeg(int orient) {
 - (void)ccToggleKeyboardDockMode {
     [self toggleDockMode:nil];
     [self refreshControlCenter];
+}
+
+- (void)setKbdGlassActive:(BOOL)active {
+    BOOL split = (_layoutMode == kBaldurOskLayoutSplit);
+    NSView *mainBd = baldurFindGlassBackdrop(_kbdGlass);
+    if (mainBd) {
+        mainBd.hidden = split;
+        baldurSetGlassActive(mainBd, active && !split);
+    }
+    if (_kbdSplitLeftGlass) {
+        _kbdSplitLeftGlass.hidden = !split;
+        baldurSetGlassActive(_kbdSplitLeftGlass, active && split);
+    }
+    if (_kbdSplitRightGlass) {
+        _kbdSplitRightGlass.hidden = !split;
+        baldurSetGlassActive(_kbdSplitRightGlass, active && split);
+    }
+}
+
+- (void)applyGlassStyleEverywhere {
+    _kbdView.glassStyle = _glassStyle;
+    baldurApplyGlassStyleToContainer(_kbdGlass, 20.0, _glassStyle, _visible && _layoutMode != kBaldurOskLayoutSplit);
+    if (_kbdSplitLeftGlass)  baldurApplyGlassStyleToContainer(_kbdSplitLeftGlass,  22.0, _glassStyle, _visible && _layoutMode == kBaldurOskLayoutSplit);
+    if (_kbdSplitRightGlass) baldurApplyGlassStyleToContainer(_kbdSplitRightGlass, 22.0, _glassStyle, _visible && _layoutMode == kBaldurOskLayoutSplit);
+    [self setKbdGlassActive:_visible];
+    [_kbdView setNeedsDisplay:YES];
+
+    _pillView.glassStyle = _glassStyle;
+    baldurApplyGlassStyleToContainer(_pillGlass, 23.0, _glassStyle, !_visible && !_lockScreen.locked);
+    [_pillView setNeedsDisplay:YES];
+
+    _trackpadOverlay.glassStyle = _glassStyle;
+    [_trackpadOverlay syncSettings];
+
+    if (_volGlass) {
+        _volView.glassStyle = _glassStyle;
+        baldurApplyGlassStyleToContainer(_volGlass, 22.0, _glassStyle, _volPanel.isVisible);
+    }
+    if (_rotHudGlass) {
+        _rotHudView.glassStyle = _glassStyle;
+        baldurApplyGlassStyleToContainer(_rotHudGlass, 31.0, _glassStyle, _rotHudPanel.isVisible);
+    }
+}
+
+- (void)ccSelectOskLayoutMode:(BaldurOskLayoutMode)mode {
+    _layoutMode = baldur_osk_normalize_layout((int)mode);
+    _kbdView.layoutMode = _layoutMode;
+    if (_layoutMode == kBaldurOskLayoutPhone) _docked = NO;
+    [self savePrefs];
+    [self positionPanels];
+    if (!_visible && !_lockScreen.locked) [self showKeyboard];
+    [self refreshControlCenter];
+    [self showRotationHud:[NSString stringWithFormat:@"Keyboard: %s", baldur_osk_layout_name(_layoutMode)]
+                 subtitle:(_layoutMode == kBaldurOskLayoutSplit ? @"Thumb split · Click-through center"
+                          : (_layoutMode == kBaldurOskLayoutFullQwerty ? @"6-row laptop QWERTY + F-keys"
+                          : (_layoutMode == kBaldurOskLayoutPhone ? @"Compact single-hand floating"
+                          : @"iPadOS 5-row with key flicks")))
+                   symbol:@"keyboard"];
+}
+
+- (void)ccSelectGlassStyle:(BaldurGlassStyle)style {
+    _glassStyle = baldur_osk_normalize_glass_style((int)style);
+    [self savePrefs];
+    [self applyGlassStyleEverywhere];
+    [self refreshControlCenter];
+    [self showRotationHud:[NSString stringWithFormat:@"Style: %s", baldur_osk_glass_style_name(_glassStyle)]
+                 subtitle:((_glassStyle != kBaldurGlassDark && baldurNativeGlassClass() != Nil)
+                           ? @"Native macOS Liquid Glass"
+                           : @"Translucent Glass Backdrop")
+                   symbol:@"sparkles"];
 }
 
 - (void)ccToggleAutoPopup {
@@ -2021,7 +2447,7 @@ static int baldurOrientToDeg(int orient) {
     [_unlockSetup close];
     if (_visible) [self hideKeyboard];
     if (_pillPanel.isVisible) {
-        _pillGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(_pillGlass, NO);
         [_pillPanel orderOut:nil];
     }
     if (_trackpadOverlay.visible) [_trackpadOverlay hide];
@@ -2237,11 +2663,11 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         _autoShown = NO;
         if (_visible) {
             _visible = NO;
-            _kbdGlass.state = NSVisualEffectStateInactive;
+            [self setKbdGlassActive:NO];
             [_kbdPanel orderOut:nil];
         }
         if (_pillPanel.isVisible) {
-            _pillGlass.state = NSVisualEffectStateInactive;
+            baldurSetGlassActive(_pillGlass, NO);
             [_pillPanel orderOut:nil];
         }
         if (showHud) {
@@ -2252,7 +2678,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         }
     } else {
         if (!_visible && !_lockScreen.locked) {
-            _pillGlass.state = NSVisualEffectStateActive;
+            baldurSetGlassActive(_pillGlass, YES);
             [_pillPanel orderFrontRegardless];
         }
     }
@@ -2468,8 +2894,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [t launchAndReturnError:nil];
     });
     if (!_volPanel) {
-        NSVisualEffectView *vg = nil;
-        _volPanel = baldurMakeGlassPanel(NSMakeRect(0, 0, 248, 56), 22.0, NO, &vg);
+        NSView *vg = nil;
+        _volPanel = baldurMakeGlassPanelEx(NSMakeRect(0, 0, 248, 56), 22.0, NO, _glassStyle, &vg);
         _volGlass = vg;
         _volPanel.level = NSPopUpMenuWindowLevel + 2;
         _volView = [[BaldurVolOsdView alloc] initWithFrame:vg.bounds];
@@ -2477,6 +2903,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [vg addSubview:_volView];
     }
     _volView.levelPct = _volPct;
+    _volView.glassStyle = _glassStyle;
+    baldurApplyGlassStyleToContainer(_volGlass, 22.0, _glassStyle, YES);
     BOOL swapped = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
     _volView.subtitle = [NSString stringWithFormat:@"Volume %d%%  (%s%s)",
                          _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · Aligned" : ""];
@@ -2488,7 +2916,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     [_volPanel setFrame:NSMakeRect(round(vf.origin.x + (vf.size.width - w) * 0.5),
                                    round(NSMaxY(vf) - h - 42.0), w, h)
                 display:YES];
-    _volGlass.state = NSVisualEffectStateActive;
+    baldurSetGlassActive(_volGlass, YES);
     [_volPanel orderFrontRegardless];
 
     [_volHideTimer invalidate];
@@ -2497,7 +2925,7 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         (void)t;
         BaldurOskApp *s = weakSelf;
         if (!s || !s->_volPanel) return;
-        s->_volGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(s->_volGlass, NO);
         [s->_volPanel orderOut:nil];
     }];
 }
@@ -2568,50 +2996,60 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     [ud setDouble:_floatW forKey:@"BaldurOskFloatW"];
     [ud setDouble:_floatH forKey:@"BaldurOskFloatH"];
     [ud setBool:_docked forKey:@"BaldurOskDocked"];
+    [ud setInteger:(NSInteger)_layoutMode forKey:@"BaldurOskLayoutMode"];
+    [ud setInteger:(NSInteger)_glassStyle forKey:@"BaldurGlassStyle"];
+    [ud setInteger:(NSInteger)_phoneSnap forKey:@"BaldurPhoneSnap"];
 }
 
 - (void)positionPanels {
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w, h, x, y;
-    if (_docked) {
-        w = round(MAX(420.0, vf.size.width - 24.0));
-        h = round(MAX(240.0, MIN(310.0, vf.size.height * 0.30)));
-        x = round(vf.origin.x + (vf.size.width - w) * 0.5);
-        y = round(vf.origin.y + 12.0);
-    } else {
-        w = round(MAX(340.0, MIN(vf.size.width - 24.0, _floatW)));
-        h = round(MAX(205.0, MIN(380.0, _floatH)));
-        x = round(NSMaxX(vf) - w - 18.0);
-        y = round(vf.origin.y + 78.0);
-    }
+    double dx = 0, dy = 0, dw = 0, dh = 0;
+    baldur_osk_compute_panel_frame(_layoutMode, _docked ? true : false, _phoneSnap,
+                                   vf.origin.x, vf.origin.y, vf.size.width, vf.size.height,
+                                   _floatW, _floatH, &dx, &dy, &dw, &dh);
+    CGFloat x = round(dx), y = round(dy), w = round(dw), h = round(dh);
+    BOOL isSplit = (_layoutMode == kBaldurOskLayoutSplit);
     _kbdView.dockedMode = _docked;
+    _kbdView.layoutMode = _layoutMode;
+    _kbdView.phoneSnap = _phoneSnap;
+    _kbdView.glassStyle = _glassStyle;
+    _kbdView.trackpadActive = _trackpadMode;
+    [_kbdPanel setHasShadow:!isSplit];
     [_kbdPanel setFrame:NSMakeRect(x, y, w, h) display:YES];
+    if (_kbdSplitLeftGlass && _kbdSplitRightGlass) {
+        double lx = 0, lw = 0, rx = 0, rw = 0;
+        baldur_osk_split_halves(w, 6.0, &lx, &lw, &rx, &rw);
+        _kbdSplitLeftGlass.frame = NSMakeRect(lx, 0, lw, h);
+        _kbdSplitRightGlass.frame = NSMakeRect(rx, 0, rw, h);
+    }
+    [self setKbdGlassActive:_visible];
+    [_kbdPanel invalidateShadow];
     [_kbdView setNeedsDisplay:YES];
 
     CGFloat pw = 46.0, ph = 46.0;
     [_pillPanel setFrame:NSMakeRect(NSMaxX(vf) - pw - 16.0, vf.origin.y + 22.0, pw, ph) display:YES];
 
     if (_lockScreen.locked) {
-        _kbdGlass.state = NSVisualEffectStateInactive;
+        [self setKbdGlassActive:NO];
         [_kbdPanel orderOut:nil];
-        _pillGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(_pillGlass, NO);
         [_pillPanel orderOut:nil];
         [_lockScreen relayoutForScreenChange];
     } else if (_visible) {
-        _kbdGlass.state = NSVisualEffectStateActive;
+        [self setKbdGlassActive:YES];
         [_kbdPanel orderFrontRegardless];
-        _pillGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(_pillGlass, NO);
         [_pillPanel orderOut:nil];
     } else if ([self shouldSuppressAutoOskForExternalKeyboard]) {
-        _kbdGlass.state = NSVisualEffectStateInactive;
+        [self setKbdGlassActive:NO];
         [_kbdPanel orderOut:nil];
-        _pillGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(_pillGlass, NO);
         [_pillPanel orderOut:nil];
     } else {
-        _kbdGlass.state = NSVisualEffectStateInactive;
+        [self setKbdGlassActive:NO];
         [_kbdPanel orderOut:nil];
-        _pillGlass.state = NSVisualEffectStateActive;
+        baldurSetGlassActive(_pillGlass, YES);
         [_pillPanel orderFrontRegardless];
     }
 
@@ -2628,9 +3066,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 - (void)showKeyboard {
     if (_lockScreen.locked) return;
     _visible = YES;
-    _pillGlass.state = NSVisualEffectStateInactive;
+    baldurSetGlassActive(_pillGlass, NO);
     [_pillPanel orderOut:nil];
-    _kbdGlass.state = NSVisualEffectStateActive;
+    [self setKbdGlassActive:YES];
     _kbdPanel.alphaValue = 0.0;
     [_kbdPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -2642,13 +3080,13 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
 
 - (void)hideKeyboard {
     _visible = NO;
-    _kbdGlass.state = NSVisualEffectStateInactive;
+    [self setKbdGlassActive:NO];
     [_kbdPanel orderOut:nil];
     if (!_lockScreen.locked && ![self shouldSuppressAutoOskForExternalKeyboard]) {
-        _pillGlass.state = NSVisualEffectStateActive;
+        baldurSetGlassActive(_pillGlass, YES);
         [_pillPanel orderFrontRegardless];
     } else {
-        _pillGlass.state = NSVisualEffectStateInactive;
+        baldurSetGlassActive(_pillGlass, NO);
         [_pillPanel orderOut:nil];
     }
     [self refreshControlCenter];
@@ -2674,6 +3112,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     if (_floatW < 340.0) _floatW = 416.0;
     if (_floatH < 205.0) _floatH = 238.0;
     _docked = [ud boolForKey:@"BaldurOskDocked"];
+    _layoutMode = baldur_osk_normalize_layout((int)[ud integerForKey:@"BaldurOskLayoutMode"]);
+    _glassStyle = baldur_osk_normalize_glass_style((int)[ud integerForKey:@"BaldurGlassStyle"]);
+    _phoneSnap = baldur_osk_normalize_phone_snap((int)[ud integerForKey:@"BaldurPhoneSnap"]);
 
     _autoPopupEnabled = ([ud objectForKey:@"BaldurOskAutoPopup"] == nil) ? YES : [ud boolForKey:@"BaldurOskAutoPopup"];
     _hideOskOnExternalKbd = ([ud objectForKey:@"BaldurHideOskOnExtKbd"] == nil) ? YES : [ud boolForKey:@"BaldurHideOskOnExtKbd"];
@@ -2723,12 +3164,34 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     _hid = [[BaldurHidKbd alloc] init];
     oskLog("baldur-osk: launching pid=%d uid=%u", (int)getpid(), (unsigned)getuid());
 
-    NSVisualEffectView *glass = nil;
-    _kbdPanel = baldurMakeGlassPanel(NSMakeRect(40, 80, _floatW, _floatH), 18.0, NO, &glass);
+    NSView *glass = nil;
+    _kbdPanel = baldurMakeGlassPanelEx(NSMakeRect(40, 80, _floatW, _floatH), 20.0, NO, _glassStyle, &glass);
     _kbdGlass = glass;
+    _kbdSplitLeftGlass = [[NSView alloc] initWithFrame:NSZeroRect];
+    _kbdSplitLeftGlass.wantsLayer = YES;
+    _kbdSplitLeftGlass.layer.cornerRadius = 22.0;
+    _kbdSplitLeftGlass.layer.cornerCurve = kCACornerCurveContinuous;
+    _kbdSplitLeftGlass.layer.masksToBounds = YES;
+    [_kbdSplitLeftGlass addSubview:baldurMakeGlassBackdropView(NSMakeRect(0, 0, 100, 100), 22.0, _glassStyle)];
+    _kbdSplitLeftGlass.hidden = YES;
+    [glass addSubview:_kbdSplitLeftGlass];
+
+    _kbdSplitRightGlass = [[NSView alloc] initWithFrame:NSZeroRect];
+    _kbdSplitRightGlass.wantsLayer = YES;
+    _kbdSplitRightGlass.layer.cornerRadius = 22.0;
+    _kbdSplitRightGlass.layer.cornerCurve = kCACornerCurveContinuous;
+    _kbdSplitRightGlass.layer.masksToBounds = YES;
+    [_kbdSplitRightGlass addSubview:baldurMakeGlassBackdropView(NSMakeRect(0, 0, 100, 100), 22.0, _glassStyle)];
+    _kbdSplitRightGlass.hidden = YES;
+    [glass addSubview:_kbdSplitRightGlass];
+
     _kbdView = [[BaldurGlassKeyView alloc] initWithFrame:glass.bounds];
     _kbdView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _kbdView.hid = _hid;
+    _kbdView.layoutMode = _layoutMode;
+    _kbdView.glassStyle = _glassStyle;
+    _kbdView.phoneSnap = _phoneSnap;
+    _kbdView.trackpadActive = _trackpadMode;
     _hid.onConnectionChanged = ^(BOOL connected) {
         (void)connected;
         BaldurOskApp *s = weakSelf;
@@ -2736,19 +3199,40 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     };
     _kbdView.onHideRequested = ^{ [weakSelf userDismissKeyboard]; };
     _kbdView.onToggleDockMode = ^{ [weakSelf toggleDockMode:nil]; };
+    _kbdView.onSelectLayoutMode = ^(BaldurOskLayoutMode mode) { [weakSelf ccSelectOskLayoutMode:mode]; };
+    _kbdView.onCycleGlassStyle = ^{
+        BaldurOskApp *s = weakSelf;
+        if (s) [s ccSelectGlassStyle:baldur_osk_next_glass_style(s->_glassStyle)];
+    };
+    _kbdView.onCyclePhoneSnap = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        s->_phoneSnap = baldur_osk_next_phone_snap(s->_phoneSnap);
+        [s savePrefs];
+        [s positionPanels];
+    };
+    _kbdView.onToggleTrackpad = ^{
+        BaldurOskApp *s = weakSelf;
+        if (!s) return;
+        [s ccSelectDirectTouch:s->_trackpadMode];
+        s->_kbdView.trackpadActive = s->_trackpadMode;
+        [s->_kbdView setNeedsDisplay:YES];
+    };
     _kbdView.onUserResized = ^(NSSize sz) {
         BaldurOskApp *s = weakSelf;
-        if (!s || s->_docked) return;
+        if (!s || s->_docked || s->_layoutMode == kBaldurOskLayoutPhone || s->_layoutMode == kBaldurOskLayoutSplit) return;
         s->_floatW = sz.width;
         s->_floatH = sz.height;
         [s savePrefs];
     };
     [glass addSubview:_kbdView];
 
-    NSVisualEffectView *pillGlass = nil;
-    _pillPanel = baldurMakeGlassPanel(NSMakeRect(560, 22, 46, 46), 23.0, NO, &pillGlass);
+    NSView *pillGlass = nil;
+    _pillPanel = baldurMakeGlassPanelEx(NSMakeRect(560, 22, 46, 46), 23.0, NO, _glassStyle, &pillGlass);
     _pillGlass = pillGlass;
     BaldurGlassPillView *pill = [[BaldurGlassPillView alloc] initWithFrame:pillGlass.bounds];
+    pill.glassStyle = _glassStyle;
+    _pillView = pill;
     pill.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     pill.onTap = ^{
         BaldurOskApp *s = weakSelf;
@@ -2804,6 +3288,10 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         if (!s) return;
         s->_trackpadMode = NO;
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:@"BaldurTrackpadMode"];
+        if (s->_kbdView) {
+            s->_kbdView.trackpadActive = NO;
+            [s->_kbdView setNeedsDisplay:YES];
+        }
         [s updateStatusBarIcon];
         [s refreshControlCenter];
     };
