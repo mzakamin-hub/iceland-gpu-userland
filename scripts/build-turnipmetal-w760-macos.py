@@ -211,7 +211,8 @@ def main():
         tblgen = hb / 'bin/llvm-tblgen'
     lb = croot / 'llvm-build'; lb.mkdir(exist_ok=True)
     run('cmake', '-G', 'Ninja', '-S', ldir / 'llvm', '-B', lb, '-DCMAKE_BUILD_TYPE=MinSizeRel',
-        f'-DCMAKE_OSX_SYSROOT={SDK}', f'-DCMAKE_C_COMPILER={CLANG}', f'-DCMAKE_CXX_COMPILER={CLANGXX}',
+        f'-DCMAKE_OSX_SYSROOT={SDK}', '-DCMAKE_OSX_ARCHITECTURES=arm64e', f'-DCMAKE_OSX_DEPLOYMENT_TARGET={DEPLOY}',
+        f'-DCMAKE_C_COMPILER={CLANG}', f'-DCMAKE_CXX_COMPILER={CLANGXX}',
         f'-DCMAKE_AR={AR}', f'-DCMAKE_RANLIB={RANLIB}', f'-DCMAKE_C_FLAGS={shlex.join(CROSS_FLAGS)}',
         f'-DCMAKE_CXX_FLAGS={shlex.join(CROSS_FLAGS)}', '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
         f'-DLLVM_TABLEGEN={tblgen}', '-DLLVM_HOST_TRIPLE=arm64e-apple-darwin25', '-DLLVM_TARGETS_TO_BUILD=',
