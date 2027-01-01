@@ -783,4 +783,3 @@
     _panel = nil; // Destroyed cleanly when not in Virtual Trackpad mode -> 0% idle CPU
 }
 @end
-EOF
