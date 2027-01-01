@@ -165,6 +165,12 @@ def prepare_mesa(tree: Path):
 
 def main():
     assert 'constexpr uint32_t chipID = 0x44050a31;' in (REPO / 'shader_abi.h').read_text()
+    print('=== PRECHECK: check_shaders.py (412 shaders w/ SDK sysroot) ===', flush=True)
+    OUT.mkdir(parents=True, exist_ok=True)
+    cw = OUT / 'clangxx-sysroot.sh'
+    cw.write_text(f'#!/bin/sh\nexec {shlex.quote(CLANGXX)} -isysroot {shlex.quote(str(SDK))} -stdlib=libc++ "$@"\n')
+    cw.chmod(0o755)
+    run(sys.executable, REPO / 'tests/conformance/host/check_shaders.py', cw)
     print('=== STAGE 1: Mesa backend (A840 0x44050a31) ===', flush=True)
     broot, tree = OUT / 'backend', OUT / 'backend/mesa'
     prepare_mesa(tree)
@@ -268,7 +274,6 @@ def main():
     print('=== STAGE 4: metal-conformance, metal-bench, metal-rays ===', flush=True)
     pout = OUT / 'programs'; pout.mkdir(parents=True, exist_ok=True)
     conf, bench = REPO / 'tests/conformance', REPO / 'bench'
-    run(sys.executable, conf / 'host/check_shaders.py', CLANGXX)
     progs = {
         'metal-conformance': sorted(f for d in (conf, conf / 'cases') for f in d.iterdir() if f.suffix in ('.mm', '.cpp')),
         'metal-bench': [bench / 'Benchmark.mm'],
