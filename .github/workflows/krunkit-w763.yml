@@ -9,7 +9,7 @@ on:
 jobs:
   build-edk2:
     name: Build KRUN_EFI.silent.fd (edk2 krun-gunyah)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
           export WORKSPACE="$PWD" EDK_TOOLS_PATH="$PWD/BaseTools" GCC5_AARCH64_PREFIX=aarch64-linux-gnu- PYTHON_COMMAND=python3 PYTHONWARNINGS=ignore
           export PATH="$EDK_TOOLS_PATH/Source/C/bin:$EDK_TOOLS_PATH/BinWrappers/PosixLike:$PATH"
           JOBS=$(nproc)
-          make -s -j"$JOBS" -C "$EDK_TOOLS_PATH/Source/C" BUILD_CC="gcc -std=gnu11" EXTRA_OPTFLAGS="-std=gnu11" GenFw GenFv GenSec GenFfs LzmaCompress GenCrc32 VfrCompile
+          make -s -j"$JOBS" -C "$EDK_TOOLS_PATH/Source/C" GenFw GenFv GenSec GenFfs LzmaCompress GenCrc32 VfrCompile
           for f in tools_def build_rule target; do cp "$EDK_TOOLS_PATH/Conf/$f.template" "Conf/$f.txt"; done
           build -q -n "$JOBS" -a AARCH64 -t GCC5 -b RELEASE -p ArmVirtPkg/ArmVirtKrun.dsc -D FIRMWARE_VER=krun-gunyah
           cp Build/ArmVirtKrun-AARCH64/RELEASE_GCC5/FV/KRUN_EFI.fd "$GITHUB_WORKSPACE/KRUN_EFI.silent.fd"
