@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// BaldurTrackpadOverlay.h: Optional Liquid Glass Virtual Trackpad panel for baldur-osk.
-// Zero idle CPU when in Direct Touch mode (panel is NOT instantiated until Virtual Trackpad
-// mode is explicitly enabled from the Liquid Glass Control Center, and is torn down on exit).
+// BaldurTrackpadOverlay.h: Liquid Glass Virtual Trackpad panel for baldur-osk.
+// Fixes flashing cursor by:
+//   1. Sending relative HID reports via kern.icehid_vptr (no currentQuartzCursor() race,
+//      works across built-in & external DP-out displays with native macOS acceleration).
+//   2. Installing an on-demand CGEventTap while visible that suppresses absolute
+//      touchscreen pointer teleports inside the trackpad canvas (excluding header/close).
+// Zero idle CPU when in Direct Touch mode (panel + event tap torn down on hide).
 #pragma once
 
 #import "BaldurGlassCommon.h"
+#include <sys/sysctl.h>
+
+static inline BOOL baldurPostRelativeVptr(uint8_t btn, int8_t dx, int8_t dy, int8_t wh, int8_t pan) {
+    uint64_t val = (uint64_t)(btn & 0x7u)
+                 | ((uint64_t)(uint8_t)dx << 8)
+                 | ((uint64_t)(uint8_t)dy << 16)
+                 | ((uint64_t)(uint8_t)wh << 24)
+                 | ((uint64_t)(uint8_t)pan << 32);
+    return sysctlbyname("kern.icehid_vptr", NULL, NULL, &val, sizeof(val)) == 0;
+}
 
 @class BaldurTrackpadSurfaceView;
 
@@ -23,6 +37,7 @@
 @property (nonatomic, copy) void (^onCloseRequested)(void);
 - (void)handlePadTouches:(NSEvent *)event phase:(NSTouchPhase)phase;
 - (BOOL)hasActiveTouches;
+- (BOOL)shouldSuppressAbsoluteAtQuartzPoint:(CGPoint)qpt;
 @end
 
 @implementation BaldurTrackpadTouchGR
@@ -58,6 +73,7 @@
     NSMutableDictionary<id, NSValue *> *_touchMap;
     NSRect _headerRect;
     NSRect _closeBtnRect;
+    NSRect _padRect;
     NSRect _leftBtnRect;
     NSRect _rightBtnRect;
     BOOL _draggingWin;
@@ -67,6 +83,9 @@
     int _maxTouchCount;
     BOOL _moved;
     BOOL _draggingLeftBtn;
+    int _pressedBtn; // -1 none, 0 left, 1 right
+    double _remX;
+    double _remY;
     NSTimeInterval _gestureStartTime;
     NSTimeInterval _lastTapUpTime;
     NSPoint _gestureStartCentroid;
@@ -84,6 +103,7 @@
         _tapToClick = YES;
         _twoFingerRightClick = YES;
         _tapDrag = YES;
+        _pressedBtn = -1;
         self.wantsLayer = YES;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
         self.allowedTouchTypes = NSTouchTypeMaskDirect;
@@ -100,79 +120,117 @@
 
 - (void)layoutZones {
     NSRect b = self.bounds;
-    _headerRect = NSMakeRect(0, 0, b.size.width, 32.0);
-    _closeBtnRect = NSMakeRect(b.size.width - 30.0, 5.0, 22.0, 22.0);
-    CGFloat btnH = 34.0;
-    CGFloat halfW = (b.size.width - 24.0) * 0.5;
-    _leftBtnRect = NSMakeRect(10.0, b.size.height - btnH - 8.0, halfW, btnH);
-    _rightBtnRect = NSMakeRect(14.0 + halfW, b.size.height - btnH - 8.0, halfW, btnH);
+    _headerRect = NSMakeRect(0, 0, b.size.width, 36.0);
+    _closeBtnRect = NSMakeRect(b.size.width - 32.0, 7.0, 22.0, 22.0);
+    CGFloat btnH = 36.0;
+    CGFloat padX = 10.0;
+    CGFloat btnY = b.size.height - btnH - 10.0;
+    CGFloat gap = 1.0;
+    CGFloat halfW = (b.size.width - padX * 2.0 - gap) * 0.5;
+    _leftBtnRect = NSMakeRect(padX, btnY, halfW, btnH);
+    _rightBtnRect = NSMakeRect(padX + halfW + gap, btnY, halfW, btnH);
+    _padRect = NSMakeRect(padX, 38.0, b.size.width - padX * 2.0, MAX(40.0, btnY - 46.0));
+}
+
+- (BOOL)shouldSuppressAbsoluteAtQuartzPoint:(CGPoint)qpt {
+    if (!self.window || !self.window.isVisible) return NO;
+    // Convert Quartz global coordinates (top-left origin) to AppKit screen coordinates (bottom-left origin)
+    NSScreen *primary = NSScreen.screens.firstObject;
+    CGFloat primaryH = primary ? primary.frame.size.height : 0.0;
+    if (primaryH <= 0.0) return NO;
+    NSPoint appKitScreen = NSMakePoint(qpt.x, primaryH - qpt.y);
+    NSRect winFrame = self.window.frame;
+    if (!NSPointInRect(appKitScreen, winFrame)) return NO;
+    // Convert to flipped view coordinates
+    NSPoint winPt = NSMakePoint(appKitScreen.x - winFrame.origin.x, appKitScreen.y - winFrame.origin.y);
+    NSPoint viewPt = [self convertPoint:winPt fromView:nil];
+    [self layoutZones];
+    // Allow header drag & close button touches to pass through normally
+    if (NSPointInRect(viewPt, _headerRect)) return NO;
+    // Suppress absolute touchscreen events inside the pad canvas & click buttons
+    return YES;
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     [self layoutZones];
     NSRect b = self.bounds;
-    baldurDrawGlassCard(b, 20.0, 0.72, 0.24);
+    baldurDrawGlassCard(b, 22.0, 0.74, 0.24);
 
-    // Header pill & title
-    NSBezierPath *grab = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(b.size.width * 0.5 - 24.0, 7.0, 48.0, 3.5)
-                                                         xRadius:1.75 yRadius:1.75];
-    [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
+    // Centered Liquid Glass grab pill
+    NSRect grabR = NSMakeRect(round((b.size.width - 36.0) * 0.5), 6.0, 36.0, 3.5);
+    NSBezierPath *grab = [NSBezierPath bezierPathWithRoundedRect:grabR xRadius:1.75 yRadius:1.75];
+    [[NSColor colorWithWhite:1.0 alpha:0.32] setFill];
     [grab fill];
 
     NSDictionary *ta = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.86],
+        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.78],
     };
-    [@"Trackpad · 1-finger move · 2-finger scroll" drawAtPoint:NSMakePoint(14.0, 14.0) withAttributes:ta];
+    [@"Trackpad · 1-finger move · 2-finger scroll" drawAtPoint:NSMakePoint(14.0, 16.0) withAttributes:ta];
 
-    // Close button
+    // Close button (aligned pill circle)
     NSBezierPath *cb = [NSBezierPath bezierPathWithOvalInRect:_closeBtnRect];
-    [[NSColor colorWithWhite:1.0 alpha:0.16] setFill];
+    [[NSColor colorWithWhite:1.0 alpha:0.15] setFill];
     [cb fill];
-    NSImage *xImg = baldurSymbolImage(@"xmark", 10.0, NSFontWeightBold, [NSColor whiteColor]);
+    NSImage *xImg = baldurSymbolImage(@"xmark", 9.5, NSFontWeightBold, [NSColor colorWithWhite:1.0 alpha:0.92]);
     if (xImg) {
-        [xImg drawInRect:NSMakeRect(NSMidX(_closeBtnRect) - xImg.size.width * 0.5,
-                                    NSMidY(_closeBtnRect) - xImg.size.height * 0.5,
+        [xImg drawInRect:NSMakeRect(round(NSMidX(_closeBtnRect) - xImg.size.width * 0.5),
+                                    round(NSMidY(_closeBtnRect) - xImg.size.height * 0.5),
                                     xImg.size.width, xImg.size.height)
                 fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
 
-    // Center touch area subtle inner border
-    NSRect padR = NSMakeRect(10.0, 36.0, b.size.width - 20.0, b.size.height - 86.0);
-    NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:padR xRadius:14.0 yRadius:14.0];
-    [[NSColor colorWithWhite:1.0 alpha:0.06] setFill];
+    // Center frosted touch surface
+    NSBezierPath *pp = [NSBezierPath bezierPathWithRoundedRect:_padRect xRadius:14.0 yRadius:14.0];
+    [[NSColor colorWithWhite:1.0 alpha:0.055] setFill];
     [pp fill];
-    [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
+    [[NSColor colorWithWhite:1.0 alpha:0.16] setStroke];
     pp.lineWidth = 0.75;
     [pp stroke];
 
     // Subtle pointer icon watermark in center
-    NSImage *wm = baldurSymbolImage(@"hand.point.up.left.fill", 24.0, NSFontWeightLight, [NSColor colorWithWhite:1.0 alpha:0.14]);
+    NSImage *wm = baldurSymbolImage(@"hand.point.up.left.fill", 22.0, NSFontWeightLight, [NSColor colorWithWhite:1.0 alpha:0.12]);
     if (wm) {
-        [wm drawInRect:NSMakeRect(NSMidX(padR) - wm.size.width * 0.5,
-                                  NSMidY(padR) - wm.size.height * 0.5,
+        [wm drawInRect:NSMakeRect(round(NSMidX(_padRect) - wm.size.width * 0.5),
+                                  round(NSMidY(_padRect) - wm.size.height * 0.5),
                                   wm.size.width, wm.size.height)
               fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0 respectFlipped:YES hints:nil];
     }
 
-    // Bottom Left / Right Click glass buttons
+    // Unified bottom Left | Right glass button capsule with 1 pt hairline divider
+    NSRect capsuleR = NSUnionRect(_leftBtnRect, _rightBtnRect);
+    NSBezierPath *cap = [NSBezierPath bezierPathWithRoundedRect:capsuleR xRadius:12.0 yRadius:12.0];
+    [[NSColor colorWithWhite:1.0 alpha:0.10] setFill];
+    [cap fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.20] setStroke];
+    cap.lineWidth = 0.75;
+    [cap stroke];
+
+    // Active press highlight
+    if (_pressedBtn == 0 || _pressedBtn == 1) {
+        NSRect hr = (_pressedBtn == 0) ? _leftBtnRect : _rightBtnRect;
+        [NSGraphicsContext saveGraphicsState];
+        [cap addClip];
+        [[NSColor colorWithWhite:1.0 alpha:0.18] setFill];
+        NSRectFill(hr);
+        [NSGraphicsContext restoreGraphicsState];
+    }
+
+    // 1 pt hairline divider
+    [[NSColor colorWithWhite:1.0 alpha:0.18] setFill];
+    NSRectFill(NSMakeRect(round(NSMaxX(_leftBtnRect)), capsuleR.origin.y + 7.0, 1.0, capsuleR.size.height - 14.0));
+
     NSRect btnRects[2] = { _leftBtnRect, _rightBtnRect };
     NSString *btnLabels[2] = { @"Left Click", @"Right Click" };
     for (int i = 0; i < 2; ++i) {
-        NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:btnRects[i] xRadius:10.0 yRadius:10.0];
-        [[NSColor colorWithWhite:1.0 alpha:0.12] setFill];
-        [bp fill];
-        [[NSColor colorWithWhite:1.0 alpha:0.18] setStroke];
-        bp.lineWidth = 0.65;
-        [bp stroke];
         NSDictionary *ba = @{
             NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
             NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90],
         };
         NSSize tsz = [btnLabels[i] sizeWithAttributes:ba];
-        [btnLabels[i] drawAtPoint:NSMakePoint(NSMidX(btnRects[i]) - tsz.width * 0.5,
-                                              NSMidY(btnRects[i]) - tsz.height * 0.5)
+        [btnLabels[i] drawAtPoint:NSMakePoint(round(NSMidX(btnRects[i]) - tsz.width * 0.5),
+                                              round(NSMidY(btnRects[i]) - tsz.height * 0.5))
                    withAttributes:ba];
     }
 }
@@ -185,33 +243,58 @@
 }
 
 - (void)moveCursorByDX:(CGFloat)dx dy:(CGFloat)dy dragging:(BOOL)dragging {
-    CGPoint cur = [self currentQuartzCursor];
-    CGDirectDisplayID d = baldurBuiltinDisplay();
-    CGRect bounds = CGDisplayBounds(d);
-    CGPoint next = CGPointMake(MAX(bounds.origin.x, MIN(CGRectGetMaxX(bounds) - 1.0, cur.x + dx)),
-                               MAX(bounds.origin.y, MIN(CGRectGetMaxY(bounds) - 1.0, cur.y + dy)));
-    CGEventType type = dragging ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, next, kCGMouseButtonLeft);
-    if (ev) {
-        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, (int64_t)llround(dx));
-        CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, (int64_t)llround(dy));
-        CGEventPost(kCGHIDEventTap, ev);
-        CFRelease(ev);
+    _remX += dx;
+    _remY += dy;
+    int ix = (int)trunc(_remX);
+    int iy = (int)trunc(_remY);
+    if (ix == 0 && iy == 0) return;
+    _remX -= ix;
+    _remY -= iy;
+
+    uint8_t btn = dragging ? 1u : 0u;
+    int remDX = ix, remDY = iy;
+    while (remDX != 0 || remDY != 0) {
+        int sx = MAX(-127, MIN(127, remDX));
+        int sy = MAX(-127, MIN(127, remDY));
+        remDX -= sx;
+        remDY -= sy;
+        if (!baldurPostRelativeVptr(btn, (int8_t)sx, (int8_t)sy, 0, 0)) {
+            // Fallback if kernel sysctl unavailable
+            CGPoint cur = [self currentQuartzCursor];
+            CGPoint next = CGPointMake(cur.x + sx, cur.y + sy);
+            CGEventType type = dragging ? kCGEventLeftMouseDragged : kCGEventMouseMoved;
+            CGEventRef ev = CGEventCreateMouseEvent(NULL, type, next, kCGMouseButtonLeft);
+            if (ev) {
+                CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, sx);
+                CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, sy);
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev);
+            }
+        }
     }
 }
 
 - (void)postClickRight:(BOOL)right {
+    uint8_t btn = right ? 2u : 1u;
+    if (baldurPostRelativeVptr(btn, 0, 0, 0, 0)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            (void)baldurPostRelativeVptr(0, 0, 0, 0, 0);
+        });
+        return;
+    }
     CGPoint pt = [self currentQuartzCursor];
     CGEventType downT = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
     CGEventType upT   = right ? kCGEventRightMouseUp   : kCGEventLeftMouseUp;
-    CGMouseButton btn = right ? kCGMouseButtonRight    : kCGMouseButtonLeft;
-    CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, btn);
-    CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, btn);
+    CGMouseButton cbtn = right ? kCGMouseButtonRight   : kCGMouseButtonLeft;
+    CGEventRef dEv = CGEventCreateMouseEvent(NULL, downT, pt, cbtn);
+    CGEventRef uEv = CGEventCreateMouseEvent(NULL, upT, pt, cbtn);
     if (dEv) { CGEventPost(kCGHIDEventTap, dEv); CFRelease(dEv); }
     if (uEv) { CGEventPost(kCGHIDEventTap, uEv); CFRelease(uEv); }
 }
 
 - (void)postLeftDragEdge:(BOOL)down {
+    if (baldurPostRelativeVptr(down ? 1u : 0u, 0, 0, 0, 0)) return;
     CGPoint pt = [self currentQuartzCursor];
     CGEventRef ev = CGEventCreateMouseEvent(NULL, down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
     if (ev) { CGEventPost(kCGHIDEventTap, ev); CFRelease(ev); }
@@ -240,6 +323,20 @@
     return NSMakePoint(sx / (CGFloat)_touchMap.count, sy / (CGFloat)_touchMap.count);
 }
 
+- (void)flashButton:(int)idx {
+    _pressedBtn = idx;
+    [self setNeedsDisplay:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(110 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        BaldurTrackpadSurfaceView *s = weakSelf;
+        if (s && s->_pressedBtn == idx) {
+            s->_pressedBtn = -1;
+            [s setNeedsDisplay:YES];
+        }
+    });
+}
+
 - (void)handlePadTouches:(NSEvent *)event phase:(NSTouchPhase)phase {
     [self layoutZones];
     _lastDirectTouchTime = [NSDate timeIntervalSinceReferenceDate];
@@ -263,10 +360,12 @@
                     return;
                 }
                 if (NSPointInRect(p, _leftBtnRect)) {
+                    [self flashButton:0];
                     [self postClickRight:NO];
                     return;
                 }
                 if (NSPointInRect(p, _rightBtnRect)) {
+                    [self flashButton:1];
                     [self postClickRight:YES];
                     return;
                 }
@@ -277,6 +376,8 @@
         if (wasEmpty) {
             _maxTouchCount = cnt;
             _moved = NO;
+            _remX = 0.0;
+            _remY = 0.0;
             _gestureStartTime = _lastDirectTouchTime;
             _gestureStartCentroid = [self centroidOfActiveTouches];
             _lastCentroid = _gestureStartCentroid;
@@ -295,7 +396,7 @@
             }
         }
         if (_draggingWin) {
-            NSTouch *t = [touches anyObject];
+            NSTouch *t = touches.anyObject;
             if (t) {
                 NSPoint p = [t locationInView:self];
                 NSPoint scr = [self.window convertPointToScreen:[self convertPoint:p toView:nil]];
@@ -339,7 +440,7 @@
     }
 }
 
-// Mouse fallback for header drag / close button
+// Mouse fallback for header drag / close button / clicks
 - (void)mouseDown:(NSEvent *)event {
     if (([NSDate timeIntervalSinceReferenceDate] - _lastDirectTouchTime) < 0.18) return;
     [self layoutZones];
@@ -353,8 +454,10 @@
         _winDragStartScreen = [NSEvent mouseLocation];
         _winDragStartFrame = self.window.frame;
     } else if (NSPointInRect(p, _leftBtnRect)) {
+        [self flashButton:0];
         [self postClickRight:NO];
     } else if (NSPointInRect(p, _rightBtnRect)) {
+        [self flashButton:1];
         [self postClickRight:YES];
     }
 }
@@ -388,12 +491,38 @@
 - (void)hide;
 - (void)syncSettings;
 - (void)reposition;
+- (void)reenableSuppressTap;
 @end
+
+static CGEventRef baldurTouchSuppressCallback(CGEventTapProxy proxy, CGEventType type,
+                                              CGEventRef event, void *refcon) {
+    (void)proxy;
+    BaldurTrackpadOverlayController *ctrl = (__bridge BaldurTrackpadOverlayController *)refcon;
+    if (!ctrl) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        [ctrl reenableSuppressTap];
+        return event;
+    }
+    if (!event || !ctrl.visible) return event;
+    // Allow our own relative HID pointer events (non-zero delta from hardware/virtual mouse) unless
+    // the event is an absolute touchscreen teleport (zero delta OR touch-originated inside pad canvas).
+    int64_t dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+    int64_t dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+    if (dx != 0 || dy != 0) return event;
+    CGPoint loc = CGEventGetLocation(event);
+    BaldurTrackpadSurfaceView *pv = [ctrl valueForKey:@"_padView"];
+    if (pv && [pv shouldSuppressAbsoluteAtQuartzPoint:loc]) {
+        return NULL; // Prevent cursor teleport/flash into trackpad box
+    }
+    return event;
+}
 
 @implementation BaldurTrackpadOverlayController {
     NSPanel *_panel;
     NSVisualEffectView *_glass;
     BaldurTrackpadSurfaceView *_padView;
+    CFMachPortRef _touchSuppressTap;
+    CFRunLoopSourceRef _touchSuppressSrc;
 }
 
 - (instancetype)init {
@@ -411,6 +540,41 @@
 
 - (BOOL)visible { return _panel != nil && _panel.isVisible; }
 
+- (void)enableSuppressTap {
+    if (_touchSuppressTap) return;
+    CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown)
+                     | CGEventMaskBit(kCGEventLeftMouseDragged)
+                     | CGEventMaskBit(kCGEventLeftMouseUp)
+                     | CGEventMaskBit(kCGEventMouseMoved);
+    _touchSuppressTap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                         mask, baldurTouchSuppressCallback, (__bridge void *)self);
+    if (_touchSuppressTap) {
+        _touchSuppressSrc = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _touchSuppressTap, 0);
+        if (_touchSuppressSrc) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), _touchSuppressSrc, kCFRunLoopCommonModes);
+            CGEventTapEnable(_touchSuppressTap, true);
+        }
+    }
+}
+
+- (void)reenableSuppressTap {
+    if (_touchSuppressTap) CGEventTapEnable(_touchSuppressTap, true);
+}
+
+- (void)disableSuppressTap {
+    if (_touchSuppressTap) {
+        CGEventTapEnable(_touchSuppressTap, false);
+        if (_touchSuppressSrc) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), _touchSuppressSrc, kCFRunLoopCommonModes);
+            CFRelease(_touchSuppressSrc);
+            _touchSuppressSrc = NULL;
+        }
+        CFMachPortInvalidate(_touchSuppressTap);
+        CFRelease(_touchSuppressTap);
+        _touchSuppressTap = NULL;
+    }
+}
+
 - (void)syncSettings {
     if (!_padView) return;
     _padView.trackingGain = _trackingGain;
@@ -425,8 +589,8 @@
     if (!_panel) return;
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
     NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 952, 1520);
-    CGFloat w = MIN(360.0, vf.size.width - 28.0);
-    CGFloat h = MIN(250.0, vf.size.height * 0.34);
+    CGFloat w = MIN(380.0, vf.size.width - 28.0);
+    CGFloat h = MIN(260.0, vf.size.height * 0.34);
     CGFloat x = round(NSMaxX(vf) - w - 18.0);
     CGFloat y = round(vf.origin.y + 84.0);
     [_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
@@ -435,7 +599,7 @@
 - (void)show {
     if (!_panel) {
         NSVisualEffectView *g = nil;
-        _panel = baldurMakeGlassPanel(NSMakeRect(0, 0, 340, 236), 20.0, NO, &g);
+        _panel = baldurMakeGlassPanel(NSMakeRect(0, 0, 360, 248), 22.0, NO, &g);
         _glass = g;
         _padView = [[BaldurTrackpadSurfaceView alloc] initWithFrame:g.bounds];
         _padView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -452,9 +616,11 @@
     [self reposition];
     _glass.state = NSVisualEffectStateActive;
     [_panel orderFrontRegardless];
+    [self enableSuppressTap];
 }
 
 - (void)hide {
+    [self disableSuppressTap];
     if (!_panel) return;
     _glass.state = NSVisualEffectStateInactive;
     [_panel orderOut:nil];
