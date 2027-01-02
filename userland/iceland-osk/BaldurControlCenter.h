@@ -489,7 +489,7 @@ typedef struct {
     // 8. Row 8: Display Refresh Rate + HiDPI Scale (y=500..576)
     NSRect rDisp = NSMakeRect(pad, y, cw, 76.0);
     [self addCard:rDisp radius:18.0];
-    NSArray<NSNumber *> *rates = _state.supportedRefreshRates.count ? _state.supportedRefreshRates : @[ @(60), @(90), @(120), @(165) ];
+    NSArray<NSNumber *> *rates = _state.supportedRefreshRates.count ? _state.supportedRefreshRates : @[ @(60), @(90), @(120), @(144) ];
     int rCnt = (int)MIN(rates.count, (NSUInteger)5);
     CGFloat rPillW = (cw - 24.0 - 6.0 * (rCnt - 1)) / (CGFloat)MAX(1, rCnt);
     for (int i = 0; i < rCnt; ++i) {
@@ -650,11 +650,11 @@ typedef struct {
 
     // Row 1: Direct Touch | Virtual Trackpad
     [self drawModeTile:NSMakeRect(pad, y, halfW, 46.0) active:!st.trackpadMode
-                symbol:@"hand.point.up.left.fill" title:@"直触模式"
-                   sub:(!st.trackpadMode ? @"已启用 · 原生多点" : @"点击切换")];
+                symbol:@"hand.point.up.left.fill" title:@"Direct Touch"
+                   sub:(!st.trackpadMode ? @"Active · Multi-touch" : @"Tap to switch")];
     [self drawModeTile:NSMakeRect(pad + halfW + gap, y, halfW, 46.0) active:st.trackpadMode
-                symbol:@"rectangle.and.hand.point.up.left.filled" title:@"虚拟触控板"
-                   sub:(st.trackpadMode ? @"已开启 · 多指指针" : @"多指指针与滚轮")];
+                symbol:@"rectangle.and.hand.point.up.left.filled" title:@"Trackpad"
+                   sub:(st.trackpadMode ? @"Active · Pointer" : @"Pointer & gestures")];
     y += 46.0 + gap;
 
     // Row 2: Virtual Keyboard
@@ -666,14 +666,14 @@ typedef struct {
                              NSForegroundColorAttributeName: [NSColor whiteColor] };
     NSDictionary *sAttr = @{ NSFontAttributeName: [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular],
                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.68] };
-    [@"虚拟键盘" drawAtPoint:NSMakePoint(rOsk.origin.x + 44.0, y + 8.0) withAttributes:tAttr];
+    [@"Keyboard" drawAtPoint:NSMakePoint(rOsk.origin.x + 44.0, y + 8.0) withAttributes:tAttr];
     NSString *oskSub = nil;
     if (st.externalKbdConnected && st.hideOskOnExternalKbd && !st.oskVisible) {
-        oskSub = @"外接键盘已连接 · 点击可手动展开";
+        oskSub = @"External kbd · Tap to open";
     } else if (st.oskVisible) {
-        oskSub = st.oskDocked ? @"已展开 · 底部停靠模式" : @"已展开 · 悬浮迷你模式";
+        oskSub = st.oskDocked ? @"Open · Docked" : @"Open · Floating";
     } else {
-        oskSub = st.autoPopupEnabled ? @"点击展开 · 输入框自动弹出" : @"点击展开 · 手动唤起";
+        oskSub = st.autoPopupEnabled ? @"Auto-popup enabled" : @"Manual open";
     }
     [oskSub drawAtPoint:NSMakePoint(rOsk.origin.x + 44.0, y + 25.0) withAttributes:sAttr];
 
@@ -700,8 +700,8 @@ typedef struct {
     baldurDrawGlassCard(rUnl, 20.0, st.unlockEnabled ? 0.54 : 0.42, st.unlockEnabled ? 0.30 : 0.20);
     [self drawCircleIcon:NSMakePoint(rUnl.origin.x + 23.0, NSMidY(rUnl)) radius:14.5
                   active:st.unlockEnabled symbol:@"lock.shield.fill" pt:13.0];
-    [@"触控解锁" drawAtPoint:NSMakePoint(rUnl.origin.x + 44.0, y + 8.0) withAttributes:tAttr];
-    [st.unlockSubtitle ?: @"点击设置 PIN / 手势" drawAtPoint:NSMakePoint(rUnl.origin.x + 44.0, y + 25.0) withAttributes:sAttr];
+    [@"Touch Unlock" drawAtPoint:NSMakePoint(rUnl.origin.x + 44.0, y + 8.0) withAttributes:tAttr];
+    [st.unlockSubtitle ?: @"Tap to set PIN / Pattern" drawAtPoint:NSMakePoint(rUnl.origin.x + 44.0, y + 25.0) withAttributes:sAttr];
 
     NSRect rUnlSetup = NSMakeRect(NSMaxX(rUnl) - 36.0, y + 9.0, 28.0, 28.0);
     NSRect rUnlLock  = NSMakeRect(rUnlSetup.origin.x - 37.0, y + 9.0, 32.0, 28.0);
@@ -729,28 +729,28 @@ typedef struct {
     baldurDrawGlassCard(rSliders, 18.0, 0.46, 0.20);
     double trkFrac = (st.trackingSpeed - 0.40) / 1.80;
     double scrFrac = (st.scrollSpeed - 0.30) / 1.70;
-    NSString *scrLabel = (st.scrollSpeed < 0.75) ? @"细腻" : (st.scrollSpeed > 1.35 ? @"快速" : @"适中");
-    [self drawSliderRowTitle:@"跟踪速度" rightVal:[NSString stringWithFormat:@"%.2fx", st.trackingSpeed]
+    NSString *scrLabel = (st.scrollSpeed < 0.75) ? @"Slow" : (st.scrollSpeed > 1.35 ? @"Fast" : @"Medium");
+    [self drawSliderRowTitle:@"Tracking Speed" rightVal:[NSString stringWithFormat:@"%.2fx", st.trackingSpeed]
                      leftSym:@"tortoise.fill" rightSym:@"hare.fill"
                      barRect:_trackSliderBar fraction:trkFrac topY:y + 5.0 cardX:pad cardW:cw];
     [[NSColor colorWithWhite:1.0 alpha:0.10] setFill];
     NSRectFillUsingOperation(NSMakeRect(pad + 14.0, y + 39.0, cw - 28.0, 0.75), NSCompositingOperationSourceOver);
-    [self drawSliderRowTitle:@"滚动速度" rightVal:scrLabel
+    [self drawSliderRowTitle:@"Scroll Speed" rightVal:scrLabel
                      leftSym:@"arrow.up.and.down" rightSym:@"arrow.up.and.down.circle.fill"
                      barRect:_scrollSliderBar fraction:scrFrac topY:y + 44.0 cardX:pad cardW:cw];
     y += 78.0 + gap;
 
     // Row 5: 2x2 Gesture pills
     CGFloat gH = 34.0;
-    [self drawCompactTogglePill:NSMakeRect(pad, y, halfW, gH) radius:16.0 active:st.naturalScroll symbol:@"arrow.up.arrow.down" title:@"自然滚动"];
-    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y, halfW, gH) radius:16.0 active:st.tapToClick symbol:@"hand.tap.fill" title:@"轻点点按"];
-    [self drawCompactTogglePill:NSMakeRect(pad, y + gH + 6.0, halfW, gH) radius:16.0 active:st.twoFingerRightClick symbol:@"contextualmenu.and.cursorarrow" title:@"双指右键"];
-    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y + gH + 6.0, halfW, gH) radius:16.0 active:st.tapDrag symbol:@"hand.draw.fill" title:@"双击拖移"];
+    [self drawCompactTogglePill:NSMakeRect(pad, y, halfW, gH) radius:16.0 active:st.naturalScroll symbol:@"arrow.up.arrow.down" title:@"Natural Scroll"];
+    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y, halfW, gH) radius:16.0 active:st.tapToClick symbol:@"hand.tap.fill" title:@"Tap to Click"];
+    [self drawCompactTogglePill:NSMakeRect(pad, y + gH + 6.0, halfW, gH) radius:16.0 active:st.twoFingerRightClick symbol:@"contextualmenu.and.cursorarrow" title:@"2-Finger Click"];
+    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y + gH + 6.0, halfW, gH) radius:16.0 active:st.tapDrag symbol:@"hand.draw.fill" title:@"Tap to Drag"];
     y += gH * 2.0 + 6.0 + gap;
 
     // Row 6: Auto-Rotate | Lock Orientation
-    [self drawCompactTogglePill:NSMakeRect(pad, y, halfW, 38.0) radius:18.0 active:!st.rotationLocked symbol:@"arrow.triangle.2.circlepath" title:@"自动旋转"];
-    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y, halfW, 38.0) radius:18.0 active:st.rotationLocked symbol:@"lock.rotation" title:@"方向锁定"];
+    [self drawCompactTogglePill:NSMakeRect(pad, y, halfW, 38.0) radius:18.0 active:!st.rotationLocked symbol:@"arrow.triangle.2.circlepath" title:@"Auto-Rotate"];
+    [self drawCompactTogglePill:NSMakeRect(pad + halfW + gap, y, halfW, 38.0) radius:18.0 active:st.rotationLocked symbol:@"lock.rotation" title:@"Lock Rotation"];
     y += 38.0 + gap;
 
     // Row 7: Rotation 0/90/180/270 + Dynamic Volume Keys + Fade Anim + External Kbd Auto-Hide
@@ -760,14 +760,14 @@ typedef struct {
                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90] };
     NSDictionary *rAttr = @{ NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
                              NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.65] };
-    [@"屏幕旋转" drawAtPoint:NSMakePoint(pad + 14.0, y + 6.0) withAttributes:hAttr];
-    NSString *degStr = [NSString stringWithFormat:@"当前 %d°", st.currentRotDeg];
+    [@"Orientation" drawAtPoint:NSMakePoint(pad + 14.0, y + 6.0) withAttributes:hAttr];
+    NSString *degStr = [NSString stringWithFormat:@"%d°", st.currentRotDeg];
     NSSize dsz = [degStr sizeWithAttributes:rAttr];
     [degStr drawAtPoint:NSMakePoint(pad + cw - 14.0 - dsz.width, y + 6.0) withAttributes:rAttr];
 
     CGFloat segW = (cw - 24.0 - 18.0) / 4.0;
     const int rotVals[4] = { 0, 90, 180, 270 };
-    NSArray<NSString *> *rotTitles = @[ @"0° 竖屏", @"90° 横屏", @"180°", @"270°" ];
+    NSArray<NSString *> *rotTitles = @[ @"0° Port.", @"90° Land.", @"180°", @"270°" ];
     for (int i = 0; i < 4; ++i) {
         NSRect sr = NSMakeRect(pad + 12.0 + i * (segW + 6.0), y + 24.0, segW, 30.0);
         BOOL sel = (st.currentRotDeg == rotVals[i]);
@@ -785,12 +785,12 @@ typedef struct {
     }
 
     [self drawIosSwitchRow:NSMakeRect(pad + 10.0, y + 58.0, cw - 20.0, 21.0)
-                     title:@"动态音量键（随方向自动对齐）" on:st.dynamicVolumeKeys];
+                     title:@"Dynamic Volume Keys" on:st.dynamicVolumeKeys];
     [self drawIosSwitchRow:NSMakeRect(pad + 10.0, y + 80.0, cw - 20.0, 21.0)
-                     title:@"旋转过渡动画（淡入淡出）" on:st.rotationFadeAnim];
+                     title:@"Rotation Fade Transition" on:st.rotationFadeAnim];
     NSString *extTitle = st.externalKbdConnected
-        ? @"外接键盘自动隐藏 OSK · 已连接"
-        : @"外接键盘自动隐藏 OSK";
+        ? @"Hide OSK on Ext. Kbd · Connected"
+        : @"Hide OSK on Ext. Kbd";
     [self drawIosSwitchRow:NSMakeRect(pad + 10.0, y + 102.0, cw - 20.0, 21.0)
                      title:extTitle on:st.hideOskOnExternalKbd];
     y += 124.0 + gap;
@@ -798,13 +798,13 @@ typedef struct {
     // Row 8: Display Refresh Rate + HiDPI Scale
     NSRect rDisp = NSMakeRect(pad, y, cw, 76.0);
     baldurDrawGlassCard(rDisp, 18.0, 0.46, 0.20);
-    NSString *dispTitle = [NSString stringWithFormat:@"刷新率 · %d Hz", st.currentRefreshHz];
+    NSString *dispTitle = [NSString stringWithFormat:@"Display · %d Hz", st.currentRefreshHz];
     [dispTitle drawAtPoint:NSMakePoint(pad + 14.0, y + 5.0) withAttributes:hAttr];
     NSString *scaleRight = [NSString stringWithFormat:@"HiDPI %d%%", st.currentScalePct];
     NSSize scSz = [scaleRight sizeWithAttributes:rAttr];
     [scaleRight drawAtPoint:NSMakePoint(pad + cw - 14.0 - scSz.width, y + 5.0) withAttributes:rAttr];
 
-    NSArray<NSNumber *> *rates = st.supportedRefreshRates.count ? st.supportedRefreshRates : @[ @(60), @(90), @(120), @(165) ];
+    NSArray<NSNumber *> *rates = st.supportedRefreshRates.count ? st.supportedRefreshRates : @[ @(60), @(90), @(120), @(144) ];
     int rCnt = (int)MIN(rates.count, (NSUInteger)5);
     CGFloat rPillW = (cw - 24.0 - 6.0 * (rCnt - 1)) / (CGFloat)MAX(1, rCnt);
     for (int i = 0; i < rCnt; ++i) {
@@ -843,7 +843,7 @@ typedef struct {
     baldurDrawGlassCard(rLockNow, 18.0, 0.44, 0.20);
     baldurDrawGlassCard(rReboot,  18.0, 0.44, 0.20);
     NSArray<NSString *> *bSyms = @[ @"lock.fill", @"arrow.triangle.2.circlepath.circle" ];
-    NSArray<NSString *> *bLbls = @[ @"立即锁屏", @"重启到安卓" ];
+    NSArray<NSString *> *bLbls = @[ @"Lock Screen", @"Boot Android" ];
     NSRect bRects[2] = { rLockNow, rReboot };
     for (int i = 0; i < 2; ++i) {
         NSColor *tint = (i == 1) ? [NSColor colorWithSRGBRed:1.0 green:0.68 blue:0.42 alpha:0.96] : [NSColor whiteColor];

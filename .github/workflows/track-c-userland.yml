@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          for comp in tools iceland-metal-gl opdtune iceland-osk; do
+          for comp in tools iceland-metal-gl opdtune padaudio iceland-osk; do
             echo "::group::$comp"
             bash scripts/build-userland.sh "$comp" "$GITHUB_WORKSPACE/artifacts"
             echo "::endgroup::"

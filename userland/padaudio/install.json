@@ -1,0 +1,13 @@
+{
+  "component": "padaudio",
+  "products": [
+    {
+      "path": "PadAudio.app",
+      "identifier": "org.iceland.PadAudio",
+      "install": "Applications/PadAudio.app",
+      "executables": [
+        "Contents/MacOS/PadAudio"
+      ]
+    }
+  ]
+}

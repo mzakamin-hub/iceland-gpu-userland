@@ -91,23 +91,42 @@ static inline NSImage *baldurSymbolImage(NSString *name, CGFloat ptSize, NSFontW
 
 // Draw a Liquid Glass rounded surface (dark translucent tint + top specular sheen + crisp white rim)
 static inline void baldurDrawGlassCard(NSRect rect, CGFloat radius, CGFloat tintAlpha, CGFloat borderAlpha) {
-    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 0.5, 0.5)
+    NSRect inset = NSInsetRect(rect, 0.5, 0.5);
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:inset
                                                          xRadius:radius yRadius:radius];
-    [[NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.14 alpha:tintAlpha] setFill];
+    // Layered dark frosted obsidian glass base
+    [[NSColor colorWithSRGBRed:0.07 green:0.09 blue:0.13 alpha:tintAlpha] setFill];
     [path fill];
 
+    // Specular top edge sheen (Liquid Glass refraction)
     [NSGraphicsContext saveGraphicsState];
     [path addClip];
+    CGFloat sheenH = MIN(34.0, rect.size.height * 0.50);
     NSGradient *sheen = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.13]
+        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.16]
                   endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
-    [sheen drawInRect:NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, MIN(28.0, rect.size.height * 0.48))
+    [sheen drawInRect:NSMakeRect(rect.origin.x, rect.origin.y, rect.size.width, sheenH)
                 angle:90.0];
+    // Subtle inner lower bounce highlight
+    NSGradient *bounce = [[NSGradient alloc]
+        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.0]
+                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.05]];
+    [bounce drawInRect:NSMakeRect(rect.origin.x, NSMaxY(rect) - 10.0, rect.size.width, 10.0)
+                 angle:90.0];
     [NSGraphicsContext restoreGraphicsState];
 
-    [[NSColor colorWithWhite:1.0 alpha:borderAlpha] setStroke];
-    path.lineWidth = 0.85;
+    // Crisp outer hairline + subtle inner specular rim
+    [[NSColor colorWithWhite:1.0 alpha:MAX(borderAlpha, 0.22)] setStroke];
+    path.lineWidth = 0.90;
     [path stroke];
+    if (rect.size.width > 12.0 && rect.size.height > 12.0) {
+        NSBezierPath *inner = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(rect, 1.4, 1.4)
+                                                              xRadius:MAX(0.0, radius - 0.9)
+                                                              yRadius:MAX(0.0, radius - 0.9)];
+        [[NSColor colorWithWhite:1.0 alpha:0.06] setStroke];
+        inner.lineWidth = 0.6;
+        [inner stroke];
+    }
 }
 
 // Strictly Non-Activating Panel (NEVER steals key focus from password sheets / text fields!)

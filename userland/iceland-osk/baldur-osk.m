@@ -1331,7 +1331,7 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
         [fill fill];
     }
 
-    NSString *sub = _subtitle ?: [NSString stringWithFormat:@"音量 %d%%", _levelPct];
+    NSString *sub = _subtitle ?: [NSString stringWithFormat:@"Volume %d%%", _levelPct];
     NSDictionary *sa = @{
         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.84],
@@ -1787,8 +1787,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     else [_trackpadOverlay hide];
     [self updateStatusBarIcon];
     [self refreshControlCenter];
-    [self showRotationHud:(_trackpadMode ? @"已切换至虚拟触控板" : @"已切换至直触模式")
-                 subtitle:(_trackpadMode ? @"单指移动指针 · 双指滚动与右键" : @"原生多点直触已启用")
+    [self showRotationHud:(_trackpadMode ? @"Virtual Trackpad On" : @"Direct Touch On")
+                 subtitle:(_trackpadMode ? @"1-finger move · 2-finger scroll & right click" : @"Native multi-touch active")
                    symbol:(_trackpadMode ? @"rectangle.and.hand.point.up.left.filled" : @"hand.point.up.left.fill")];
 }
 
@@ -1890,12 +1890,12 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     if (_rotLocked == locked) return;
     [self writeRotationLockedPref:locked];
     if (locked) {
-        [self showRotationHud:@"方向已锁定"
-                     subtitle:@"重力感应自动旋屏已暂停"
+        [self showRotationHud:@"Rotation Locked"
+                     subtitle:@"Auto-rotation paused"
                        symbol:@"lock.rotation"];
     } else {
-        [self showRotationHud:@"自动旋转已开启"
-                     subtitle:(_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"6 轴 IMU 四向自动旋屏已恢复")
+        [self showRotationHud:@"Auto-Rotate On"
+                     subtitle:(_dynamicVolumeKeys ? @"Touch & volume aligned to screen" : @"6-axis IMU rotation resumed")
                        symbol:@"rectangle.landscape.rotate"];
     }
 }
@@ -1910,8 +1910,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     [[NSUserDefaults standardUserDefaults] setBool:_dynamicVolumeKeys forKey:@"BaldurDynamicVolumeKeys"];
     [self syncDynamicVolumeKeys];
     [self refreshControlCenter];
-    [self showRotationHud:(_dynamicVolumeKeys ? @"动态音量键已开启" : @"动态音量键已关闭")
-                 subtitle:(_dynamicVolumeKeys ? @"Vol+ / Vol- 将随屏幕方向自动对齐" : @"音量键保持硬件原始方向")
+    [self showRotationHud:(_dynamicVolumeKeys ? @"Dynamic Volume Keys On" : @"Dynamic Volume Keys Off")
+                 subtitle:(_dynamicVolumeKeys ? @"Vol+ / Vol− follow screen orientation" : @"Hardware button mapping")
                    symbol:@"speaker.wave.2.fill"];
 }
 
@@ -1935,8 +1935,8 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
         s->_applyingDisplayMode = NO;
         [s refreshControlCenter];
         if (ok) {
-            [s showRotationHud:[NSString stringWithFormat:@"刷新率已切换至 %d Hz", hz]
-                      subtitle:@"显示刷新率与系统设置已同步"
+            [s showRotationHud:[NSString stringWithFormat:@"Refresh Rate: %d Hz", hz]
+                      subtitle:@"Synced with display settings"
                         symbol:@"display"];
         }
     });
@@ -1996,16 +1996,16 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         if (!s) return;
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"重启到安卓系统？";
-        alert.informativeText = @"将立即重启 macOS，并由启动槽位 tries=1 自动切回 Android（Slot A）。请确认已保存当前工作。";
-        [alert addButtonWithTitle:@"立即重启"];
-        [alert addButtonWithTitle:@"取消"];
+        alert.messageText = @"Restart to Android?";
+        alert.informativeText = @"macOS will restart and boot back into Android via tries=1 (Slot A). Save your open work first.";
+        [alert addButtonWithTitle:@"Restart"];
+        [alert addButtonWithTitle:@"Cancel"];
         alert.alertStyle = NSAlertStyleWarning;
         [alert layout];
         alert.window.level = NSPopUpMenuWindowLevel + 4;
         if ([alert runModal] == NSAlertFirstButtonReturn) {
-            [s showRotationHud:@"正在重启到安卓…"
-                      subtitle:@"即将直接重启并通过 tries=1 自动回到 Android"
+            [s showRotationHud:@"Restarting to Android…"
+                      subtitle:@"Switching to Slot A via tries=1"
                         symbol:@"arrow.triangle.2.circlepath.circle"];
             [s triggerGuaranteedDirectReboot];
         }
@@ -2066,9 +2066,9 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
             [_pillPanel orderOut:nil];
         }
         if (showHud) {
-            NSString *kname = _extKbdMonitor.externalKeyboardName ?: @"外接物理键盘";
-            [self showRotationHud:@"外接键盘已连接"
-                         subtitle:[NSString stringWithFormat:@"%@ · 虚拟键盘已自动隐藏", kname]
+            NSString *kname = _extKbdMonitor.externalKeyboardName ?: @"External Keyboard";
+            [self showRotationHud:@"Keyboard Connected"
+                         subtitle:[NSString stringWithFormat:@"%@ · On-screen keyboard hidden", kname]
                            symbol:@"keyboard"];
         }
     } else {
@@ -2276,8 +2276,8 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
     }
     _volView.levelPct = _volPct;
     BOOL swapped = baldur_should_swap_volume_keys(_lastRotDeg, _dynamicVolumeKeys ? true : false) ? YES : NO;
-    _volView.subtitle = [NSString stringWithFormat:@"音量 %d%%  (%s%s)",
-                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · 动态对齐" : ""];
+    _volView.subtitle = [NSString stringWithFormat:@"Volume %d%%  (%s%s)",
+                         _volPct, delta > 0 ? "Vol+" : "Vol-", swapped ? " · Aligned" : ""];
     [_volView setNeedsDisplay:YES];
 
     NSScreen *scr = [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
@@ -2669,17 +2669,17 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
                 s->_applyingDisplayMode = NO;
                 [s positionPanels];
                 [s refreshControlCenter];
-                NSString *name = (curDeg == 0) ? @"竖屏 (0°)"
-                               : (curDeg == 90) ? @"横屏 (90°)"
-                               : (curDeg == 180) ? @"倒置竖屏 (180°)"
-                               : @"横屏 (270°)";
+                NSString *name = (curDeg == 0) ? @"Portrait (0°)"
+                               : (curDeg == 90) ? @"Landscape (90°)"
+                               : (curDeg == 180) ? @"Portrait Inverted (180°)"
+                               : @"Landscape (270°)";
                 NSString *sub = s->_rotLocked
-                    ? (s->_dynamicVolumeKeys ? @"方向已锁定，触控与音量已对齐" : @"方向已锁定，触控已对齐")
-                    : (s->_dynamicVolumeKeys ? @"自动旋转开启，触控与音量已对齐" : @"自动旋转开启，触控已对齐");
+                    ? (s->_dynamicVolumeKeys ? @"Locked · Touch & volume aligned" : @"Locked · Touch aligned")
+                    : (s->_dynamicVolumeKeys ? @"Auto-rotate · Touch & volume aligned" : @"Auto-rotate · Touch aligned");
                 NSString *sym = (curDeg == 90 || curDeg == 270)
                     ? @"rectangle.landscape.rotate"
                     : @"rectangle.portrait.rotate";
-                [s showRotationHud:[NSString stringWithFormat:@"已旋转至 %@", name] subtitle:sub symbol:sym];
+                [s showRotationHud:[NSString stringWithFormat:@"Rotated to %@", name] subtitle:sub symbol:sym];
             });
         } else {
             [s positionPanels];
