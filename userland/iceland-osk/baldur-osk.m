@@ -1528,6 +1528,30 @@ static CGEventRef baldurVolSwapTapCallback(CGEventTapProxy proxy, CGEventType ty
     st.currentRefreshHz = (int)llround(baldurCurrentRefreshRateHz());
     st.supportedRefreshRates = baldurSupportedRefreshRates();
     st.currentScalePct = _targetScalePct;
+    // Live kernel panel Hz, battery temp/W, external power & bypass state
+    int liveHz = 0; size_t sz = sizeof(liveHz);
+    if (sysctlbyname("hw.unixnu_panel_hz", &liveHz, &sz, NULL, 0) == 0 && liveHz > 0) st.livePanelHz = liveHz;
+    int hold = 0; sz = sizeof(hold);
+    if (sysctlbyname("kern.unixnu_charge_hold", &hold, &sz, NULL, 0) == 0) st.bypassPower = (hold != 0);
+    io_service_t batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    if (batt) {
+        CFNumberRef vRef = (CFNumberRef)IORegistryEntryCreateCFProperty(batt, CFSTR("Voltage"), kCFAllocatorDefault, 0);
+        CFNumberRef aRef = (CFNumberRef)IORegistryEntryCreateCFProperty(batt, CFSTR("InstantAmperage"), kCFAllocatorDefault, 0);
+        CFNumberRef tRef = (CFNumberRef)IORegistryEntryCreateCFProperty(batt, CFSTR("Temperature"), kCFAllocatorDefault, 0);
+        CFBooleanRef eRef = (CFBooleanRef)IORegistryEntryCreateCFProperty(batt, CFSTR("ExternalConnected"), kCFAllocatorDefault, 0);
+        int64_t mv = 0, ma = 0, temp = 0;
+        if (vRef && CFGetTypeID(vRef) == CFNumberGetTypeID()) CFNumberGetValue(vRef, kCFNumberSInt64Type, &mv);
+        if (aRef && CFGetTypeID(aRef) == CFNumberGetTypeID()) CFNumberGetValue(aRef, kCFNumberSInt64Type, &ma);
+        if (tRef && CFGetTypeID(tRef) == CFNumberGetTypeID()) CFNumberGetValue(tRef, kCFNumberSInt64Type, &temp);
+        if (eRef && CFGetTypeID(eRef) == CFBooleanGetTypeID()) st.externalPower = CFBooleanGetValue(eRef) ? YES : NO;
+        if (temp > 0) st.battTempC = (double)temp / 100.0;
+        if (mv > 0) st.battWatts = ((double)mv * (double)ma) / 1000000.0;
+        if (vRef) CFRelease(vRef);
+        if (aRef) CFRelease(aRef);
+        if (tRef) CFRelease(tRef);
+        if (eRef) CFRelease(eRef);
+        IOObjectRelease(batt);
+    }
     return st;
 }
 
@@ -1985,6 +2009,18 @@ static OSStatus baldurSendLoginWindowRestartEvent(void) {
         [@"reboot-now\n" writeToFile:@"/tmp/baldur-reboot-now" atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [@"reboot-now\n" writeToFile:@"/tmp/baldur-power-req" atomically:YES encoding:NSUTF8StringEncoding error:nil];
     });
+}
+
+- (void)ccToggleBypassPower {
+    int cur = 0; size_t sz = sizeof(cur);
+    (void)sysctlbyname("kern.unixnu_charge_hold", &cur, &sz, NULL, 0);
+    int next = cur ? 0 : 1;
+    if (sysctlbyname("kern.unixnu_charge_hold", NULL, NULL, &next, sizeof(next)) == 0) {
+        [self showRotationHud:(next ? @"Bypass Power On" : @"Bypass Power Off")
+                     subtitle:(next ? @"Powered directly from charger" : @"Normal battery charging")
+                       symbol:(next ? @"bolt.fill" : @"battery.100")];
+    }
+    [self refreshControlCenter];
 }
 
 - (void)ccRequestRestartToAndroid {

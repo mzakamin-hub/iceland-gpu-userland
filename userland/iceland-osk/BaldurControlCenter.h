@@ -12,6 +12,8 @@
 #pragma once
 
 #import "BaldurGlassCommon.h"
+#include <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 
 // Immutable snapshot of all Control Center state rendered by the Liquid Glass popover
 @interface BaldurControlCenterState : NSObject
@@ -42,6 +44,12 @@
 @property (nonatomic, assign) int currentRefreshHz;
 @property (nonatomic, copy) NSArray<NSNumber *> *supportedRefreshRates;
 @property (nonatomic, assign) int currentScalePct;
+
+@property (nonatomic, assign) int livePanelHz;
+@property (nonatomic, assign) double battTempC;
+@property (nonatomic, assign) double battWatts;
+@property (nonatomic, assign) BOOL externalPower;
+@property (nonatomic, assign) BOOL bypassPower;
 @end
 
 @implementation BaldurControlCenterState
@@ -75,6 +83,7 @@
 - (void)ccToggleRotationFadeAnim;
 - (void)ccSelectRefreshRateHz:(int)hz;
 - (void)ccSelectScalePercent:(int)pct;
+- (void)ccToggleBypassPower;
 - (void)ccRequestRestartToAndroid;
 @end
 
@@ -147,6 +156,7 @@ typedef enum {
     kCCActExtKbdHide,
     kCCActRefreshRate,
     kCCActScalePct,
+    kCCActBypassPower,
     kCCActLockNowBottom,
     kCCActRestartAndroid,
 } BaldurCCActionId;
@@ -362,7 +372,7 @@ typedef struct {
 }
 
 + (CGFloat)preferredWidth { return 344.0; }
-+ (CGFloat)preferredHeight { return 624.0; }
++ (CGFloat)preferredHeight { return 666.0; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
@@ -504,7 +514,14 @@ typedef struct {
     }
     y += 76.0 + gap;
 
-    // 9. Row 9: Lock Now | Restart to Android (y=582..618, bottom pad=6 -> total 624pt)
+    // 9. Row 9: System Telemetry & Bypass Power strip (y=582..618)
+    NSRect rSys = NSMakeRect(pad, y, cw, 36.0);
+    [self addCard:rSys radius:16.0];
+    NSRect rByp = NSMakeRect(NSMaxX(rSys) - 96.0, y + 5.0, 90.0, 26.0);
+    [self addZone:rByp action:kCCActBypassPower param:0];
+    y += 36.0 + gap;
+
+    // 10. Row 10: Lock Now | Boot Android (y=624..660, bottom pad=6 -> total 666pt)
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
     [self addCard:rLockNow radius:18.0];
@@ -837,7 +854,38 @@ typedef struct {
     }
     y += 76.0 + gap;
 
-    // Row 9: Lock Now | Restart to Android
+    // Row 9: Live System Telemetry & Bypass Power strip
+    NSRect rSys = NSMakeRect(pad, y, cw, 36.0);
+    baldurDrawGlassCard(rSys, 16.0, 0.44, 0.20);
+    NSString *hzTxt = [NSString stringWithFormat:@"%d Hz", st.livePanelHz > 0 ? st.livePanelHz : st.currentRefreshHz];
+    NSString *tmpTxt = (st.battTempC > 0.1) ? [NSString stringWithFormat:@"%.0f°C", st.battTempC] : @"--°C";
+    NSString *wTxt = [NSString stringWithFormat:@"%.1f W", fabs(st.battWatts)];
+    NSString *telLine = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", hzTxt, tmpTxt, wTxt];
+    NSDictionary *telA = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90],
+    };
+    NSSize telSz = [telLine sizeWithAttributes:telA];
+    [telLine drawAtPoint:NSMakePoint(pad + 13.0, round(NSMidY(rSys) - telSz.height * 0.5)) withAttributes:telA];
+
+    NSRect rByp = NSMakeRect(NSMaxX(rSys) - 96.0, y + 5.0, 90.0, 26.0);
+    BOOL bypActive = st.bypassPower;
+    NSColor *bypBg = bypActive ? [NSColor colorWithSRGBRed:0.20 green:0.78 blue:0.35 alpha:0.85]
+                               : (st.externalPower ? [NSColor colorWithWhite:1.0 alpha:0.16]
+                                                   : [NSColor colorWithWhite:1.0 alpha:0.08]);
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:rByp xRadius:11.0 yRadius:11.0];
+    [bypBg setFill];
+    [bp fill];
+    NSString *bypLbl = bypActive ? @"Bypass On" : @"Bypass";
+    NSDictionary *bypA = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:(st.externalPower || bypActive) ? 0.96 : 0.45],
+    };
+    NSSize bypSz = [bypLbl sizeWithAttributes:bypA];
+    [bypLbl drawAtPoint:NSMakePoint(round(NSMidX(rByp) - bypSz.width * 0.5), round(NSMidY(rByp) - bypSz.height * 0.5)) withAttributes:bypA];
+    y += 36.0 + gap;
+
+    // Row 10: Lock Now | Boot Android
     NSRect rLockNow = NSMakeRect(pad, y, halfW, 36.0);
     NSRect rReboot  = NSMakeRect(pad + halfW + gap, y, halfW, 36.0);
     baldurDrawGlassCard(rLockNow, 18.0, 0.44, 0.20);
@@ -918,6 +966,7 @@ typedef struct {
         case kCCActExtKbdHide:      [self.delegate ccToggleHideOskOnExternalKbd]; break;
         case kCCActRefreshRate:     [self.delegate ccSelectRefreshRateHz:z.param]; break;
         case kCCActScalePct:        [self.delegate ccSelectScalePercent:z.param]; break;
+        case kCCActBypassPower:     [self.delegate ccToggleBypassPower]; break;
         case kCCActLockNowBottom:   [self.delegate ccTriggerLockNow]; break;
         case kCCActRestartAndroid:  [self.delegate ccRequestRestartToAndroid]; break;
         default: break;
