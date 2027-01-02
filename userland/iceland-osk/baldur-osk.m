@@ -500,11 +500,11 @@ typedef struct {
 - (void)buildLayout {
     _keyCount = 0;
     NSRect b = self.bounds;
-    CGFloat padX = self.dockedMode ? 10.0 : 8.0;
-    CGFloat padTop = 7.0;
-    CGFloat grabH = self.dockedMode ? 4.0 : 12.0;
-    CGFloat gapX = self.dockedMode ? 6.0 : 4.5;
-    CGFloat gapY = self.dockedMode ? 6.5 : 5.0;
+    CGFloat padX = self.dockedMode ? 12.0 : 10.0;
+    CGFloat padTop = 10.0;
+    CGFloat grabH = self.dockedMode ? 6.0 : 14.0;
+    CGFloat gapX = self.dockedMode ? 6.5 : 5.5;
+    CGFloat gapY = self.dockedMode ? 7.0 : 6.0;
 
     RowSpec rows[5];
     if (_fnOn) {
@@ -539,22 +539,26 @@ typedef struct {
         float totalW = 0.0f;
         for (int i = 0; i < rows[r].count; ++i) totalW += rows[r].keys[i].weight;
         CGFloat innerX = padX + rows[r].sideInset;
-        CGFloat innerW = b.size.width - 2.0 * padX - rows[r].sideInset;
+        CGFloat innerW = b.size.width - 2.0 * padX - 2.0 * rows[r].sideInset;
         CGFloat usableW = innerW - gapX * (rows[r].count - 1);
         CGFloat x = innerX;
+        CGFloat rowY = round(y);
+        CGFloat rowHR = round(rowH);
         for (int i = 0; i < rows[r].count && _keyCount < 64; ++i) {
-            CGFloat kw = usableW * (rows[r].keys[i].weight / totalW);
-            _keys[_keyCount].rect = NSMakeRect(x, y, kw, rowH);
+            CGFloat rawW = usableW * (rows[r].keys[i].weight / totalW);
+            CGFloat rx = round(x);
+            CGFloat rw = (i == rows[r].count - 1) ? round(innerX + innerW - rx) : round(x + rawW - rx);
+            _keys[_keyCount].rect = NSMakeRect(rx, rowY, MAX(8.0, rw), rowHR);
             _keys[_keyCount].spec = rows[r].keys[i];
             _keyCount++;
-            x += kw + gapX;
+            x += rawW + gapX;
         }
         y += rowH + gapY;
     }
 
-    // Bottom drag grabber capsule (floating mode) + subtle bottom-right resize grip
-    _grabberRect = NSMakeRect(b.size.width * 0.5 - 32.0, b.size.height - 9.0, 64.0, 4.0);
-    _resizeGripRect = NSMakeRect(b.size.width - 18.0, b.size.height - 18.0, 18.0, 18.0);
+    // Centered floating drag grabber capsule + bottom-right resize grip
+    _grabberRect = NSMakeRect(round((b.size.width - 44.0) * 0.5), round(b.size.height - 9.0), 44.0, 4.0);
+    _resizeGripRect = NSMakeRect(round(b.size.width - 20.0), round(b.size.height - 20.0), 20.0, 20.0);
 }
 
 - (BOOL)isKeyActive:(const KeySpec *)sp {
@@ -573,22 +577,8 @@ typedef struct {
     [self buildLayout];
     NSRect b = self.bounds;
 
-    // Rich dark glass card backing + subtle Liquid Glass top specular sheen + crisp inner hairline border
-    NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
-                                                          xRadius:18.0 yRadius:18.0];
-    [[NSColor colorWithSRGBRed:0.10 green:0.11 blue:0.14 alpha:0.86] setFill];
-    [outer fill];
-    NSGradient *sheen = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:0.13]
-                  endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
-    [NSGraphicsContext saveGraphicsState];
-    [outer addClip];
-    [sheen drawInRect:NSMakeRect(0, 0, b.size.width, 32.0) angle:90.0];
-    [NSGraphicsContext restoreGraphicsState];
-
-    [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
-    outer.lineWidth = 1.0;
-    [outer stroke];
+    // Apple Liquid Glass keyboard card backing
+    baldurDrawGlassCard(b, 24.0, 0.78, 0.26);
 
     CGFloat scale = MAX(0.75, MIN(1.35, b.size.height / 238.0));
 
@@ -599,59 +589,76 @@ typedef struct {
         BOOL active = [self isKeyActive:sp];
         BOOL flicking = (pressed && _flickEngaged && sp->flickLabel != NULL);
 
-        CGFloat corner = (sp->style == kStyleTopBar) ? 6.5 : 7.5;
+        CGFloat corner = (sp->style == kStyleTopBar) ? 8.0 : 9.5;
         NSColor *fill = nil;
         NSColor *stroke = nil;
-        NSColor *fg = [NSColor colorWithWhite:0.98 alpha:0.96];
+        NSColor *fg = [NSColor colorWithWhite:0.99 alpha:0.97];
+        CGFloat sheenTopAlpha = 0.22;
 
         if (sp->style == kStyleAccent) {
-            // Bright iOS/iPadOS blue Return & Floating/Docked mode button
             fill = pressed
-                ? [NSColor colorWithSRGBRed:0.26 green:0.65 blue:1.00 alpha:0.98]
-                : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:0.92];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.28];
+                ? [NSColor colorWithSRGBRed:0.24 green:0.64 blue:1.00 alpha:0.98]
+                : [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:0.94];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.42];
+            sheenTopAlpha = 0.28;
             fg = [NSColor whiteColor];
         } else if (active) {
-            fill = [NSColor colorWithSRGBRed:0.08 green:0.52 blue:1.00 alpha:0.78];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.35];
+            fill = [NSColor colorWithSRGBRed:0.04 green:0.52 blue:1.00 alpha:0.86];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.42];
+            sheenTopAlpha = 0.26;
             fg = [NSColor whiteColor];
         } else if (sp->style == kStyleTopBar) {
             fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
+                ? [NSColor colorWithWhite:1.0 alpha:0.40]
                 : [NSColor colorWithWhite:1.0 alpha:0.10];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
-            fg = [NSColor colorWithWhite:0.96 alpha:0.92];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
+            sheenTopAlpha = 0.14;
+            fg = [NSColor colorWithWhite:0.96 alpha:0.94];
         } else if (sp->style == kStyleFunc) {
             fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.34]
-                : [NSColor colorWithWhite:0.08 alpha:0.26];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.12];
+                ? [NSColor colorWithWhite:1.0 alpha:0.38]
+                : [NSColor colorWithWhite:1.0 alpha:0.11];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
+            sheenTopAlpha = 0.14;
             fg = [NSColor colorWithWhite:0.96 alpha:0.94];
         } else if (sp->style == kStyleSpace) {
             fill = pressed
-                ? [NSColor colorWithWhite:1.0 alpha:0.36]
-                : [NSColor colorWithWhite:1.0 alpha:0.16];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.18];
-            fg = [NSColor colorWithWhite:0.95 alpha:0.86];
-        } else {
-            // Standard glass keycap
-            fill = pressed
                 ? [NSColor colorWithWhite:1.0 alpha:0.42]
+                : [NSColor colorWithWhite:1.0 alpha:0.17];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+            sheenTopAlpha = 0.20;
+            fg = [NSColor colorWithWhite:0.96 alpha:0.88];
+        } else {
+            // Frosted Liquid Glass letter keycap
+            fill = pressed
+                ? [NSColor colorWithWhite:1.0 alpha:0.44]
                 : [NSColor colorWithWhite:1.0 alpha:0.20];
-            stroke = [NSColor colorWithWhite:1.0 alpha:0.16];
+            stroke = [NSColor colorWithWhite:1.0 alpha:0.22];
+            sheenTopAlpha = pressed ? 0.30 : 0.22;
         }
 
-        // Subtle bottom keycap bevel shadow
+        // Soft keycap elevation shadow
         NSBezierPath *shadowP = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(kr.origin.x, kr.origin.y + 1.0, kr.size.width, kr.size.height)
                                                                 xRadius:corner yRadius:corner];
-        [[NSColor colorWithWhite:0.0 alpha:0.28] setFill];
+        [[NSColor colorWithWhite:0.0 alpha:0.32] setFill];
         [shadowP fill];
 
         NSBezierPath *kp = [NSBezierPath bezierPathWithRoundedRect:kr xRadius:corner yRadius:corner];
         [fill setFill];
         [kp fill];
+
+        // Delicate top-edge Liquid Glass specular gradient inside each keycap
+        [NSGraphicsContext saveGraphicsState];
+        [kp addClip];
+        CGFloat kSheenH = MAX(8.0, kr.size.height * 0.40);
+        NSGradient *kSheen = [[NSGradient alloc]
+            initWithStartingColor:[NSColor colorWithWhite:1.0 alpha:sheenTopAlpha]
+                      endingColor:[NSColor colorWithWhite:1.0 alpha:0.0]];
+        [kSheen drawInRect:NSMakeRect(kr.origin.x, kr.origin.y, kr.size.width, kSheenH) angle:90.0];
+        [NSGraphicsContext restoreGraphicsState];
+
         [stroke setStroke];
-        kp.lineWidth = 0.6;
+        kp.lineWidth = (sp->style == kStyleAccent || active) ? 0.85 : 0.65;
         [kp stroke];
 
         // Draw top-left secondary flick hint (e.g. 1..0, @#$&*()'"+-/!?)
@@ -720,11 +727,21 @@ typedef struct {
         }
     }
 
-    // Bottom iPadOS grabber pill in floating mode + subtle HID connection status dot
+    // Bottom floating grabber pill + clean resize chevron + HID connection status dot
     if (!self.dockedMode) {
         NSBezierPath *gp = [NSBezierPath bezierPathWithRoundedRect:_grabberRect xRadius:2.0 yRadius:2.0];
-        [[NSColor colorWithWhite:1.0 alpha:0.35] setFill];
+        [[NSColor colorWithWhite:1.0 alpha:0.36] setFill];
         [gp fill];
+
+        NSBezierPath *chev = [NSBezierPath bezierPath];
+        chev.lineWidth = 1.25;
+        chev.lineCapStyle = NSLineCapStyleRound;
+        [chev moveToPoint:NSMakePoint(b.size.width - 13.0, b.size.height - 6.0)];
+        [chev lineToPoint:NSMakePoint(b.size.width - 6.0, b.size.height - 13.0)];
+        [chev moveToPoint:NSMakePoint(b.size.width - 9.0, b.size.height - 6.0)];
+        [chev lineToPoint:NSMakePoint(b.size.width - 6.0, b.size.height - 9.0)];
+        [[NSColor colorWithWhite:1.0 alpha:0.30] setStroke];
+        [chev stroke];
     }
     NSRect dotR = NSMakeRect(10.0, b.size.height - 9.0, 5.0, 5.0);
     NSColor *dotC = self.hid.connected
@@ -1007,17 +1024,14 @@ typedef struct {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    NSRect r = NSInsetRect(self.bounds, 1.0, 1.0);
-    NSBezierPath *p = [NSBezierPath bezierPathWithOvalInRect:r];
-    [[NSColor colorWithWhite:1.0 alpha:0.24] setStroke];
-    p.lineWidth = 1.0;
-    [p stroke];
+    NSRect b = self.bounds;
+    baldurDrawGlassCard(b, b.size.height * 0.5, 0.74, 0.28);
 
-    NSImage *img = baldurSymbolImage(@"keyboard", 18.0, NSFontWeightMedium, [NSColor colorWithWhite:0.98 alpha:0.95]);
+    NSImage *img = baldurSymbolImage(@"keyboard", 18.0, NSFontWeightMedium, [NSColor colorWithWhite:0.99 alpha:0.96]);
     if (img) {
         NSSize sz = img.size;
-        NSRect dst = NSMakeRect(round((self.bounds.size.width - sz.width) * 0.5),
-                                round((self.bounds.size.height - sz.height) * 0.5),
+        NSRect dst = NSMakeRect(round((b.size.width - sz.width) * 0.5),
+                                round((b.size.height - sz.height) * 0.5),
                                 sz.width, sz.height);
         [img drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
     }

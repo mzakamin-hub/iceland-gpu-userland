@@ -856,30 +856,37 @@ typedef struct {
 
     // Row 9: Live System Telemetry & Bypass Power strip
     NSRect rSys = NSMakeRect(pad, y, cw, 36.0);
-    baldurDrawGlassCard(rSys, 16.0, 0.44, 0.20);
+    baldurDrawGlassCard(rSys, 16.0, 0.46, 0.22);
     NSString *hzTxt = [NSString stringWithFormat:@"%d Hz", st.livePanelHz > 0 ? st.livePanelHz : st.currentRefreshHz];
     NSString *tmpTxt = (st.battTempC > 0.1) ? [NSString stringWithFormat:@"%.0f°C", st.battTempC] : @"--°C";
     NSString *wTxt = [NSString stringWithFormat:@"%.1f W", fabs(st.battWatts)];
     NSString *telLine = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", hzTxt, tmpTxt, wTxt];
     NSDictionary *telA = @{
-        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.90],
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.92],
     };
     NSSize telSz = [telLine sizeWithAttributes:telA];
-    [telLine drawAtPoint:NSMakePoint(pad + 13.0, round(NSMidY(rSys) - telSz.height * 0.5)) withAttributes:telA];
+    [telLine drawAtPoint:NSMakePoint(round(pad + 14.0), round(NSMidY(rSys) - telSz.height * 0.5)) withAttributes:telA];
 
-    NSRect rByp = NSMakeRect(NSMaxX(rSys) - 96.0, y + 5.0, 90.0, 26.0);
+    // Subtle 1 pt hairline separator between telemetry and Bypass pill
+    NSRect rByp = NSMakeRect(round(NSMaxX(rSys) - 96.0), round(y + 5.0), 90.0, 26.0);
+    [[NSColor colorWithWhite:1.0 alpha:0.14] setFill];
+    NSRectFill(NSMakeRect(round(rByp.origin.x - 8.0), round(y + 9.0), 1.0, 18.0));
+
     BOOL bypActive = st.bypassPower;
-    NSColor *bypBg = bypActive ? [NSColor colorWithSRGBRed:0.20 green:0.78 blue:0.35 alpha:0.85]
+    NSColor *bypBg = bypActive ? [NSColor colorWithSRGBRed:0.18 green:0.80 blue:0.38 alpha:0.88]
                                : (st.externalPower ? [NSColor colorWithWhite:1.0 alpha:0.16]
                                                    : [NSColor colorWithWhite:1.0 alpha:0.08]);
-    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:rByp xRadius:11.0 yRadius:11.0];
+    NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:rByp xRadius:12.0 yRadius:12.0];
     [bypBg setFill];
     [bp fill];
+    [[NSColor colorWithWhite:1.0 alpha:(bypActive ? 0.36 : 0.16)] setStroke];
+    bp.lineWidth = 0.7;
+    [bp stroke];
     NSString *bypLbl = bypActive ? @"Bypass On" : @"Bypass";
     NSDictionary *bypA = @{
         NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:(st.externalPower || bypActive) ? 0.96 : 0.45],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:(st.externalPower || bypActive) ? 0.98 : 0.45],
     };
     NSSize bypSz = [bypLbl sizeWithAttributes:bypA];
     [bypLbl drawAtPoint:NSMakePoint(round(NSMidX(rByp) - bypSz.width * 0.5), round(NSMidY(rByp) - bypSz.height * 0.5)) withAttributes:bypA];
